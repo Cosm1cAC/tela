@@ -1,0 +1,136 @@
+// Reference-row reuse kernels: post-RoPE K/V tail extraction, in-place post-RoPE qkv assembly, and query compaction.
+#include "kernels/attn/reuse.h"
+#include "kernels/attn/rows.cuh"
+
+#include "core/check.h"
+#include "core/math.h"
+
+namespace h3::attn {
+namespace {
+
+constexpr int warps = 8;  // one warp per (row, head), 8 heads per CTA
+
+// [Agent] Anchor step: only the reusable tail [active_rows, rows) is read and packed as post-RoPE BF16 K
+// and BF16 V so the live step's K-mean and V-scale quantization can be applied cleanly on reuse steps.
+__global__ void __launch_bounds__(warps * 32)
+    extract_kv_kernel(const Source src, int active_rows, int heads, __nv_bfloat16* k_out,
+                      __nv_bfloat16* v_out) {
+  const int r = blockIdx.x, h = blockIdx.y * warps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (h >= heads) return;
+  const int e = active_rows + r;
+  const std::size_t dst = (std::size_t(r) * heads + h) * head_dim + 4 * lane;
+  float x[4];
+  load_head_row(src.k, src.k_norm, src, e, h, lane, x);
+  *reinterpret_cast<uint2*>(k_out + dst) = pack_bf16x4(x);
+  *reinterpret_cast<uint2*>(v_out + dst) =
+      *reinterpret_cast<const uint2*>(src.v + e * src.row_stride + h * src.head_stride + 4 * lane);
+}
+
+// [Agent] Reuse step: active rows have raw Q/K normed+roped in-place in qkv (V already sits there); tail rows
+// get zero Q (so reblock_factor never sees uninitialized memory) and cached post-RoPE K/V from reuse_kv.
+// After this pass, every row of qkv is Input::normed for reblock, dense prepare/run, and Spark.
+__global__ void __launch_bounds__(warps * 32)
+    fill_qkv_kernel(const Source src, int active_rows, int heads, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+                    __nv_bfloat16* qkv) {
+  const int e = blockIdx.x, h = blockIdx.y * warps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (h >= heads) return;
+  const long long width = 1LL * heads * head_dim;
+  const long long row_base = e * 3 * width + h * head_dim + 4 * lane;
+  if (e < active_rows) {
+    float x[4];
+    load_head_row(src.q, src.q_norm, src, e, h, lane, x);
+    *reinterpret_cast<uint2*>(qkv + row_base) = pack_bf16x4(x);
+    load_head_row(src.k, src.k_norm, src, e, h, lane, x);
+    *reinterpret_cast<uint2*>(qkv + row_base + width) = pack_bf16x4(x);
+  } else {
+    const std::size_t src_at = (std::size_t(e - active_rows) * heads + h) * head_dim + 4 * lane;
+    *reinterpret_cast<uint2*>(qkv + row_base) = make_uint2(0u, 0u);
+    *reinterpret_cast<uint2*>(qkv + row_base + width) = *reinterpret_cast<const uint2*>(k_in + src_at);
+    *reinterpret_cast<uint2*>(qkv + row_base + 2 * width) = *reinterpret_cast<const uint2*>(v_in + src_at);
+  }
+}
+
+// [Agent] One CTA per head stably partitions key_permutation[h, 0..sparse_rows) into active rows first and
+// inactive rows last. Two passes over ~26K int32s per head keep order within each partition so Spark query
+// tiles stay coherent and all-inactive query tiles group contiguously at the tail.
+__global__ void __launch_bounds__(256)
+    compact_perm_kernel(const std::int32_t* key_perm, const std::int32_t* order, int rows, int sparse_rows,
+                        int active_rows, std::int32_t* query_perm) {
+  constexpr int threads = 256, nwarps = threads / 32;
+  __shared__ int warp_active[nwarps], warp_inactive[nwarps];
+  __shared__ int total_active;
+  const int h = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const std::int32_t* kp = key_perm + std::size_t(h) * sparse_rows;
+  const std::int32_t* ord = order + std::size_t(h) * rows;
+  std::int32_t* qp = query_perm + std::size_t(h) * sparse_rows;
+
+  int count = 0;
+  for (int i = tid; i < sparse_rows; i += threads) count += ord[kp[i]] < active_rows;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) count += __shfl_xor_sync(0xffffffffu, count, o);
+  if (lane == 0) warp_active[warp] = count;
+  __syncthreads();
+  if (tid == 0) {
+    int sum = 0;
+    for (int w = 0; w < nwarps; ++w) sum += warp_active[w];
+    total_active = sum;
+  }
+  __syncthreads();
+
+  int active_base = 0, inactive_base = total_active;
+  const unsigned lower_mask = (1u << lane) - 1u;
+  for (int base = 0; base < sparse_rows; base += threads) {
+    const int i = base + tid;
+    const bool valid = i < sparse_rows;
+    const std::int32_t p = valid ? kp[i] : 0;
+    const bool active = valid && ord[p] < active_rows;
+    const bool inactive = valid && !active;
+    const unsigned amask = __ballot_sync(0xffffffffu, active);
+    const unsigned imask = __ballot_sync(0xffffffffu, inactive);
+    if (lane == 0) {
+      warp_active[warp] = __popc(amask);
+      warp_inactive[warp] = __popc(imask);
+    }
+    __syncthreads();
+    int a_off = active_base + __popc(amask & lower_mask);
+    int i_off = inactive_base + __popc(imask & lower_mask);
+    for (int w = 0; w < warp; ++w) a_off += warp_active[w], i_off += warp_inactive[w];
+    if (active) qp[a_off] = p;
+    else if (inactive) qp[i_off] = p;
+    for (int w = 0; w < nwarps; ++w) active_base += warp_active[w], inactive_base += warp_inactive[w];
+    __syncthreads();
+  }
+}
+
+}  // namespace
+
+void extract_reuse_kv(const Source& src, int active_rows, int rows, int heads, __nv_bfloat16* reuse_kv,
+                      cudaStream_t stream) {
+  const int reusable = rows - active_rows;
+  if (reusable <= 0) return;
+  __nv_bfloat16* v_out = reuse_kv + std::size_t(reusable) * heads * head_dim;
+  extract_kv_kernel<<<dim3(reusable, div_up(heads, warps)), warps * 32, 0, stream>>>(src, active_rows, heads,
+                                                                                     reuse_kv, v_out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void fill_reuse_qkv(const Source& src, int active_rows, int rows, int heads, const __nv_bfloat16* reuse_kv,
+                    __nv_bfloat16* qkv, cudaStream_t stream) {
+  const int reusable = rows - active_rows;
+  if (reusable <= 0) return;
+  const __nv_bfloat16* v_in = reuse_kv + std::size_t(reusable) * heads * head_dim;
+  fill_qkv_kernel<<<dim3(rows, div_up(heads, warps)), warps * 32, 0, stream>>>(src, active_rows, heads, reuse_kv, v_in,
+                                                                               qkv);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void compact_query_permutation(const std::int32_t* key_permutation, const std::int32_t* order, int rows,
+                               int sparse_rows, int heads, int active_rows, std::int32_t* query_permutation,
+                               cudaStream_t stream) {
+  if (sparse_rows <= 0 || heads <= 0) return;
+  compact_perm_kernel<<<heads, 256, 0, stream>>>(key_permutation, order, rows, sparse_rows, active_rows,
+                                                 query_permutation);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+}  // namespace h3::attn

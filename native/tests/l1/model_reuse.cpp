@@ -1,0 +1,173 @@
+// L1/L2: end-to-end step-cache verification on crush 0.5 MP through the C API:
+//   1. Anchor step 0 with reuse=on and step-cache=reuse is bit-identical to reuse=off.
+//   2. Full 6-step render with reuse=on moves within [0.18, 0.28] of reuse=off and matches S1-04's lab reuse latent.
+//   3. Adaptive step-cache=reuse (0/24/30/36/36/36), step-cache=tea (x0 skip), and step-cache=taylor (damped alpha=-0.15)
+//      all run cleanly; taylor(alpha=0) is bit-identical to tea (guarding the x0_hat cache), taylor(alpha=-0.15) beats
+//      naive taylor(alpha=+1.0), and returning to step-cache=off is bit-identical to baseline.
+#include "check.h"
+#include "core/safetensors.h"
+#include "engine/request.h"
+#include "h3/engine.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <initializer_list>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace h3;
+namespace fs = std::filesystem;
+
+namespace {
+
+double rel_l2(const std::vector<float>& a, const std::vector<float>& b) {
+  check::require(a.size() == b.size(), "latent size mismatch");
+  double diff = 0, norm = 0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const double d = double(a[i]) - double(b[i]);
+    diff += d * d;
+    norm += double(b[i]) * double(b[i]);
+  }
+  return std::sqrt(diff / norm);
+}
+
+struct RenderOut {
+  std::vector<float> latent;
+  double sample_ms = 0;
+};
+
+RenderOut render_request(h3_engine* engine, const fs::path& req) {
+  h3_inputs in{};
+  const std::string p = req.string();
+  in.request = p.c_str();
+  h3_outputs out{};
+  if (h3_render(engine, &in, &out)) throw std::runtime_error(h3_error(engine));
+  return {{out.latent, out.latent + out.latent_floats}, out.sample_ms};
+}
+
+void set_opts(h3_engine* engine, std::initializer_list<const char*> kvs) {
+  std::vector<const char*> ptrs(kvs.begin(), kvs.end());
+  if (h3_set(engine, ptrs.data(), int(ptrs.size()))) throw std::runtime_error(h3_error(engine));
+}
+
+}  // namespace
+
+int main() {
+  return check::run("model_reuse", [] {
+    const fs::path ckpt = check::checkpoint();
+    const fs::path models = ckpt.parent_path().parent_path();
+    const fs::path req_path = check::data("p01/crush-05mp/request.safetensors");
+    const fs::path preset = fs::path(__FILE__).parent_path().parent_path().parent_path() / "presets/default.txt";
+    check::require(fs::exists(preset), "missing preset " + preset.string());
+
+    const std::string opt_models = "models=" + models.string();
+    const std::string opt_preset = "preset=" + preset.string();
+    const char* opts[] = {opt_models.c_str(), opt_preset.c_str(), "step-cache=off"};
+    h3_engine* engine = h3_open(opts, 3);
+    if (!engine) throw std::runtime_error(h3_error(nullptr));
+    struct Guard {
+      h3_engine* e;
+      ~Guard() { h3_close(e); }
+    } guard{engine};
+
+    // Build a 1-step anchor request (step 0 only) in $H3_DATA/tmp.
+    model::Request anchor_req = engine::read_request(req_path);
+    anchor_req.sigmas = {anchor_req.sigmas[0], 0.f};
+    anchor_req.step_noise_video.clear();
+    anchor_req.step_noise_audio.clear();
+    const fs::path anchor_path = check::scratch("reuse-anchor-step0.safetensors");
+    struct Remove {
+      fs::path p;
+      ~Remove() { std::error_code ig; fs::remove(p, ig); }
+    } rm{anchor_path};
+    engine::write_request(anchor_req, anchor_path);
+
+    // 1. Baseline (step-cache=off).
+    const RenderOut anchor_off = render_request(engine, anchor_path);
+    const RenderOut full_off = render_request(engine, req_path);
+
+    // 2. Flat reuse=on: anchor step 0 bit-identical, 6-step matches S1-04 lab bar.
+    set_opts(engine, {"reuse=on"});
+    const RenderOut anchor_on = render_request(engine, anchor_path);
+    check::require(anchor_off.latent.size() == anchor_on.latent.size() &&
+                       std::memcmp(anchor_off.latent.data(), anchor_on.latent.data(), anchor_off.latent.size() * sizeof(float)) == 0,
+                   "anchor step 0 with reuse=on is not bit-identical to reuse=off");
+
+    const RenderOut full_on = render_request(engine, req_path);
+    const double eng_vs_base = rel_l2(full_on.latent, full_off.latent);
+    std::printf("model_reuse: anchor step 0 bit-identical=true, rel_l2(reuse_flat30, base)=%.4f (%.0f vs %.0f ms)\n",
+                eng_vs_base, full_on.sample_ms, full_off.sample_ms);
+    check::require(eng_vs_base >= 0.18 && eng_vs_base <= 0.28,
+                   "rel_l2(engine_reuse, engine_base)=" + std::to_string(eng_vs_base) + " outside [0.18, 0.28]");
+
+    const char* root = std::getenv("H3_DATA");
+    const fs::path data_root = root ? root : "/media/zuppif/Cancro/h3-engine-data";
+    const fs::path lab_reuse_path = data_root / "S1-04/server/out/s104/h3-crush-s1001-reuse0-b029_00001_.latent";
+    const fs::path lab_base_path = data_root / "S1-04/server/out/s104/h3-crush-s1001-base_00001_.latent";
+    if (fs::exists(lab_reuse_path) && fs::exists(lab_base_path)) {
+      const std::vector<float> lab_reuse = check::read<float>(Safetensors(lab_reuse_path), "latent_tensor");
+      const std::vector<float> lab_base = check::read<float>(Safetensors(lab_base_path), "latent_tensor");
+      const double eng_vs_lab = rel_l2(full_on.latent, lab_reuse);
+      const double eng_vs_lab_base = rel_l2(full_on.latent, lab_base);
+      const double base_vs_lab_base = rel_l2(full_off.latent, lab_base);
+      const double lab_vs_base = rel_l2(lab_reuse, lab_base);
+      std::printf("model_reuse: rel_l2(engine_reuse, lab_reuse)=%.4f, rel_l2(engine_base, lab_base)=%.4f, "
+                  "rel_l2(engine_reuse, lab_base)=%.4f, rel_l2(lab_reuse, lab_base)=%.4f\n",
+                  eng_vs_lab, base_vs_lab_base, eng_vs_lab_base, lab_vs_base);
+      check::require(eng_vs_lab <= 0.19 && eng_vs_lab < lab_vs_base && eng_vs_lab < eng_vs_lab_base,
+                     "rel_l2(engine_reuse, lab_reuse)=" + std::to_string(eng_vs_lab) +
+                         " failed closeness bar (<=0.19 and < lab_vs_base " + std::to_string(lab_vs_base) + ")");
+    }
+
+    // 3. Adaptive step-cache=reuse (0/24/30/36/36/36): anchor step 0 bit-identical, 6-step within [0.15, 0.32].
+    set_opts(engine, {"step-cache=off", "step-cache=reuse"});
+    const RenderOut anchor_adapt = render_request(engine, anchor_path);
+    check::require(std::memcmp(anchor_off.latent.data(), anchor_adapt.latent.data(), anchor_off.latent.size() * sizeof(float)) == 0,
+                   "anchor step 0 with step-cache=reuse (adaptive) is not bit-identical to off");
+    const RenderOut full_adapt = render_request(engine, req_path);
+    const double adapt_vs_base = rel_l2(full_adapt.latent, full_off.latent);
+    std::printf("model_reuse: step-cache=reuse(adaptive) rel_l2=%.4f (%.0f ms)\n", adapt_vs_base, full_adapt.sample_ms);
+    check::require(adapt_vs_base >= 0.15 && adapt_vs_base <= 0.32,
+                   "rel_l2(adaptive_reuse, base)=" + std::to_string(adapt_vs_base) + " outside [0.15, 0.32]");
+
+    // 4. LCM-safe x0-space step-cache=tea and step-cache=taylor (alpha=0, alpha=-0.15, negative control alpha=+1.0).
+    set_opts(engine, {"step-cache=off", "step-cache=tea"});
+    const RenderOut full_tea = render_request(engine, req_path);
+    const double tea_vs_base = rel_l2(full_tea.latent, full_off.latent);
+
+    set_opts(engine, {"step-cache=off", "step-cache=taylor", "step-cache-alpha=0"});
+    const RenderOut full_taylor0 = render_request(engine, req_path);
+    check::require(full_tea.latent.size() == full_taylor0.latent.size() &&
+                       std::memcmp(full_tea.latent.data(), full_taylor0.latent.data(), full_tea.latent.size() * sizeof(float)) == 0,
+                   "step-cache=taylor(alpha=0) must be bit-identical to step-cache=tea when both skip step 4");
+
+    set_opts(engine, {"step-cache=off", "step-cache=taylor", "step-cache-alpha=-0.15"});
+    const RenderOut full_taylor = render_request(engine, req_path);
+    const double taylor_vs_base = rel_l2(full_taylor.latent, full_off.latent);
+    const double taylor_vs_tea = rel_l2(full_taylor.latent, full_tea.latent);
+
+    set_opts(engine, {"step-cache=off", "step-cache=taylor", "step-cache-alpha=1.0"});
+    const RenderOut full_taylor_pos = render_request(engine, req_path);
+    const double taylor_pos_vs_base = rel_l2(full_taylor_pos.latent, full_off.latent);
+
+    std::printf("model_reuse: tea=%.4f (%.0f ms), taylor(-0.15)=%.4f (%.0f ms, vs_tea=%.4f), taylor(+1.0)=%.4f (%.0f ms)\n",
+                tea_vs_base, full_tea.sample_ms, taylor_vs_base, full_taylor.sample_ms, taylor_vs_tea,
+                taylor_pos_vs_base, full_taylor_pos.sample_ms);
+    check::require(tea_vs_base > 0.02 && tea_vs_base < 0.35, "tea rel_l2 vs base out of expected range");
+    check::require(taylor_vs_base > 0.02 && taylor_vs_base < 0.35, "taylor(-0.15) rel_l2 vs base out of expected range");
+    check::require(taylor_vs_tea > 0.005, "taylor(-0.15) must differ from tea (alpha=0)");
+    check::require(taylor_vs_base < taylor_pos_vs_base,
+                   "damped taylor(alpha=-0.15) must beat naive taylor(alpha=+1.0) on stochastic LCM");
+    check::require(full_tea.sample_ms < full_off.sample_ms * 0.92 && full_taylor.sample_ms < full_off.sample_ms * 0.92,
+                   "tea and taylor must be measurably faster than 6-step baseline (step 4 skipped)");
+
+    // 5. Returning to step-cache=off must be 100% bit-identical to baseline (no stale cache state).
+    set_opts(engine, {"step-cache=off"});
+    const RenderOut full_off2 = render_request(engine, req_path);
+    check::require(std::memcmp(full_off.latent.data(), full_off2.latent.data(), full_off.latent.size() * sizeof(float)) == 0,
+                   "returning to step-cache=off is not bit-identical to initial baseline");
+  });
+}

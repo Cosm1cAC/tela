@@ -1,0 +1,9 @@
+{"hold": "h4-stages",
+ "renders": [
+  {"label": "c05-r1-cold", "graph": "crush-05mp"},
+  {"label": "c05-r2", "graph": "crush-05mp"},
+  {"label": "c05-r3", "graph": "crush-05mp"},
+  {"label": "c05-r4", "graph": "crush-05mp"},
+  {"label": "c092-r1", "graph": "crush-092mp"},
+  {"label": "c092-plain", "graph": "crush-092mp", "plain": true}
+ ]}

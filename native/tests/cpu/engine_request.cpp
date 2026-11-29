@@ -1,0 +1,168 @@
+// request I/O on package 01's real captures: read → write gives every tensor back byte for byte, the fields are what the
+// file holds (masks and audio_scale as captured, positions in engine order), and a missing field, a wrong shape or a
+// step-noise count the sampler does not need throws naming it.
+#include "check.h"
+#include "core/safetensors.h"
+#include "engine/request.h"
+#include "engine/stages.h"
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+using namespace h3;
+namespace fs = std::filesystem;
+
+namespace {
+
+template <class T>
+bool same(const std::vector<T>& a, const std::vector<T>& b) {
+  return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+}
+
+bool same(const model::Request& a, const model::Request& b) {
+  const auto& x = a.layout;
+  const auto& y = b.layout;
+  bool is_same = x.rows == y.rows && x.reusable_begin == y.reusable_begin && x.segments.size() == y.segments.size();
+  for (std::size_t i = 0; is_same && i < x.segments.size(); ++i)
+    is_same = x.segments[i].begin == y.segments[i].begin && x.segments[i].end == y.segments[i].end && x.segments[i].kind == y.segments[i].kind &&
+              x.segments[i].t == y.segments[i].t && x.segments[i].h == y.segments[i].h && x.segments[i].w == y.segments[i].w;
+  const auto steps_same = [](const auto& p, const auto& q) {
+    bool is_equal = p.size() == q.size();
+    for (std::size_t i = 0; is_equal && i < p.size(); ++i) is_equal = same(p[i], q[i]);
+    return is_equal;
+  };
+  return is_same && same(x.positions, y.positions) && same(x.tags, y.tags) && same(x.engine_row, y.engine_row) && same(a.text, b.text) &&
+         same(a.cond_video, b.cond_video) && same(a.cond_audio, b.cond_audio) && a.visual_aug == b.visual_aug && a.audio_aug == b.audio_aug &&
+         same(a.video, b.video) && a.video_t == b.video_t && a.video_h == b.video_h && a.video_w == b.video_w && same(a.audio, b.audio) &&
+         a.audio_t == b.audio_t && a.audio_scale == b.audio_scale && same(a.noise_video, b.noise_video) && same(a.noise_audio, b.noise_audio) &&
+         same(a.clean_video, b.clean_video) && same(a.clean_audio, b.clean_audio) && same(a.mask_video, b.mask_video) &&
+         same(a.mask_audio, b.mask_audio) && steps_same(a.step_noise_video, b.step_noise_video) && steps_same(a.step_noise_audio, b.step_noise_audio) &&
+         same(a.sigmas, b.sigmas) && a.sampler == b.sampler && a.shift_video == b.shift_video && a.shift_audio == b.shift_audio;
+}
+
+bool is_tensor_same(const TensorView& a, const TensorView& b) {
+  return a.dtype == b.dtype && a.shape == b.shape && a.bytes == b.bytes && (a.bytes == 0 || std::memcmp(a.data, b.data, a.bytes) == 0);
+}
+
+// The file's tensors with `name` dropped, or replaced when a replacement is given.
+void write_variant(const Safetensors& original, const fs::path& out, const std::string& name, const std::optional<TensorView>& replacement = {}) {
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  for (const std::string& n : original.names()) {
+    if (n != name) tensors.emplace_back(n, original.at(n));
+    else if (replacement) tensors.emplace_back(n, *replacement);
+  }
+  write_safetensors(out, tensors);
+}
+
+std::string error_after_path(const fs::path& file) {
+  const std::string message = check::error_of([&] { engine::read_request(file); });
+  check::require(!message.empty(), "read_request accepted " + file.string());
+  return message;
+}
+
+void expect_read_error(const fs::path& file, const std::string& what, const std::vector<std::string>& parts) {
+  const std::string message = error_after_path(file);
+  for (const std::string& part : parts)
+    check::require(message.find(part) != std::string::npos, what + ": expected the error to say \"" + part + "\", got \"" + message + "\"");
+}
+
+void check_round_trip(const fs::path& original_file, const fs::path& written_file, const model::Request& request) {
+  engine::write_request(request, written_file);
+  const Safetensors original(original_file), written(written_file);
+  check::require(original.names().size() == written.names().size(), original_file.string() + ": the written file has another set of tensors");
+  for (const std::string& name : original.names())
+    check::require(is_tensor_same(original.at(name), written.at(name)), original_file.string() + ": tensor " + name + " differs after write");
+  check::require(same(engine::read_request(written_file), request), original_file.string() + ": the fields differ after write → read");
+}
+
+}  // namespace
+
+int main() {
+  return check::run("engine_request", [] {
+    const fs::path crush = check::data("p01/crush-05mp/request.safetensors");
+    const fs::path written_file = check::scratch("request.safetensors");
+
+    // Every capture package 01 made, the 0.92 MP one too once it exists.
+    int captures = 0;
+    for (const auto& dir : fs::directory_iterator(check::data("p01"))) {
+      const fs::path file = dir.path() / "request.safetensors";
+      if (!fs::exists(file)) continue;
+      check_round_trip(file, written_file, engine::read_request(file));
+      ++captures;
+    }
+    std::printf("round trip on %d capture(s)\n", captures);
+
+    // The fields of crush as the capture holds them.
+    const model::Request request = engine::read_request(crush);
+    const Safetensors original(crush);
+    check::require(request.audio_scale == 4.f, "audio_scale is 4");
+    check::require(request.mask_video.size() == request.video.size() &&
+                       std::all_of(request.mask_video.begin(), request.mask_video.end(), [](float v) { return v == 1.f; }),
+                   "mask_video is the captured all-ones tensor, not empty");
+    check::require(request.mask_audio.size() == request.audio.size() &&
+                       std::all_of(request.mask_audio.begin(), request.mask_audio.end(), [](float v) { return v == 0.f; }),
+                   "mask_audio is the captured all-zeros tensor, not empty");
+    check::require(request.sampler == model::Sampler::lcm && request.sigmas.size() == 7 && request.step_noise_video.size() == 5 && request.step_noise_audio.size() == 5,
+                   "crush: lcm, 6 steps, 5 step noises");
+    check::require(request.layout.rows == 19948 && request.layout.reusable_begin == 19206, "crush: 19,948 rows, the tail starts at 19,206");
+    const TensorView& positions = original.at("positions");
+    for (int row = 0; row < request.layout.rows; ++row)
+      check::require(std::memcmp(&request.layout.positions[std::size_t(request.layout.engine_row[row]) * 3],
+                                 positions.data + std::size_t(row) * 3 * sizeof(double), 3 * sizeof(double)) == 0,
+                     "positions are in engine order: row " + std::to_string(row));
+
+    // Empty masks (generate everything) survive a round trip as empty.
+    model::Request unmasked = request;
+    unmasked.mask_video.clear();
+    engine::write_request(unmasked, written_file);
+    check::require(same(engine::read_request(written_file), unmasked), "empty mask_video round-trips as empty");
+
+    // A missing field throws naming it, for every field of the format.
+    for (const std::string& name : original.names()) {
+      write_variant(original, written_file, name);
+      const std::string message = error_after_path(written_file).substr(written_file.string().size());
+      check::require(message.find(name) != std::string::npos, "missing " + name + ": the error should name it, got \"" + message + "\"");
+    }
+
+    // A step-noise count the sampler does not need, in either stack, or in the sigmas that set the steps.
+    for (const char* name : {"step_noise_video", "step_noise_audio"}) {
+      const TensorView& stack = original.at(name);
+      std::vector<float> four(stack.bytes / sizeof(float) / 5 * 4);
+      std::memcpy(four.data(), stack.data, four.size() * sizeof(float));
+      std::vector<std::int64_t> shape = stack.shape;
+      shape[0] = 4;
+      write_variant(original, written_file, name, TensorView{Dtype::f32, shape, reinterpret_cast<const std::byte*>(four.data()), four.size() * sizeof(float)});
+      expect_read_error(written_file, std::string("4 noises in ") + name, {name, "has 4 noises", "needs 5"});
+    }
+    std::vector<float> sigmas = request.sigmas;
+    sigmas.push_back(0.f);
+    write_variant(original, written_file, "sigmas", TensorView{Dtype::f32, {8}, reinterpret_cast<const std::byte*>(sigmas.data()), sigmas.size() * sizeof(float)});
+    expect_read_error(written_file, "7 steps", {"step_noise_video", "needs 6"});
+    const std::string ddim = "ddim";
+    write_variant(original, written_file, "sampler", TensorView{Dtype::u8, {4}, reinterpret_cast<const std::byte*>(ddim.data()), 4});
+    expect_read_error(written_file, "unknown sampler", {"sampler=ddim"});
+
+    // A wrong shape names its tensor; the writer refuses a request whose counts or order do not add up.
+    std::vector<float> short_audio(request.noise_audio.begin(), request.noise_audio.end() - 64);
+    write_variant(original, written_file, "noise_audio",
+                  TensorView{Dtype::f32, {32, 2, 121}, reinterpret_cast<const std::byte*>(short_audio.data()), short_audio.size() * sizeof(float)});
+    expect_read_error(written_file, "short noise_audio", {"noise_audio", "shape [32, 2, 121]"});
+    model::Request broken = request;
+    broken.step_noise_audio.pop_back();
+    check::require(check::error_of([&] { engine::write_request(broken, written_file); }).find("step_noise_audio") != std::string::npos,
+                   "write names step_noise_audio when its count is wrong");
+    broken = request;
+    broken.noise_video.pop_back();
+    check::require(check::error_of([&] { engine::write_request(broken, written_file); }).find("noise_video") != std::string::npos,
+                   "write names noise_video when its size is wrong");
+    broken = request;
+    broken.layout.engine_row.pop_back();
+    check::require(!check::error_of([&] { engine::write_request(broken, written_file); }).empty(), "write refuses a layout without its engine rows");
+
+    fs::remove(written_file);
+  });
+}

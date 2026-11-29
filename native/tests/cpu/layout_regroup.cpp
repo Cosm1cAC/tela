@@ -1,0 +1,173 @@
+// The engine's row order on real layouts: ComfyUI's segments from the capture and from S1-01's three sizes, every kind on a
+// small list, and the lists PackedLayout cannot produce.
+#include "check.h"
+#include "layout/layout.h"
+#include "core/safetensors.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <numeric>
+#include <string>
+#include <vector>
+
+using namespace h3;
+using layout::Kind;
+using layout::Segment;
+
+namespace {
+
+struct Input {
+  std::vector<Segment> segments;
+  std::vector<double> positions;  // row r holds (r, 2r, -r), so a moved row is recognised by its own values
+  std::vector<std::uint8_t> tags;
+};
+
+struct Spec {
+  Kind kind;
+  int rows, t = 0, h = 0, w = 0;
+};
+
+Input make(const std::vector<Spec>& specs) {
+  Input in;
+  int row = 0;
+  for (const Spec& s : specs) {
+    in.segments.push_back({row, row + s.rows, s.kind, s.t, s.h, s.w});
+    row += s.rows;
+  }
+  for (int r = 0; r < row; ++r) in.positions.insert(in.positions.end(), {double(r), 2.0 * r, -double(r)});
+  in.tags.assign(in.segments.front().end, 1);
+  return in;
+}
+
+layout::Layout regroup(const Input& in) { return layout::regroup(in.segments, in.positions, in.tags); }
+
+// The contract's order of the groups, from the package: text, audio, video, guide, cond, cond_audio, sheet, ref_audio.
+int rank_of(const Segment& s) {
+  switch (s.kind) {
+    case Kind::text: return 0;
+    case Kind::audio: return 1;
+    case Kind::video: return 2;
+    case Kind::ref_img: return s.t > 1 ? 3 : 6;
+    case Kind::cond: return 4;
+    case Kind::cond_audio: return 5;
+    case Kind::ref_audio: return 7;
+  }
+  return -1;
+}
+
+// Every property of the regroup, against a sort by (group, ComfyUI index): each row has one engine row, a segment keeps its
+// rows together, the groups come in order with ComfyUI's order inside, positions move with their rows, the reusable tail
+// is the sheet and the reference audio.
+void check_regroup(const Input& in, const layout::Layout& out) {
+  const auto& segments = in.segments;
+  std::vector<int> order(segments.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return rank_of(segments[a]) < rank_of(segments[b]); });
+  check::require(out.rows == segments.back().end && int(out.engine_row.size()) == out.rows, "rows");
+  int offset = 0, reusable = out.rows;
+  for (int i : order) {
+    if (rank_of(segments[i]) >= 6) reusable = std::min(reusable, offset);
+    for (int r = segments[i].begin; r < segments[i].end; ++r, ++offset)
+      check::require(out.engine_row[r] == offset, "segment " + std::to_string(i) + " row " + std::to_string(r) + " goes to engine row " + std::to_string(out.engine_row[r]) + ", expected " + std::to_string(offset));
+  }
+  check::require(out.reusable_begin == reusable, "reusable_begin " + std::to_string(out.reusable_begin) + ", expected " + std::to_string(reusable));
+  for (int r = 0; r < out.rows; ++r)
+    check::require(std::memcmp(&out.positions[std::size_t(out.engine_row[r]) * 3], &in.positions[std::size_t(r) * 3], 3 * sizeof(double)) == 0,
+                   "the position of row " + std::to_string(r) + " moves with it");
+  check::require(out.tags == in.tags && out.segments.size() == segments.size() && out.segments[1].begin == segments[1].begin, "tags and segments are kept as given");
+}
+
+void expect_throw(const char* what, const Input& in, const std::string& part) {
+  const std::string message = check::error_of([&] { regroup(in); });
+  check::require(message.find(part) != std::string::npos, std::string(what) + ": expected a throw naming \"" + part + "\", got \"" + message + "\"");
+}
+
+}  // namespace
+
+int main() {
+  return check::run("layout_regroup", [] {
+    // The capture's own request: the segments, positions and tags ComfyUI built for crush at 0.5 MP.
+    const Safetensors request(check::data("p01/crush-05mp/request.safetensors"));
+    Input real;
+    const auto table = check::read<std::int32_t>(request, "segments");
+    for (std::size_t i = 0; i < table.size(); i += 6)
+      real.segments.push_back({table[i], table[i + 1], Kind(table[i + 2]), table[i + 3], table[i + 4], table[i + 5]});
+    real.positions = check::read<double>(request, "positions");
+    real.tags = check::read<std::uint8_t>(request, "tags");
+    const layout::Layout out = regroup(real);
+    check_regroup(real, out);
+    // The engine rows of text, sheet, reference audio, guide, audio, video, written out from the row counts.
+    const std::vector<int> begins = {0, 19206, 19706, 13926, 2462, 2706};
+    for (std::size_t i = 0; i < begins.size(); ++i)
+      check::require(out.engine_row[real.segments[i].begin] == begins[i], "crush segment " + std::to_string(i) + " starts at engine row " + std::to_string(begins[i]));
+    check::require(out.rows == 19948 && out.reusable_begin == 19206, "crush: 19,948 rows, the tail starts at 19,206");
+
+    // S1-01's layouts at both sizes and both clips: the same checks on the segments as dumped.
+    std::ifstream file(check::data("S1-01/published/rows.json"));
+    const nlohmann::json sizes = nlohmann::json::parse(file);
+    for (const auto& [name, size] : sizes.items()) {
+      std::vector<Spec> specs;
+      auto refs = size.at("refs").begin();
+      const int video_h = size.at("output_wh")[1].get<int>() / 32, video_w = size.at("output_wh")[0].get<int>() / 32;
+      for (const auto& segment : size.at("segments")) {
+        const std::string kind = segment.at("kind");
+        const int rows = segment.at("rows");
+        if (kind == "text") specs.push_back({Kind::text, rows});
+        if (kind == "ref_audio") specs.push_back({Kind::ref_audio, rows});
+        if (kind == "audio") specs.push_back({Kind::audio, rows});
+        if (kind == "video") specs.push_back({Kind::video, rows, size.at("latent_t").get<int>(), video_h, video_w});
+        if (kind == "ref_img") {
+          const int t = refs->at("kind") == "image" ? 1 : refs->at("latent_t").get<int>();
+          specs.push_back({Kind::ref_img, rows, t, refs->at("latent_h").get<int>() / 2, refs->at("latent_w").get<int>() / 2});
+          ++refs;
+        }
+      }
+      const Input in = make(specs);
+      check::require(in.segments.back().end == size.at("seq_len").get<int>(), name + ": the segments cover seq_len");
+      check_regroup(in, regroup(in));
+    }
+
+    // Every kind at once, two guides and two sheets, which real captures never have.
+    const Input all = make({{Kind::text, 6}, {Kind::cond, 8, 2, 2, 2}, {Kind::cond_audio, 4}, {Kind::ref_img, 6, 1, 2, 3},
+                            {Kind::ref_audio, 2}, {Kind::ref_img, 12, 3, 2, 2}, {Kind::ref_img, 4, 1, 2, 2}, {Kind::ref_img, 4, 2, 1, 2},
+                            {Kind::audio, 4}, {Kind::video, 12, 3, 2, 2}});
+    check_regroup(all, regroup(all));
+
+    // Lists PackedLayout cannot produce.
+    const std::vector<Spec> valid = {{Kind::text, 4}, {Kind::ref_img, 4, 1, 2, 2}, {Kind::ref_audio, 2}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}};
+    check_regroup(make(valid), regroup(make(valid)));
+    Input in = make(valid);
+    in.segments[2].begin -= 1;
+    expect_throw("overlap", in, "does not continue");
+    in = make(valid);
+    in.segments[2].begin += 1;
+    expect_throw("gap", in, "does not continue");
+    expect_throw("empty segment", make({{Kind::text, 4}, {Kind::ref_audio, 0}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}}), "is empty");
+    expect_throw("two texts", make({{Kind::text, 4}, {Kind::text, 2}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}}), "exactly one");
+    {
+      const Input t2i = make({{Kind::text, 4}, {Kind::video, 8, 1, 2, 4}});
+      const layout::Layout t2i_l = layout::regroup(t2i.segments, t2i.positions, t2i.tags);
+      check::require(t2i_l.rows == 12, "T2I no-audio layout rows mismatch");
+    }
+    expect_throw("two audios", make({{Kind::text, 4}, {Kind::audio, 2}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}}), "at most one");
+    expect_throw("no video", make({{Kind::text, 4}, {Kind::audio, 2}}), "exactly one");
+    expect_throw("video before audio", make({{Kind::text, 4}, {Kind::video, 8, 2, 2, 2}, {Kind::audio, 2}}), "out of the order");
+    expect_throw("reference after the video", make({{Kind::text, 4}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}, {Kind::ref_audio, 2}}), "out of the order");
+    expect_throw("keyframe after a reference", make({{Kind::text, 4}, {Kind::ref_img, 4, 1, 2, 2}, {Kind::cond, 4, 1, 2, 2}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}}), "out of the order");
+    expect_throw("odd audio rows", make({{Kind::text, 4}, {Kind::ref_audio, 3}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}}), "odd");
+    expect_throw("grid and rows disagree", make({{Kind::text, 4}, {Kind::ref_img, 5, 1, 2, 2}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}}), "has the grid");
+    expect_throw("grid on an audio segment", make({{Kind::text, 4}, {Kind::audio, 2, 1, 1, 2}, {Kind::video, 8, 2, 2, 2}}), "has the grid");
+    in = make(valid);
+    in.positions.pop_back();
+    expect_throw("positions", in, "positions");
+    in = make(valid);
+    in.tags.pop_back();
+    expect_throw("tags count", in, "one tag per text row");
+    in = make(valid);
+    in.tags[1] = 2;
+    expect_throw("tag value", in, "text tag");
+  });
+}

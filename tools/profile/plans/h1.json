@@ -1,0 +1,7 @@
+{"hold": "h1-calibration",
+ "renders": [
+  {"label": "crush05-r1-cold", "graph": "crush-05mp"},
+  {"label": "crush05-r2", "graph": "crush-05mp"},
+  {"label": "crush05-r3", "graph": "crush-05mp"},
+  {"label": "crush05-r4", "graph": "crush-05mp"}
+ ]}

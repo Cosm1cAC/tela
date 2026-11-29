@@ -1,0 +1,262 @@
+// The encoder cache on a real two-clip batch for one character: the crush clip and the same clip one frame later share the
+// sheet, the prompt text and the sound. The sheet is encoded once (the log shows the hit), the clip's own pieces are
+// encoded per clip, and the request packed from the batch's cached pieces equals, byte for byte, the one packed from a
+// fresh engine rendering that clip alone. The text encoder and the VAEs are not in the engine yet, so the encoders here are
+// stand-ins that make each piece a fixed function of the bytes it reads: a piece that was reused for other bytes, or
+// re-encoded for the same bytes, shows in the counts and in the request.
+#include "check.h"
+#include "engine/cache.h"
+#include "engine/media.h"
+#include "engine/request.h"
+#include "engine/stages.h"
+
+#include <unistd.h>
+
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <string>
+
+using namespace h3;
+namespace fs = std::filesystem;
+
+namespace {
+
+std::uint64_t hash_of(const void* data, std::size_t bytes, std::uint64_t h = 1469598103934665603ull) {
+  const auto* p = static_cast<const std::uint8_t*>(data);
+  for (std::size_t i = 0; i < bytes; ++i) h = (h ^ p[i]) * 1099511628211ull;
+  return h;
+}
+
+std::vector<float> values(std::size_t count, std::uint64_t seed) {
+  std::vector<float> out(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    std::uint64_t z = seed + 0x9E3779B97F4A7C15ull * (i + 1);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull, z = (z ^ (z >> 27)) * 0x94D049BB133111EBull, z ^= z >> 31;
+    out[i] = float(z >> 40) * 0x1p-24f - 0.5f;
+  }
+  return out;
+}
+
+struct Counts {
+  int prompt = 0, sheet = 0, guide = 0, sound = 0;
+  bool is_guide_broken = false;
+};
+
+std::size_t picture_bytes(int w, int h) { return std::size_t(w) * h * 3; }
+
+engine::Encoders stand_ins(Counts& counts) {
+  engine::Encoders e;
+  e.sheets = [&](const h3_inputs& in, const engine::Geometry& g) {
+    ++counts.sheet;
+    const std::vector<h3_picture> pics = engine::input_sheets(in);
+    std::vector<engine::Sheet> out;
+    out.reserve(pics.size());
+    for (std::size_t i = 0; i < pics.size(); ++i) {
+      const int h = g.sheets[i].height / 16, w = g.sheets[i].width / 16;
+      out.push_back(engine::Sheet{values(std::size_t(24) * h * w, hash_of(pics[i].rgb, picture_bytes(pics[i].width, pics[i].height))), h, w});
+    }
+    return out;
+  };
+  e.guide = [&](const h3_inputs& in, const engine::Geometry& g) {
+    ++counts.guide;
+    if (counts.is_guide_broken) throw std::runtime_error("the guide encoder failed");
+    const int t = (g.guide_frames - 5) / 17 * 5 + 2, h = g.guide_height / 16, w = g.guide_width / 16;
+    return engine::Guide{values(std::size_t(24) * t * h * w, hash_of(in.guide, std::size_t(g.guide_frames) * picture_bytes(in.guide_width, in.guide_height))), t, h, w};
+  };
+  e.sound = [&](const h3_inputs& in, const engine::Geometry& g) {
+    ++counts.sound;
+    const std::uint64_t h = hash_of(in.audio, std::size_t(g.sound_cut) * 2 * sizeof(float));
+    return engine::Sound{values(std::size_t(64) * g.reference_t, h), values(std::size_t(64) * g.audio_t, h + 1), g.reference_t, g.audio_t};
+  };
+  e.prompt = [&](const h3_inputs& in, const engine::Geometry& g) {
+    ++counts.prompt;
+    std::uint64_t h = hash_of(in.prompt, std::strlen(in.prompt));
+    for (const h3_picture& pic : engine::input_sheets(in)) h = hash_of(pic.rgb, picture_bytes(pic.width, pic.height), h);
+    h = hash_of(in.guide, std::size_t(g.guide_frames) * picture_bytes(in.guide_width, in.guide_height), h);
+    engine::Prompt p;
+    const std::vector<float> v = values(std::size_t(40) * model::text_dim, h);
+    for (float x : v) p.states.push_back(__nv_bfloat16(x));
+    p.tags.assign(40, 1);
+    return p;
+  };
+  return e;
+}
+
+// What a call writes to stderr, line by line.
+std::string logged(const std::function<void()>& call) {
+  const fs::path file = check::scratch("cache.log");
+  const int saved = dup(2);
+  std::FILE* out = std::fopen(file.c_str(), "w");
+  dup2(fileno(out), 2);
+  try {
+    call();
+  } catch (...) {
+    dup2(saved, 2), close(saved), std::fclose(out);
+    throw;
+  }
+  dup2(saved, 2), close(saved), std::fclose(out);
+  std::ifstream in(file);
+  std::string text((std::istreambuf_iterator<char>(in)), {});
+  fs::remove(file);
+  return text;
+}
+
+std::string bytes_of(const model::Request& request) {
+  const fs::path file = check::scratch("cache.safetensors");
+  engine::write_request(request, file);
+  std::ifstream in(file, std::ios::binary);
+  std::string bytes((std::istreambuf_iterator<char>(in)), {});
+  fs::remove(file);
+  return bytes;
+}
+
+void expect_counts(const char* when, const Counts& got, int prompt, int sheet, int guide, int sound) {
+  std::printf("%-34s encodes: prompt %d  sheet %d  guide %d  sound %d\n", when, got.prompt, got.sheet, got.guide, got.sound);
+  check::require(got.prompt == prompt && got.sheet == sheet && got.guide == guide && got.sound == sound,
+                 std::string(when) + ": expected encodes " + std::to_string(prompt) + "/" + std::to_string(sheet) + "/" + std::to_string(guide) + "/" + std::to_string(sound) + " (prompt/sheet/guide/sound)");
+}
+
+void expect_log(const std::string& log, const std::string& line) {
+  std::printf("  log: %s", log.c_str());
+  check::require(log == "cache " + line + "\n", "the log reads \"" + log + "\", expected \"cache " + line + "\"");
+}
+
+}  // namespace
+
+int main() {
+  return check::run("engine_cache", [] {
+    const engine::Clip clip = engine::read_clip(check::data("S1-01/input/crush-guide-3s.mp4"));
+    engine::Picture sheet = engine::read_picture(check::data("S1-01/input/soi-face.png"));
+    check::require(clip.count == 74, "the crush clip decoded to " + std::to_string(clip.count) + " frames, not 74");
+    const std::string prompt = "<Subject 1> is the woman of <Picture 1>.";
+
+    // Clip B is clip A one frame later: the same sheet, prompt and sound, a different guide.
+    h3_inputs a{};
+    a.guide = clip.frames.data(), a.guide_frames = 73, a.guide_width = clip.width, a.guide_height = clip.height, a.guide_fps = 24.f;
+    a.sheet = sheet.rgb.data(), a.sheet_width = sheet.width, a.sheet_height = sheet.height;
+    a.prompt = prompt.c_str();
+    a.audio = clip.audio.data(), a.audio_samples = clip.audio_samples, a.audio_rate = clip.audio_rate, a.audio_channels = 2;
+    a.seed = 1001;
+    h3_inputs b = a;
+    b.guide = clip.frames.data() + picture_bytes(clip.width, clip.height);
+
+    engine::PackSettings settings;
+    settings.megapixels = 0.5;
+    settings.knots = {1.f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.f};
+    const engine::Geometry g = engine::geometry(a, settings);
+
+    Counts batch;
+    engine::Cache cache("encoders-v1", stand_ins(batch));
+    const auto refresh = [&](const h3_inputs& in) { return cache.refresh(in, g); };
+    bool is_hit = true;
+
+    std::string log = logged([&] { is_hit = refresh(a).is_hit; });
+    expect_counts("clip A, cold", batch, 1, 1, 1, 1);
+    expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss");
+    check::require(!is_hit, "a cold render reported a cache hit");
+
+    log = logged([&] { is_hit = refresh(b).is_hit; });
+    expect_counts("clip B, same sheet and sound", batch, 2, 1, 2, 1);
+    expect_log(log, "prompt=miss sheet=hit guide=miss sound=hit");
+    check::require(!is_hit, "a render with a new guide reported a full cache hit");
+    const std::string batch_request = bytes_of(engine::pack(refresh(b).encoded, b, settings));
+    expect_counts("clip B again (all cached)", batch, 2, 1, 2, 1);
+
+    // The same clip alone, in a fresh engine, packs the same request bit for bit.
+    Counts alone;
+    engine::Cache fresh("encoders-v1", stand_ins(alone));
+    const std::string alone_request = bytes_of(engine::pack(fresh.refresh(b, g).encoded, b, settings));
+    expect_counts("clip B alone, fresh engine", alone, 1, 1, 1, 1);
+    check::require(batch_request == alone_request, "the batch's request for clip B is not the one rendered alone, bit for bit");
+    std::printf("clip B: the batch's request equals the one from a fresh engine (%zu bytes)\n", batch_request.size());
+
+    log = logged([&] { is_hit = refresh(b).is_hit; });
+    expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit");
+    check::require(is_hit, "the same inputs again were not a full hit");
+
+    // What changes, re-encodes only what reads it.
+    h3_inputs seed = b;
+    seed.seed = 1002;
+    log = logged([&] { is_hit = refresh(seed).is_hit; });
+    check::require(is_hit && batch.prompt == 2 && batch.guide == 2, "a new seed re-encoded something");
+    h3_inputs text = b;
+    const std::string other_prompt = prompt + " She waves.";
+    text.prompt = other_prompt.c_str();
+    log = logged([&] { refresh(text); });
+    expect_counts("another prompt text", batch, 3, 1, 2, 1);
+    expect_log(log, "prompt=miss sheet=hit guide=hit sound=hit");
+    refresh(b);
+    expect_counts("back to the first prompt", batch, 4, 1, 2, 1);
+    log = logged([&] { refresh(a); });
+    expect_counts("clip A after B (one slot per piece)", batch, 5, 1, 3, 1);
+    expect_log(log, "prompt=miss sheet=hit guide=miss sound=hit");
+
+    engine::Picture touched = sheet;
+    touched.rgb[picture_bytes(sheet.width, sheet.height) / 2] ^= 1;
+    h3_inputs one_byte = a;
+    one_byte.sheet = touched.rgb.data();
+    log = logged([&] { refresh(one_byte); });
+    expect_counts("one sheet byte changed", batch, 6, 2, 3, 1);
+    expect_log(log, "prompt=miss sheet=miss guide=hit sound=hit");
+
+    engine::Cache other_encoders("encoders-v2", stand_ins(batch));
+    log = logged([&] { is_hit = other_encoders.refresh(a, g).is_hit; });
+    expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss");
+    check::require(!is_hit, "encoders with another identity hit the cache");
+
+    // An encoder that throws leaves the cache usable: the retry encodes only what is still missing.
+    Counts flaky;
+    engine::Cache survivor("encoders-v1", stand_ins(flaky));
+    flaky.is_guide_broken = true;
+    check::require(check::error_of([&] { survivor.refresh(a, g); }).find("guide encoder failed") != std::string::npos, "the encoder's error was not passed on");
+    flaky.is_guide_broken = false;
+    survivor.refresh(a, g);
+    expect_counts("after a failed guide encode", flaky, 1, 1, 2, 1);
+
+    // Multi-sheet cache: sheet 2 byte change busts sheet + prompt, keeps guide + sound hit; bypass forces full miss.
+    {
+      engine::Picture sheet2 = sheet;
+      sheet2.rgb[0] ^= 0x5A;
+      h3_picture pics[2] = {
+          {sheet.rgb.data(), sheet.width, sheet.height, 0.0},
+          {sheet2.rgb.data(), sheet2.width, sheet2.height, 0.25},
+      };
+      h3_inputs m = a;
+      m.sheets = pics, m.sheet_count = 2;
+      const engine::Geometry gm = engine::geometry(m, settings);
+
+      Counts mc;
+      engine::Cache mcache("encoders-v1", stand_ins(mc));
+      log = logged([&] { is_hit = mcache.refresh(m, gm).is_hit; });
+      expect_counts("2-sheet cold", mc, 1, 1, 1, 1);
+      expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss");
+      check::require(!is_hit, "2-sheet cold must miss");
+
+      log = logged([&] { is_hit = mcache.refresh(m, gm).is_hit; });
+      expect_counts("2-sheet warm", mc, 1, 1, 1, 1);
+      expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit");
+      check::require(is_hit, "2-sheet repeat must hit");
+
+      // Changing 1 byte in sheet 2 busts sheet + prompt, keeps guide + sound hit.
+      engine::Picture sheet2_mod = sheet2;
+      sheet2_mod.rgb[picture_bytes(sheet2.width, sheet2.height) / 3] ^= 1;
+      h3_picture pics_mod[2] = {pics[0], {sheet2_mod.rgb.data(), sheet2_mod.width, sheet2_mod.height, 0.25}};
+      h3_inputs m_mod = m;
+      m_mod.sheets = pics_mod;
+      log = logged([&] { is_hit = mcache.refresh(m_mod, gm).is_hit; });
+      expect_counts("2-sheet, sheet 2 byte changed", mc, 2, 2, 1, 1);
+      expect_log(log, "prompt=miss sheet=miss guide=hit sound=hit");
+      check::require(!is_hit, "sheet 2 change must bust cache");
+
+      // encode-cache off (is_bypass=true) forces fresh encode on all 4 pieces.
+      log = logged([&] { is_hit = mcache.refresh(m_mod, gm, /*is_bypass=*/true).is_hit; });
+      expect_counts("2-sheet bypass (--encode-cache off)", mc, 3, 3, 2, 2);
+      expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss");
+      check::require(!is_hit, "bypass must report miss");
+    }
+  });
+}

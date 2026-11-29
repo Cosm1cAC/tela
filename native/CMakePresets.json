@@ -1,0 +1,97 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "dev",
+      "displayName": "RTX 3090 + RTX 4090 + RTX 5090 (sm_86, sm_89, sm_120) with tests: the gate build",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "86;89;120",
+        "H3_TESTS": "ON"
+      }
+    },
+    {
+      "name": "sm86",
+      "inherits": "dev",
+      "displayName": "RTX 3090 only (fast inner loop)",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "86"
+      }
+    },
+    {
+      "name": "sm89",
+      "inherits": "dev",
+      "displayName": "RTX 4090 only (fast inner loop)",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "89"
+      }
+    },
+    {
+      "name": "sm120",
+      "inherits": "dev",
+      "displayName": "RTX 5090 only: built, expected to work, untested (no hardware)",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "120"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev"
+    },
+    {
+      "name": "sm86",
+      "configurePreset": "sm86"
+    },
+    {
+      "name": "sm89",
+      "configurePreset": "sm89"
+    },
+    {
+      "name": "sm120",
+      "configurePreset": "sm120"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "output": {
+        "outputOnFailure": true
+      },
+      "displayName": "CPU tests only: GPU tests (l0, l1) run inside a hold, through gpu-run or flock",
+      "filter": {
+        "include": {
+          "label": "cpu"
+        }
+      }
+    }
+  ],
+  "workflowPresets": [
+    {
+      "name": "dev",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "dev"
+        },
+        {
+          "type": "build",
+          "name": "dev"
+        },
+        {
+          "type": "test",
+          "name": "dev"
+        }
+      ]
+    }
+  ]
+}

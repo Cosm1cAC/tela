@@ -1,0 +1,4 @@
+{"hold": "h2-nsys", "nsys": 2,
+ "renders": [
+  {"label": "crush092-nsys", "graph": "crush-092mp", "dump_latent": false, "dump_frames": false, "trace": {"nsys_steps": "1,3"}}
+ ]}

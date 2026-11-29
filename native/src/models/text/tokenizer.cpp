@@ -1,0 +1,528 @@
+// Qwen2 byte-level BPE + H3 added tokens: split added tokens longest-first, NFC-normalize via unicode.inc, run the
+// 7-alternative Qwen2 pre-tokenizer over code points, map bytes to GPT-2's unicode alphabet, merge by rank, look up ids.
+#include "models/text/tokenizer.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace h3::text_encoder {
+
+namespace {
+
+#include "models/text/unicode.inc"
+
+std::string read_file(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in) throw std::runtime_error("tokenizer: cannot open " + path.string());
+  const std::streamsize size = in.tellg();
+  std::string out(std::size_t(std::max<std::streamsize>(size, 0)), '\0');
+  in.seekg(0);
+  if (size > 0 && !in.read(out.data(), size)) throw std::runtime_error("tokenizer: failed reading " + path.string());
+  return out;
+}
+
+// [Agent] SAX parser streams vocab.json's 151K {token: id} pairs directly into vocab_, avoiding 300K DOM node allocations.
+struct VocabSax : nlohmann::json::json_sax_t {
+  std::unordered_map<std::string, std::int32_t>& vocab;
+  int depth = 0;
+  std::string current_key;
+
+  explicit VocabSax(std::unordered_map<std::string, std::int32_t>& v) : vocab(v) {}
+
+  bool null() override { return false; }
+  bool boolean(bool) override { return false; }
+  bool number_integer(number_integer_t val) override {
+    if (depth != 1) return false;
+    vocab.emplace(std::move(current_key), std::int32_t(val));
+    return true;
+  }
+  bool number_unsigned(number_unsigned_t val) override {
+    if (depth != 1) return false;
+    vocab.emplace(std::move(current_key), std::int32_t(val));
+    return true;
+  }
+  bool number_float(number_float_t, const string_t&) override { return false; }
+  bool string(string_t&) override { return false; }
+  bool binary(binary_t&) override { return false; }
+  bool start_object(std::size_t) override { return ++depth == 1; }
+  bool end_object() override { return --depth >= 0; }
+  bool start_array(std::size_t) override { return false; }
+  bool end_array() override { return false; }
+  bool key(string_t& val) override {
+    current_key = std::move(val);
+    return true;
+  }
+  bool parse_error(std::size_t, const std::string&, const nlohmann::json::exception& ex) override { throw ex; }
+};
+
+void append_utf8(std::uint32_t cp, std::string& out) {
+  if (cp < 0x80) {
+    out.push_back(char(cp));
+  } else if (cp < 0x800) {
+    out.push_back(char(0xC0 | (cp >> 6)));
+    out.push_back(char(0x80 | (cp & 0x3F)));
+  } else if (cp < 0x10000) {
+    out.push_back(char(0xE0 | (cp >> 12)));
+    out.push_back(char(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(char(0x80 | (cp & 0x3F)));
+  } else {
+    out.push_back(char(0xF0 | (cp >> 18)));
+    out.push_back(char(0x80 | ((cp >> 12) & 0x3F)));
+    out.push_back(char(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(char(0x80 | (cp & 0x3F)));
+  }
+}
+
+void decode_utf8(std::string_view s, std::vector<std::uint32_t>& out) {
+  const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
+  const std::size_t n = s.size();
+  std::size_t i = 0;
+  while (i < n) {
+    const std::uint8_t b0 = p[i];
+    if (b0 < 0x80) {
+      out.push_back(b0);
+      ++i;
+    } else if (b0 >= 0xC2 && b0 <= 0xDF && i + 1 < n && (p[i + 1] & 0xC0) == 0x80) {
+      out.push_back(((std::uint32_t(b0 & 0x1F) << 6) | (p[i + 1] & 0x3F)));
+      i += 2;
+    } else if (b0 >= 0xE0 && b0 <= 0xEF && i + 2 < n && (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80) {
+      const std::uint32_t cp = (std::uint32_t(b0 & 0x0F) << 12) | (std::uint32_t(p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F);
+      if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+        out.push_back(cp);
+        i += 3;
+      } else {
+        out.push_back(0xFFFD);
+        ++i;
+      }
+    } else if (b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < n && (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80 &&
+               (p[i + 3] & 0xC0) == 0x80) {
+      const std::uint32_t cp = (std::uint32_t(b0 & 0x07) << 18) | (std::uint32_t(p[i + 1] & 0x3F) << 12) |
+                               (std::uint32_t(p[i + 2] & 0x3F) << 6) | (p[i + 3] & 0x3F);
+      if (cp >= 0x10000 && cp <= 0x10FFFF) {
+        out.push_back(cp);
+        i += 4;
+      } else {
+        out.push_back(0xFFFD);
+        ++i;
+      }
+    } else {
+      out.push_back(0xFFFD);
+      ++i;
+    }
+  }
+}
+
+template <std::size_t N>
+bool in_ranges(std::uint32_t cp, const std::uint32_t (&table)[N][2]) {
+  std::size_t lo = 0, hi = N;
+  while (lo < hi) {
+    const std::size_t mid = lo + (hi - lo) / 2;
+    if (cp < table[mid][0]) hi = mid;
+    else if (cp > table[mid][1]) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+bool is_letter(std::uint32_t cp) {
+  if (cp < 0x80) return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+  return in_ranges(cp, letter_ranges);
+}
+
+bool is_number(std::uint32_t cp) {
+  if (cp < 0x80) return cp >= '0' && cp <= '9';
+  return in_ranges(cp, number_ranges);
+}
+
+bool is_space(std::uint32_t cp) {
+  if (cp < 0x80) return cp == ' ' || (cp >= '\t' && cp <= '\r');
+  return in_ranges(cp, space_ranges);
+}
+
+std::uint8_t combining_class(std::uint32_t cp) {
+  if (cp < 0x300) return 0;
+  std::size_t lo = 0, hi = std::size(combining_ranges);
+  while (lo < hi) {
+    const std::size_t mid = lo + (hi - lo) / 2;
+    if (cp < combining_ranges[mid][0]) hi = mid;
+    else if (cp > combining_ranges[mid][1]) lo = mid + 1;
+    else return std::uint8_t(combining_ranges[mid][2]);
+  }
+  return 0;
+}
+
+void decompose_cp(std::uint32_t cp, std::vector<std::uint32_t>& out) {
+  // Algorithmic Hangul NFD decomposition (SBase=0xAC00, LBase=0x1100, VBase=0x1161, TBase=0x11A7).
+  if (cp >= 0xAC00 && cp <= 0xD7A3) {
+    const std::uint32_t s = cp - 0xAC00;
+    out.push_back(0x1100 + s / 588);
+    out.push_back(0x1161 + (s % 588) / 28);
+    if (const std::uint32_t t = s % 28; t > 0) out.push_back(0x11A7 + t);
+    return;
+  }
+  if (cp >= 0x80) {
+    std::size_t lo = 0, hi = std::size(decomposition_index);
+    while (lo < hi) {
+      const std::size_t mid = lo + (hi - lo) / 2;
+      if (cp < decomposition_index[mid][0]) hi = mid;
+      else if (cp > decomposition_index[mid][0]) lo = mid + 1;
+      else {
+        const std::uint32_t off = decomposition_index[mid][1], len = decomposition_index[mid][2];
+        for (std::uint32_t k = 0; k < len; ++k) out.push_back(decomposition_pool[off + k]);
+        return;
+      }
+    }
+  }
+  out.push_back(cp);
+}
+
+std::optional<std::uint32_t> compose_pair(std::uint32_t a, std::uint32_t b) {
+  if (a >= 0x1100 && a <= 0x1112 && b >= 0x1161 && b <= 0x1175) {
+    return 0xAC00 + ((a - 0x1100) * 21 + (b - 0x1161)) * 28;
+  }
+  if (a >= 0xAC00 && a <= 0xD7A3 && ((a - 0xAC00) % 28) == 0 && b >= 0x11A8 && b <= 0x11C2) {
+    return a + (b - 0x11A7);
+  }
+  const std::uint64_t key = (std::uint64_t(a) << 32) | b;
+  std::size_t lo = 0, hi = std::size(composition_pairs);
+  while (lo < hi) {
+    const std::size_t mid = lo + (hi - lo) / 2;
+    const std::uint64_t cur = (std::uint64_t(composition_pairs[mid][0]) << 32) | composition_pairs[mid][1];
+    if (key < cur) hi = mid;
+    else if (key > cur) lo = mid + 1;
+    else return composition_pairs[mid][2];
+  }
+  return std::nullopt;
+}
+
+std::vector<std::uint32_t> nfc(std::string_view piece) {
+  bool is_ascii = true;
+  for (unsigned char c : piece) {
+    if (c >= 0x80) {
+      is_ascii = false;
+      break;
+    }
+  }
+  std::vector<std::uint32_t> out;
+  out.reserve(piece.size());
+  if (is_ascii) {
+    for (unsigned char c : piece) out.push_back(c);
+    return out;
+  }
+
+  std::vector<std::uint32_t> raw, nfd;
+  raw.reserve(piece.size());
+  decode_utf8(piece, raw);
+  nfd.reserve(raw.size() * 2);
+  for (std::uint32_t cp : raw) decompose_cp(cp, nfd);
+
+  // Canonical ordering: sort each contiguous run of combining marks (ccc > 0) stably by ccc.
+  for (std::size_t i = 0; i < nfd.size();) {
+    if (combining_class(nfd[i]) == 0) {
+      ++i;
+      continue;
+    }
+    std::size_t j = i + 1;
+    while (j < nfd.size() && combining_class(nfd[j]) > 0) ++j;
+    for (std::size_t a = i + 1; a < j; ++a) {
+      const std::uint32_t cur = nfd[a];
+      const std::uint8_t cur_ccc = combining_class(cur);
+      std::size_t b = a;
+      while (b > i && combining_class(nfd[b - 1]) > cur_ccc) {
+        nfd[b] = nfd[b - 1];
+        --b;
+      }
+      nfd[b] = cur;
+    }
+    i = j;
+  }
+
+  // Canonical composition (UAX #15).
+  std::size_t starter_idx = std::size_t(-1);
+  std::uint8_t last_ccc = 0;
+  for (std::uint32_t cp : nfd) {
+    const std::uint8_t ccc = combining_class(cp);
+    if (starter_idx != std::size_t(-1) && (last_ccc == 0 || last_ccc < ccc)) {
+      if (const auto composed = compose_pair(out[starter_idx], cp)) {
+        out[starter_idx] = *composed;
+        continue;
+      }
+    }
+    if (ccc == 0) {
+      starter_idx = out.size();
+      last_ccc = 0;
+    } else {
+      last_ccc = ccc;
+    }
+    out.push_back(cp);
+  }
+  return out;
+}
+
+// GPT-2's bytes_to_unicode mapping precomputed for all 256 byte values as 1- or 2-byte UTF-8 sequences.
+struct ByteUtf8Table {
+  std::array<std::array<char, 2>, 256> bytes{};
+  std::array<std::uint8_t, 256> len{};
+};
+
+constexpr ByteUtf8Table make_byte_table() {
+  ByteUtf8Table t{};
+  int extra = 0;
+  for (int b = 0; b < 256; ++b) {
+    const bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+    const std::uint32_t cp = direct ? std::uint32_t(b) : std::uint32_t(256 + extra++);
+    if (cp < 0x80) {
+      t.bytes[b][0] = char(cp);
+      t.len[b] = 1;
+    } else {
+      t.bytes[b][0] = char(0xC0 | (cp >> 6));
+      t.bytes[b][1] = char(0x80 | (cp & 0x3F));
+      t.len[b] = 2;
+    }
+  }
+  return t;
+}
+
+inline constexpr ByteUtf8Table byte_table = make_byte_table();
+
+std::uint32_t ascii_lower(std::uint32_t cp) { return (cp >= 'A' && cp <= 'Z') ? cp + 32 : cp; }
+
+// [Agent] Hand state machine over NFC code points matching Qwen2's 7-alternative regex:
+//   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+template <class Emit>
+void pretokenize(std::span<const std::uint32_t> cps, Emit&& emit) {
+  const std::size_t n = cps.size();
+  std::size_t i = 0;
+  while (i < n) {
+    // Alternative 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    if (cps[i] == '\'' && i + 1 < n) {
+      const std::uint32_t c1 = ascii_lower(cps[i + 1]);
+      if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+        emit(cps.subspan(i, 2));
+        i += 2;
+        continue;
+      }
+      if (i + 2 < n) {
+        const std::uint32_t c2 = ascii_lower(cps[i + 2]);
+        if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+          emit(cps.subspan(i, 3));
+          i += 3;
+          continue;
+        }
+      }
+    }
+
+    // Alternative 2: [^\r\n\p{L}\p{N}]?\p{L}+
+    if (is_letter(cps[i])) {
+      std::size_t j = i + 1;
+      while (j < n && is_letter(cps[j])) ++j;
+      emit(cps.subspan(i, j - i));
+      i = j;
+      continue;
+    }
+    if (cps[i] != '\r' && cps[i] != '\n' && !is_number(cps[i]) && i + 1 < n && is_letter(cps[i + 1])) {
+      std::size_t j = i + 2;
+      while (j < n && is_letter(cps[j])) ++j;
+      emit(cps.subspan(i, j - i));
+      i = j;
+      continue;
+    }
+
+    // Alternative 3: \p{N} (single digit/number code point)
+    if (is_number(cps[i])) {
+      emit(cps.subspan(i, 1));
+      ++i;
+      continue;
+    }
+
+    // Alternative 4:  ?[^\s\p{L}\p{N}]+[\r\n]*
+    const auto is_punct = [](std::uint32_t cp) { return !is_space(cp) && !is_letter(cp) && !is_number(cp); };
+    if (is_punct(cps[i]) || (cps[i] == ' ' && i + 1 < n && is_punct(cps[i + 1]))) {
+      std::size_t j = (cps[i] == ' ') ? i + 2 : i + 1;
+      while (j < n && is_punct(cps[j])) ++j;
+      while (j < n && (cps[j] == '\r' || cps[j] == '\n')) ++j;
+      emit(cps.subspan(i, j - i));
+      i = j;
+      continue;
+    }
+
+    // Alternatives 5, 6, 7 all start with \s (which includes \r and \n). Scan the full \s run once.
+    std::size_t k = i;
+    std::size_t last_nl = std::size_t(-1);
+    while (k < n && is_space(cps[k])) {
+      if (cps[k] == '\r' || cps[k] == '\n') last_nl = k;
+      ++k;
+    }
+
+    // Alternative 5: \s*[\r\n]+ (greedy \s* consumes up to the last \r/\n in the whitespace run)
+    if (last_nl != std::size_t(-1)) {
+      emit(cps.subspan(i, last_nl + 1 - i));
+      i = last_nl + 1;
+      continue;
+    }
+
+    // Alternative 6: \s+(?!\S) (run up to EOF, or all but the last \s before a non-space \S)
+    if (k == n) {
+      emit(cps.subspan(i, k - i));
+      i = k;
+      continue;
+    }
+    if (k - i > 1) {
+      emit(cps.subspan(i, k - 1 - i));
+      i = k - 1;
+      continue;
+    }
+
+    // Alternative 7: \s+
+    emit(cps.subspan(i, k - i));
+    i = k;
+  }
+}
+
+void bpe_encode(std::span<const std::uint32_t> cps, const std::unordered_map<std::string, std::int32_t>& vocab,
+                const std::unordered_map<std::string, int>& ranks, std::vector<std::int32_t>& out) {
+  std::string utf8;
+  utf8.reserve(cps.size() * 2);
+  for (std::uint32_t cp : cps) append_utf8(cp, utf8);
+
+  std::vector<std::string> word;
+  word.reserve(utf8.size());
+  for (unsigned char b : utf8) word.emplace_back(byte_table.bytes[b].data(), byte_table.len[b]);
+
+  std::string pair_key;
+  while (word.size() > 1) {
+    int best_rank = -1;
+    std::size_t best_idx = 0;
+    for (std::size_t i = 0; i + 1 < word.size(); ++i) {
+      pair_key.clear();
+      pair_key.append(word[i]);
+      pair_key.push_back(' ');
+      pair_key.append(word[i + 1]);
+      if (const auto it = ranks.find(pair_key); it != ranks.end() && (best_rank < 0 || it->second < best_rank)) {
+        best_rank = it->second;
+        best_idx = i;
+      }
+    }
+    if (best_rank < 0) break;
+
+    const std::string first = word[best_idx];
+    const std::string second = word[best_idx + 1];
+    std::size_t write = 0;
+    for (std::size_t i = 0; i < word.size();) {
+      if (i + 1 < word.size() && word[i] == first && word[i + 1] == second) {
+        word[write] = first + second;
+        ++write;
+        i += 2;
+      } else {
+        if (write != i) word[write] = std::move(word[i]);
+        ++write;
+        ++i;
+      }
+    }
+    word.resize(write);
+  }
+
+  for (const std::string& piece : word) {
+    const auto it = vocab.find(piece);
+    if (it == vocab.end()) throw std::runtime_error("tokenizer: BPE piece missing from vocab: " + piece);
+    out.push_back(it->second);
+  }
+}
+
+void encode_chunk(std::string_view chunk, const std::unordered_map<std::string, std::int32_t>& vocab,
+                  const std::unordered_map<std::string, int>& ranks, std::vector<std::int32_t>& out) {
+  if (chunk.empty()) return;
+  const std::vector<std::uint32_t> cps = nfc(chunk);
+  pretokenize(cps, [&](std::span<const std::uint32_t> tok) { bpe_encode(tok, vocab, ranks, out); });
+}
+
+}  // namespace
+
+Tokenizer::Tokenizer(const std::filesystem::path& dir) {
+  vocab_.reserve(550000);
+  {
+    const std::string json_buf = read_file(dir / "vocab.json");
+    VocabSax sax(vocab_);
+    if (!nlohmann::json::sax_parse(json_buf, &sax) || sax.depth != 0)
+      throw std::runtime_error("tokenizer: malformed vocab.json in " + dir.string());
+  }
+
+  ranks_.reserve(550000);
+  {
+    const std::string merges_buf = read_file(dir / "merges.txt");
+    const std::string_view sv(merges_buf);
+    std::size_t pos = 0;
+    int rank = 0;
+    while (pos < sv.size()) {
+      std::size_t nl = sv.find('\n', pos);
+      if (nl == std::string_view::npos) nl = sv.size();
+      std::string_view line = sv.substr(pos, nl - pos);
+      if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+      pos = nl + 1;
+      if (line.empty() || (rank == 0 && line.starts_with("#version:"))) continue;
+      ranks_.emplace(std::string(line), rank++);
+    }
+  }
+
+  const auto cfg = nlohmann::json::parse(read_file(dir / "tokenizer_config.json"));
+  std::unordered_map<std::string, std::int32_t> added_map;
+  if (cfg.contains("added_tokens_decoder")) {
+    for (const auto& [id_str, entry] : cfg.at("added_tokens_decoder").items()) {
+      added_map.emplace(entry.at("content").get<std::string>(), std::int32_t(std::stoi(id_str)));
+    }
+  }
+  constexpr std::pair<const char*, std::int32_t> h3_extras[] = {
+      {"<d>", 151669},           {"</d>", 151670},          {"<|cutoff|>", 151671},      {"<|lyrics_start|>", 151672},
+      {"<|lyrics_end|>", 151673}, {"<|caption_start|>", 151674}, {"<|caption_end|>", 151675},
+  };
+  for (const auto& [tok, id] : h3_extras) added_map.try_emplace(tok, id);
+
+  added_.assign(added_map.begin(), added_map.end());
+  std::sort(added_.begin(), added_.end(), [](const auto& a, const auto& b) {
+    return a.first.size() != b.first.size() ? a.first.size() > b.first.size() : a.second < b.second;
+  });
+}
+
+std::vector<std::int32_t> Tokenizer::encode(std::string_view text) const {
+  std::vector<std::int32_t> out;
+  if (text.empty()) return out;
+
+  std::array<bool, 256> starts_added{};
+  for (const auto& [tok, _] : added_) {
+    if (!tok.empty()) starts_added[std::uint8_t(tok[0])] = true;
+  }
+
+  std::size_t chunk_start = 0;
+  std::size_t i = 0;
+  while (i < text.size()) {
+    if (starts_added[std::uint8_t(text[i])]) {
+      const std::string_view rest = text.substr(i);
+      const auto it = std::find_if(added_.begin(), added_.end(), [&](const auto& p) { return rest.starts_with(p.first); });
+      if (it != added_.end()) {
+        encode_chunk(text.substr(chunk_start, i - chunk_start), vocab_, ranks_, out);
+        out.push_back(it->second);
+        i += it->first.size();
+        chunk_start = i;
+        continue;
+      }
+    }
+    ++i;
+  }
+  encode_chunk(text.substr(chunk_start), vocab_, ranks_, out);
+  return out;
+}
+
+}  // namespace h3::text_encoder

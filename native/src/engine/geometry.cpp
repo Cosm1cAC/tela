@@ -1,0 +1,143 @@
+// geometry(): every size of a render, decided once from the inputs; the encoders and pack both read its answer.
+#include "engine/stages.h"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <utility>
+
+namespace h3::engine {
+
+namespace {
+
+constexpr double fps = 24, audio_hz = 40;
+constexpr int canvas_multiple = 32, feed_multiple = 16;
+constexpr int canvas_short_edge = 768, canvas_max_pixels = 768 * 1344;  // the reference node's canvas for a video
+constexpr int audio_vae_rate = 32000, samples_per_step = audio_vae_rate / int(audio_hz);
+
+// [Agent] The workflow rounds with Python's round(), which sends a half to the even neighbour (11.5 → 12, 20.5 → 20);
+// std::nearbyint does the same in the default rounding mode, so a size that lands on a half comes out equal.
+int round_to(double value, int multiple) { return int(std::nearbyint(value / multiple)) * multiple; }
+
+// LabSize "from image": the guide's shape at a megapixel target (1 MP = 1024²), each side rounded to the multiple.
+std::pair<int, int> fit(int width, int height, double megapixels, int multiple) {
+  const double scale = std::sqrt(megapixels * 1024 * 1024 / (double(width) * height));
+  return {round_to(width * scale, multiple), round_to(height * scale, multiple)};
+}
+
+// [Agent] The reference node's canvas for a video: a 768 short edge capped at 768 x 1344 pixels, both sides rounded to 32. A feed
+// smaller than the canvas keeps its own size, rounded; a larger one is scaled to the canvas.
+std::pair<int, int> reference_canvas(int width, int height) {
+  const double ratio = double(width) / height;
+  double w = ratio >= 1 ? canvas_short_edge * ratio : canvas_short_edge, h = ratio >= 1 ? canvas_short_edge : canvas_short_edge / ratio;
+  if (w * h > canvas_max_pixels) {
+    const double scale = std::sqrt(double(canvas_max_pixels) / (w * h));
+    w *= scale, h *= scale;
+  }
+  const int canvas_w = std::max(canvas_multiple, round_to(w, canvas_multiple)), canvas_h = std::max(canvas_multiple, round_to(h, canvas_multiple));
+  if (width * height < canvas_w * canvas_h)
+    return {std::max(canvas_multiple, round_to(width, canvas_multiple)), std::max(canvas_multiple, round_to(height, canvas_multiple))};
+  return {canvas_w, canvas_h};
+}
+
+// H3 clips are 17n + 5 frames: the video VAE packs 4 frames per latent after the first and the model's grid steps by 17.
+int clip_frames(int count) { return (count - 5) / 17 * 17 + 5; }
+
+}  // namespace
+
+int latent_frames(int frames) {
+  if (frames <= 0) return 0;
+  if (frames == 1) return 1;
+  return frames <= 5 ? 2 : (frames - 5) / 17 * 5 + 2;
+}
+
+std::vector<h3_picture> input_sheets(const h3_inputs& in) {
+  if (in.sheet_count < 0) throw std::runtime_error("inputs: sheet_count must not be negative");
+  if (in.sheet_count > 0) {
+    if (!in.sheets) throw std::runtime_error("inputs: sheets is NULL with positive sheet_count");
+    return {in.sheets, in.sheets + in.sheet_count};
+  }
+  if (!in.sheet && in.sheet_width == 0 && in.sheet_height == 0) return {};
+  return {h3_picture{in.sheet, in.sheet_width, in.sheet_height, 0.0}};
+}
+
+Geometry geometry(const h3_inputs& in, const PackSettings& settings) {
+  const auto refuse = [](const std::string& what) { throw std::runtime_error("inputs: " + what); };
+  const bool has_guide = in.guide != nullptr || in.guide_frames > 0 || in.guide_width > 0 || in.guide_height > 0;
+  if (has_guide) {
+    if (in.guide_frames < 5 || std::min(in.guide_width, in.guide_height) <= 0)
+      refuse("the guide needs at least 5 frames of a positive size");
+    if (std::abs(in.guide_fps - fps) > 1e-3)
+      refuse("the guide is " + std::to_string(in.guide_fps) + " fps, the engine renders at 24");
+  }
+  const std::vector<h3_picture> pics = input_sheets(in);
+  for (std::size_t i = 0; i < pics.size(); ++i) {
+    if (std::min(pics[i].width, pics[i].height) <= 0)
+      refuse(pics.size() == 1 ? "the sheet has no pixels" : "sheet " + std::to_string(i + 1) + " has no pixels");
+    if (!std::isfinite(pics[i].megapixels) || pics[i].megapixels < 0)
+      refuse("sheet " + std::to_string(i + 1) + " megapixels must be non-negative");
+  }
+  if (in.frames < 0) refuse("frames must be non-negative");
+
+  Geometry g;
+  if (in.frames == 1) {
+    g.frames = 1;
+  } else if (in.frames > 1) {
+    g.frames = std::max(5, in.frames);
+    while (g.frames % 17 != 5) ++g.frames;
+  } else {
+    g.frames = has_guide ? clip_frames(in.guide_frames) : 73;
+  }
+  if (in.width || in.height) {
+    if (in.width % canvas_multiple || in.height % canvas_multiple || std::min(in.width, in.height) <= 0)
+      refuse("the output size " + std::to_string(in.width) + "x" + std::to_string(in.height) + " is not a positive multiple of 32");
+    g.width = in.width, g.height = in.height;
+  } else if (has_guide) {
+    std::tie(g.width, g.height) = fit(in.guide_width, in.guide_height, settings.megapixels, canvas_multiple);
+  } else if (!pics.empty()) {
+    std::tie(g.width, g.height) = fit(pics[0].width, pics[0].height, settings.megapixels, canvas_multiple);
+  } else if (g.frames == 1) {
+    std::tie(g.width, g.height) = fit(1, 1, settings.megapixels, canvas_multiple);
+  } else {
+    std::tie(g.width, g.height) = fit(16, 9, settings.megapixels, canvas_multiple);
+  }
+  g.video_t = latent_frames(g.frames);
+  g.audio_t = (g.frames == 1) ? 0 : int(std::nearbyint(g.frames / fps * audio_hz));
+
+  if (has_guide && g.frames >= 5) {
+    g.guide_frames = clip_frames(std::min(in.guide_frames, g.frames));
+    std::tie(g.guide_feed_width, g.guide_feed_height) = fit(in.guide_width, in.guide_height, settings.guide_megapixels, feed_multiple);
+    std::tie(g.guide_width, g.guide_height) = reference_canvas(g.guide_feed_width, g.guide_feed_height);
+  }
+
+  // Each sheet is scaled down to its own megapixels, sheet_megapixels, or the output's pixel area, never up, rounded to 32.
+  if (settings.sheet_megapixels && (!std::isfinite(*settings.sheet_megapixels) || *settings.sheet_megapixels <= 0))
+    refuse("sheet_megapixels must be positive");
+  const double default_pixels = settings.sheet_megapixels ? *settings.sheet_megapixels * 1024 * 1024 : double(g.width) * g.height;
+  g.sheets.reserve(pics.size());
+  for (const h3_picture& pic : pics) {
+    const double sheet_pixels = pic.megapixels > 0 ? pic.megapixels * 1024 * 1024 : default_pixels;
+    const double scale = std::min(1.0, std::sqrt(sheet_pixels / (double(pic.width) * pic.height)));
+    g.sheets.push_back({std::max(canvas_multiple, round_to(pic.width * scale, canvas_multiple)),
+                        std::max(canvas_multiple, round_to(pic.height * scale, canvas_multiple))});
+  }
+  g.sheet_width = g.sheets.empty() ? 0 : g.sheets[0].width;
+  g.sheet_height = g.sheets.empty() ? 0 : g.sheets[0].height;
+
+  // [Agent] The H3 node cuts the clip's sound to the video's duration at its own rate (48 kHz: 146,000 samples for 73 frames),
+  // resamples it to the audio VAE's 32 kHz (the length rounds up: 97,334), and the VAE wrapper then keeps whole steps of it
+  // from the middle: 121 x 800 samples starting at (97,334 mod 800) / 2 = 267. The target is a different read of the same
+  // sound: audio_t steps from sample 0, so the encoders get both windows from this one answer.
+  if (in.audio && g.audio_t > 0) {
+    if (in.audio_rate <= 0 || in.audio_channels < 1 || in.audio_channels > 2) refuse("the sound needs a sample rate and one or two channels");
+    g.sound_cut = int(std::min<double>(in.audio_samples, std::nearbyint(g.frames / fps * in.audio_rate)));
+    g.sound_samples = int((std::int64_t(g.sound_cut) * audio_vae_rate + in.audio_rate - 1) / in.audio_rate);
+    g.reference_t = g.sound_samples / samples_per_step;
+    g.reference_offset = g.sound_samples % samples_per_step / 2;
+  }
+  return g;
+}
+
+}  // namespace h3::engine

@@ -1,0 +1,100 @@
+// place(): on random slot sets, no two slots alive at the same time share a byte, every offset is aligned, and with
+// equal sizes the peak is the most bytes alive at one phase.
+#include <algorithm>
+#include <cstdio>
+#include <random>
+#include <stdexcept>
+#include <string>
+
+#include "check.h"
+#include "core/arena.h"
+#include "core/bump.h"
+
+namespace {
+
+using check::require;
+using h3::Slot;
+
+std::size_t most_alive(const std::vector<Slot>& slots) {
+  std::size_t most = 0;
+  for (int phase = 0; phase <= 20; ++phase) {
+    std::size_t alive = 0;
+    for (const Slot& slot : slots)
+      if (slot.first <= phase && phase <= slot.last) alive += slot.bytes;
+    most = std::max(most, alive);
+  }
+  return most;
+}
+
+void check_placement(const std::vector<Slot>& slots, const h3::Placement& placement, int set) {
+  const std::string where = " in set " + std::to_string(set);
+  require(placement.offsets.size() == slots.size(), "one offset per slot" + where);
+  std::size_t end = 0;
+  for (std::size_t i = 0; i < slots.size(); ++i) {
+    require(placement.offsets[i] % 256 == 0, "offset not aligned" + where);
+    end = std::max(end, placement.offsets[i] + slots[i].bytes);
+    for (std::size_t j = i + 1; j < slots.size(); ++j) {
+      const bool is_alive_together = slots[i].first <= slots[j].last && slots[j].first <= slots[i].last;
+      const bool is_disjoint = placement.offsets[i] + slots[i].bytes <= placement.offsets[j] ||
+                               placement.offsets[j] + slots[j].bytes <= placement.offsets[i];
+      require(!is_alive_together || is_disjoint, "two live slots share a byte" + where);
+    }
+  }
+  require(placement.peak == end, "peak is not the end of the highest slot" + where);
+  require(placement.peak >= most_alive(slots), "peak below the bytes alive at one phase" + where);
+}
+
+}  // namespace
+
+int main() {
+  return check::run("core_arena", [] {
+    std::mt19937 random(20261127);
+    auto draw = [&](int low, int high) { return std::uniform_int_distribution<int>(low, high)(random); };
+    for (int set = 0; set < 1000; ++set) {
+      std::vector<Slot> slots(draw(1, 60));
+      for (Slot& slot : slots) {
+        slot.bytes = draw(0, 100000);
+        slot.first = draw(0, 20);
+        slot.last = draw(slot.first, 20);
+      }
+      check_placement(slots, h3::place(slots), set);
+    }
+    for (int set = 0; set < 1000; ++set) {
+      const std::size_t bytes = 256 * draw(1, 40);
+      std::vector<Slot> slots(draw(1, 60));
+      for (Slot& slot : slots) {
+        slot.bytes = bytes;
+        slot.first = draw(0, 20);
+        slot.last = draw(slot.first, 20);
+      }
+      const h3::Placement placement = h3::place(slots);
+      check_placement(slots, placement, set);
+      require(placement.peak == most_alive(slots), "equal sizes: peak is not the most bytes alive, set " + std::to_string(set));
+    }
+
+    // Bump: measure + fork/take_max matches over() pointers, alignment, and throws on overflow or null base.
+    h3::Bump m = h3::Bump::measure();
+    require(m.alloc<float>(3) == nullptr && m.offset == 12, "measure returns null and advances offset");
+    h3::Bump ma = m.fork(), mb = m.fork();
+    ma.alloc<double>(10);
+    mb.alloc<float>(40);
+    m.take_max(ma);
+    m.take_max(mb);
+    require(m.offset == 256 + 160, "take_max keeps larger forked branch");
+    alignas(256) std::byte backing[512];
+    h3::Bump b = h3::Bump::over(backing, m.offset);
+    float* p0 = b.alloc<float>(3);
+    h3::Bump ba = b.fork(), bb = b.fork();
+    double* pa = ba.alloc<double>(10);
+    float* pb = bb.alloc<float>(40);
+    b.take_max(ba);
+    b.take_max(bb);
+    require(p0 == reinterpret_cast<float*>(backing), "first alloc at base");
+    require(reinterpret_cast<std::byte*>(pa) == backing + 256 && reinterpret_cast<std::byte*>(pb) == backing + 256,
+            "forked branches alias at aligned offset");
+    require(b.offset == m.offset, "over matches measure size");
+    require(!check::error_of([&] { h3::Bump::over(backing, m.offset - 1).alloc<std::byte>(m.offset); }).empty(),
+            "overflow throws");
+    require(!check::error_of([&] { (void)h3::Bump::over(nullptr, 16); }).empty(), "null base throws");
+  });
+}

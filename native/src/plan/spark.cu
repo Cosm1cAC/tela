@@ -1,0 +1,123 @@
+// Spark-H3 plan: [guide | target] video in grid order first, the landmark-tree reblock per head, routed key tiles.
+#include "plan/cache.h"
+#include "plan/plan.h"
+
+#include "core/check.h"
+#include "core/math.h"
+#include "kernels/attn/reuse.h"
+#include "kernels/attn/spark/reblock.h"
+
+#include <cstdint>
+#include <stdexcept>
+
+namespace h3::plan {
+namespace {
+
+bool is_sparse(const layout::Segment& s) { return s.kind == layout::Kind::video || (s.kind == layout::Kind::ref_img && s.t > 1); }
+
+int sparse_rows(const layout::Layout& layout) {
+  int n = 0;
+  for (const layout::Segment& s : layout.segments)
+    if (is_sparse(s)) n += s.end - s.begin;
+  return n;
+}
+
+// The q samples of the planner: the guide and the target are two segments, so Spark plans them on one flat grid.
+std::vector<std::int32_t> samples(const layout::Layout& layout) { return attn::reblock_samples({1, 1, sparse_rows(layout)}); }
+
+}  // namespace
+
+// [Agent] Spark's landmark midpoints and Hilbert samples are taken by index over the sparse prefix, and its exact rows
+// share 64-row key tiles whose order sets each tile's max: so this order is part of Spark's plan, copied from it.
+SparkOrder spark_order(const layout::Layout& layout) {
+  SparkOrder order;
+  for (const layout::Segment& s : layout.segments)
+    if (is_sparse(s))
+      for (int r = s.begin; r < s.end; ++r) order.rows.push_back(r);
+  order.sparse_rows = int(order.rows.size());
+  for (const layout::Segment& s : layout.segments)
+    if (!is_sparse(s))
+      for (int r = s.begin; r < s.end; ++r) order.rows.push_back(r);
+  return order;
+}
+
+int spark_sparse_rows(const layout::Layout& layout) { return sparse_rows(layout); }
+
+std::size_t spark_state_bytes(const layout::Layout& layout, int heads) {
+  return round_up(std::size_t(heads) * layout.rows * 4, 256) + round_up(samples(layout).size() * 4, 256);
+}
+
+// [Agent] Only the two permutations live from plan::make into attend(); reblock's own temporary workspace borrows
+// args.workspace while attend() has not started yet.
+std::size_t spark_scratch_bytes(const layout::Layout& layout, int heads) {
+  const int sparse = sparse_rows(layout);
+  return 2 * round_up(std::size_t(heads) * sparse * 4, 256);
+}
+
+void begin_spark(const layout::Layout& layout, int heads, void* state, cudaStream_t stream) {
+  const SparkOrder order = spark_order(layout);
+  std::vector<std::int32_t> table(std::size_t(heads) * layout.rows);
+  for (int h = 0; h < heads; ++h)
+    for (int r = 0; r < layout.rows; ++r) table[std::size_t(h) * layout.rows + r] = layout.engine_row[order.rows[r]];
+  const std::vector<std::int32_t> q_samples = samples(layout);
+  auto* at = static_cast<char*>(state);
+  CUDA_CHECK(cudaMemcpyAsync(at, table.data(), table.size() * 4, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(at + round_up(table.size() * 4, 256), q_samples.data(), q_samples.size() * 4, cudaMemcpyHostToDevice, stream));
+}
+
+// [Agent] `state` here is Spark's part of the seam's state (after the dense tables). The planner reads the raw qkv rows
+// through attend()'s own Source, so it norms and ropes with the same code the kernel does, using args.workspace for its
+// temporary buffers before attend() runs. On Reuse::load, plan::make already filled post-RoPE BF16 qkv (Input::normed),
+// and query_permutation is stably compacted so active video rows precede inactive guide rows.
+attn::Plan make_spark(const Settings& settings, const Position& at, const attn::Rows& rows, const attn::Args& args,
+                      ReblockCache* reblock_cache, void* state, void* scratch, cudaStream_t stream) {
+  const layout::Layout& layout = *at.layout;
+  if (args.rows != layout.rows) throw std::runtime_error("spark plan: attention has " + std::to_string(args.rows) + " rows, the layout " + std::to_string(layout.rows));
+  const int sparse = sparse_rows(layout), heads = args.heads;
+  const std::size_t perm_stride = round_up(std::size_t(heads) * sparse * 4, 256);
+  const std::size_t planner_bytes = attn::reblock_bytes(sparse, heads);
+  if (!args.workspace || args.workspace_bytes < planner_bytes)
+    throw std::runtime_error("spark plan: attention workspace smaller than reblock_bytes()");
+  const std::size_t qkv_bytes = std::size_t(layout.rows) * 3 * heads * attn::head_dim * sizeof(__nv_bfloat16);
+  if (overlaps(args.workspace, planner_bytes, args.qkv, qkv_bytes))
+    throw std::runtime_error("spark plan: reblock workspace overlaps qkv");
+  if (overlaps(args.workspace, planner_bytes, scratch, 2 * perm_stride))
+    throw std::runtime_error("spark plan: reblock workspace overlaps permutations");
+  const auto* order = static_cast<const std::int32_t*>(state);
+  const auto* q_samples = reinterpret_cast<const std::int32_t*>(static_cast<const char*>(state) + round_up(std::size_t(heads) * layout.rows * 4, 256));
+  auto* query_permutation = static_cast<std::int32_t*>(scratch);
+  auto* key_permutation = reinterpret_cast<std::int32_t*>(static_cast<char*>(scratch) + perm_stride);
+  const attn::Domain domain{.rows = order, .samples = q_samples, .video_tokens = sparse, .heads = heads};
+  attn::Source src = attn::source(args, rows.active_rows);
+  if (rows.reuse == attn::Reuse::load) src.input = attn::Input::normed;
+  // [Agent] Cross-step reblock reuse: even Spark steps compute reblock() and async-D2H cache key_permutation behind
+  // attend(); odd Spark steps restore the cached permutation via H2D, cutting reblock cost in half (4x -> 2x).
+  if (reblock_cache) reblock_cache->wait_d2h(stream);
+  const int warmup = warmup_steps(settings, at.steps);
+  const int spark_idx = at.step - warmup;
+  const bool want_reuse = reblock_cache && at.steps >= warmup + 2 && spark_idx > 0 && ((spark_idx & 1) == 1) &&
+                          reblock_cache->can_reuse(at.block, at.step, sparse, heads);
+  if (want_reuse) {
+    reblock_cache->load_async(at.block, at.step, key_permutation, stream);
+  } else {
+    attn::reblock(src, domain, nullptr, args.workspace, key_permutation, key_permutation, stream);
+    if (reblock_cache && at.steps >= warmup + 2 && spark_idx >= 0 && ((spark_idx & 1) == 0))
+      reblock_cache->store_async(at.block, at.step, key_permutation, stream);
+  }
+  if (rows.reuse == attn::Reuse::load)
+    attn::compact_query_permutation(key_permutation, order, layout.rows, sparse, heads, rows.active_rows,
+                                    query_permutation, stream);
+  else
+    query_permutation = key_permutation;
+  attn::Plan plan;
+  plan.keys = attn::Keys::routed;
+  plan.order = order;
+  plan.sparse_rows = sparse;
+  plan.topk = settings.topk;
+  plan.tau = settings.tau;
+  plan.query_permutation = query_permutation;
+  plan.key_permutation = key_permutation;
+  return plan;
+}
+
+}  // namespace h3::plan

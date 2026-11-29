@@ -1,0 +1,6 @@
+# Sfumato tela default preset (auto-resolved when --preset and --checkpoint are omitted)
+checkpoint=Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors
+lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1
+lora=MMH3-RealismSlider-V1.safetensors:1.5
+knots=1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0
+spark=on

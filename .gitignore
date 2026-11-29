@@ -1,0 +1,9 @@
+work/
+*.safetensors
+*.mp4
+*.npy
+*.pt
+build*/
+__pycache__/
+
+.env

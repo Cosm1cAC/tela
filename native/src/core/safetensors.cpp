@@ -1,0 +1,219 @@
+// safetensors: mmap reader and writer.
+#include "core/safetensors.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include "core/os.h"
+
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+
+namespace h3 {
+namespace {
+
+struct DtypeInfo {
+  Dtype dtype;
+  const char* name;
+  std::size_t size;
+};
+constexpr std::array<DtypeInfo, 8> kDtypes{{{Dtype::f32, "F32", 4}, {Dtype::f16, "F16", 2}, {Dtype::bf16, "BF16", 2},
+                                            {Dtype::i8, "I8", 1},   {Dtype::u8, "U8", 1},   {Dtype::i32, "I32", 4},
+                                            {Dtype::i64, "I64", 8}, {Dtype::f64, "F64", 8}}};
+
+const DtypeInfo& info(Dtype dtype) {
+  return *std::find_if(kDtypes.begin(), kDtypes.end(), [&](const DtypeInfo& d) { return d.dtype == dtype; });
+}
+
+[[noreturn]] void fail(const std::filesystem::path& file, const std::string& what) {
+  throw std::runtime_error(file.string() + ": " + what);
+}
+
+bool byte_size_checked(const std::vector<std::int64_t>& shape, std::size_t elem_size, std::size_t& out) {
+  std::size_t bytes = elem_size;
+  for (std::int64_t dim : shape) {
+    if (dim < 0) return false;
+    const auto u = static_cast<std::size_t>(dim);
+    if (u != 0 && bytes > std::size_t(-1) / u) return false;
+    bytes *= u;
+  }
+  out = bytes;
+  return true;
+}
+
+}  // namespace
+
+Safetensors::Safetensors(const std::filesystem::path& file) : file_(file) {
+  auto mapped = std::make_unique<os::MappedFile>(file);
+  if (mapped->size() < 8) fail(file, "not a safetensors file (shorter than the 8-byte header length)");
+  map_bytes_ = mapped->size();
+  const std::byte* bytes = mapped->data();
+    std::uint64_t header_bytes;
+    std::memcpy(&header_bytes, bytes, 8);  // little-endian, as every machine we run on
+    if (header_bytes > map_bytes_ - 8) fail(file, "header length " + std::to_string(header_bytes) + " runs past the file");
+    const std::byte* data = bytes + 8 + header_bytes;
+    const std::size_t data_bytes = map_bytes_ - 8 - header_bytes;
+
+    // [Agent] ordered_json keeps the header's own key order, which is what names() returns.
+    const auto header = nlohmann::ordered_json::parse(reinterpret_cast<const char*>(bytes + 8),
+                                                      reinterpret_cast<const char*>(data), nullptr, false);
+    if (!header.is_object()) fail(file, "malformed header");
+    for (const auto& [name, entry] : header.items()) {
+      if (name == "__metadata__") continue;
+      const std::string who = "tensor " + name + ": ";
+      if (!entry.is_object() || !entry.contains("dtype") || !entry.contains("shape") || !entry.contains("data_offsets") ||
+          !entry["dtype"].is_string() || !entry["shape"].is_array() || !entry["data_offsets"].is_array() ||
+          entry["data_offsets"].size() != 2)
+        fail(file, who + "malformed entry");
+
+      const std::string dtype_name = entry["dtype"];
+      const auto found = std::find_if(kDtypes.begin(), kDtypes.end(), [&](const DtypeInfo& d) { return dtype_name == d.name; });
+      if (found == kDtypes.end()) fail(file, who + "unsupported dtype " + dtype_name);
+
+      TensorView view{.dtype = found->dtype};
+      for (const auto& dim : entry["shape"]) {
+        if (!dim.is_number_unsigned()) fail(file, who + "malformed shape");
+        view.shape.push_back(dim.get<std::int64_t>());
+      }
+      const auto& offsets = entry["data_offsets"];
+      if (!offsets[0].is_number_unsigned() || !offsets[1].is_number_unsigned()) fail(file, who + "malformed data_offsets");
+      const std::size_t begin = offsets[0], end = offsets[1];
+      if (begin > end || end > data_bytes) fail(file, who + "data_offsets run past the file");
+      view.bytes = end - begin;
+      std::size_t expected_bytes = 0;
+      if (!byte_size_checked(view.shape, found->size, expected_bytes) || view.bytes != expected_bytes)
+        fail(file, who + "data_offsets disagree with shape and dtype");
+      view.data = data + begin;
+
+      names_.push_back(name);
+      tensors_.emplace(name, std::move(view));
+    }
+  // [Agent] Store heap-allocated os::MappedFile in the existing opaque map_ slot to avoid changing safetensors.h.
+  map_ = mapped.release();
+}
+
+Safetensors::~Safetensors() {
+  delete static_cast<os::MappedFile*>(map_);
+}
+
+Safetensors::Safetensors(Safetensors&& other) noexcept
+    : file_(std::move(other.file_)), map_(other.map_), map_bytes_(other.map_bytes_), names_(std::move(other.names_)),
+      tensors_(std::move(other.tensors_)) {
+  other.map_ = nullptr;
+  other.map_bytes_ = 0;
+}
+
+const TensorView& Safetensors::at(std::string_view name) const {
+  const auto found = tensors_.find(std::string(name));
+  if (found == tensors_.end()) fail(file_, "no tensor " + std::string(name));
+  return found->second;
+}
+
+void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors) {
+  // [Agent] Wide dtypes go first and the header is padded to a multiple of 8, so every tensor starts aligned for its
+  // own element size while the offsets stay contiguous, as the format demands. Same order rule as the Python writer.
+  std::vector<const std::pair<std::string, TensorView>*> order;
+  for (const auto& tensor : tensors) order.push_back(&tensor);
+  std::stable_sort(order.begin(), order.end(),
+                   [](auto* a, auto* b) { return info(a->second.dtype).size > info(b->second.dtype).size; });
+
+  nlohmann::ordered_json header = nlohmann::ordered_json::object();
+  std::size_t offset = 0;
+  for (const auto* tensor : order) {
+    const auto& [name, view] = *tensor;
+    std::size_t expected_bytes = 0;
+    if (!byte_size_checked(view.shape, info(view.dtype).size, expected_bytes) || view.bytes != expected_bytes)
+      fail(file, "tensor " + name + ": bytes disagree with shape and dtype");
+    header[name] = {{"dtype", info(view.dtype).name}, {"shape", view.shape}, {"data_offsets", {offset, offset + view.bytes}}};
+    offset += view.bytes;
+  }
+  std::string text = header.dump();
+  text.resize((text.size() + 7) / 8 * 8, ' ');
+
+  std::ofstream out(file, std::ios::binary | std::ios::trunc);
+  const std::uint64_t header_bytes = text.size();
+  out.write(reinterpret_cast<const char*>(&header_bytes), 8);
+  out.write(text.data(), static_cast<std::streamsize>(text.size()));
+  for (const auto* tensor : order) out.write(reinterpret_cast<const char*>(tensor->second.data), static_cast<std::streamsize>(tensor->second.bytes));
+  out.close();
+  if (!out) fail(file, "cannot write");
+}
+
+namespace {
+
+const TensorView& require_elems(const Safetensors& file, std::string_view name, std::size_t count, std::size_t elem_bytes) {
+  const TensorView& v = file.at(name);
+  if (v.bytes != count * elem_bytes)
+    throw std::runtime_error(std::string(name) + ": got " + std::to_string(v.bytes) + " bytes, expected " +
+                             std::to_string(count * elem_bytes));
+  return v;
+}
+
+}  // namespace
+
+void read_into(const Safetensors& file, std::string_view name, float* dst, std::size_t count) {
+  const TensorView& v = file.at(name);
+  if (v.dtype == Dtype::f32) {
+    require_elems(file, name, count, 4);
+    std::memcpy(dst, v.data, v.bytes);
+  } else if (v.dtype == Dtype::f16) {
+    require_elems(file, name, count, 2);
+    const auto* src = reinterpret_cast<const __half*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __half2float(src[i]);
+  } else if (v.dtype == Dtype::bf16) {
+    require_elems(file, name, count, 2);
+    const auto* src = reinterpret_cast<const __nv_bfloat16*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __bfloat162float(src[i]);
+  } else {
+    throw std::runtime_error(std::string(name) + ": unsupported dtype for float read");
+  }
+}
+
+void read_into(const Safetensors& file, std::string_view name, __half* dst, std::size_t count) {
+  const TensorView& v = file.at(name);
+  if (v.dtype == Dtype::f16) {
+    require_elems(file, name, count, 2);
+    std::memcpy(dst, v.data, v.bytes);
+  } else if (v.dtype == Dtype::f32) {
+    require_elems(file, name, count, 4);
+    const auto* src = reinterpret_cast<const float*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2half_rn(src[i]);
+  } else if (v.dtype == Dtype::bf16) {
+    require_elems(file, name, count, 2);
+    const auto* src = reinterpret_cast<const __nv_bfloat16*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2half_rn(__bfloat162float(src[i]));
+  } else {
+    throw std::runtime_error(std::string(name) + ": unsupported dtype for fp16 read");
+  }
+}
+
+void read_into(const Safetensors& file, std::string_view name, __nv_bfloat16* dst, std::size_t count) {
+  const TensorView& v = file.at(name);
+  if (v.dtype == Dtype::bf16) {
+    require_elems(file, name, count, 2);
+    std::memcpy(dst, v.data, v.bytes);
+  } else if (v.dtype == Dtype::f32) {
+    require_elems(file, name, count, 4);
+    const auto* src = reinterpret_cast<const float*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(src[i]);
+  } else if (v.dtype == Dtype::f16) {
+    require_elems(file, name, count, 2);
+    const auto* src = reinterpret_cast<const __half*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(__half2float(src[i]));
+  } else {
+    throw std::runtime_error(std::string(name) + ": unsupported dtype for bf16 read");
+  }
+}
+
+void read_into(const Safetensors& file, std::string_view name, std::int8_t* dst, std::size_t count) {
+  const TensorView& v = file.at(name);
+  if (v.dtype != Dtype::i8) throw std::runtime_error(std::string(name) + ": expected I8 tensor");
+  require_elems(file, name, count, 1);
+  std::memcpy(dst, v.data, v.bytes);
+}
+
+}  // namespace h3
+

@@ -1,0 +1,411 @@
+// The audio VAE's BigVGAN decoder on the GPU, in FP32: dec_in_proj -> conv_pre -> 7 upsample stages x 3 AMPBlock1
+// (anti-aliased SnakeBeta + dilated Conv1d) -> activation_post -> conv_post -> interleaved 32 kHz stereo PCM.
+#include "models/vae/audio/audio_vae.h"
+
+#include "core/bump.h"
+#include "core/check.h"
+#include "core/math.h"
+#include "kernels/linear/blas.h"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace h3::audio_vae {
+
+namespace {
+
+constexpr int block = 256;
+constexpr int halo = 32;  // widest padding is 25 (k11, dilation 5)
+// [Agent] Exact BigVGAN receptive field across conv_pre + 7 AMP stages + conv_post is 30.8 latent steps (< 32).
+// Chunking into 256-step (6.4 s) cores with 32-step halos keeps GPU VRAM flat <= 421 MiB even at 60 s with zero seam error.
+constexpr int dec_chunk_core_steps = 256;
+constexpr int dec_chunk_halo_steps = 32;
+constexpr int max_dec_chunk_steps = dec_chunk_core_steps + 2 * dec_chunk_halo_steps;  // 320 steps (8.0 s)
+constexpr std::size_t workspace_bytes = std::size_t(32) << 20;
+constexpr std::size_t weights_align = 256;
+constexpr std::uint32_t gemm_align = 16;
+
+// Two mono streams of `rows` rows, each surrounded by `pad` zero rows: [pad | s0 | pad | s1 | pad].
+struct Act {
+  float* data = nullptr;
+  int rows = 0, cols = 0, pad = 0;
+  __host__ __device__ float* at(int stream, int row = 0) const {
+    return data + (std::size_t(pad) + std::size_t(stream) * (rows + pad) + row) * cols;
+  }
+  std::size_t stride() const { return std::size_t(rows + pad) * cols; }
+  std::size_t floats() const { return (std::size_t(streams) * rows + 3 * std::size_t(pad)) * cols; }
+};
+
+std::size_t max_act_floats(int steps) {
+  auto size_of = [](int rows, int cols) {
+    return (std::size_t(streams) * rows + 3 * std::size_t(halo)) * cols;
+  };
+  std::size_t m = std::max(size_of(steps, 2048), size_of(steps, 1024));
+  constexpr int rates[7] = {5, 5, 2, 2, 2, 2, 2};
+  int rows = steps, cols = 1024;
+  for (int i = 0; i < 7; ++i) {
+    rows *= rates[i];
+    cols /= 2;
+    m = std::max(m, size_of(rows, cols));
+  }
+  return m;
+}
+
+std::size_t max_up_floats(int steps) {
+  return std::size_t(streams) * 2 * 6400 * std::size_t(steps);
+}
+
+struct DecodeBuffers {
+  float *latent, *z_unnorm, *pcm;
+  float *a, *b, *c, *d, *e, *up;  // 5 padded activation buffers + 2x anti-alias scratch
+  std::size_t act_floats;
+  void* workspace;
+  std::size_t bytes;
+};
+
+DecodeBuffers carve_decode(Bump& bump, int steps) {
+  DecodeBuffers buf{};
+  buf.act_floats = max_act_floats(steps);
+  buf.latent = bump.alloc<float>(std::size_t(channels) * streams * steps);
+  buf.z_unnorm = bump.alloc<float>(std::size_t(streams) * steps * channels);
+  buf.pcm = bump.alloc<float>(std::size_t(streams) * steps * step_samples);
+  buf.a = bump.alloc<float>(buf.act_floats);
+  buf.b = bump.alloc<float>(buf.act_floats);
+  buf.c = bump.alloc<float>(buf.act_floats);
+  buf.d = bump.alloc<float>(buf.act_floats);
+  buf.e = bump.alloc<float>(buf.act_floats);
+  buf.up = bump.alloc<float>(max_up_floats(steps));
+  buf.workspace = bump.alloc<std::byte>(workspace_bytes);
+  buf.bytes = bump.bytes();
+  return buf;
+}
+
+// Unnormalize [32, 2, steps] -> [2, steps, 32] row-major stereo.
+__global__ void unnorm_kernel(const float* latent, const float* mean, const float* stddev, float* out, int steps) {
+  const std::size_t i = std::size_t(blockIdx.x) * block + threadIdx.x;
+  const std::size_t total = std::size_t(streams) * steps * channels;
+  if (i >= total) return;
+  const int c = int(i % channels);
+  const int t = int(i / channels % steps);
+  const int s = int(i / (std::size_t(channels) * steps));
+  const float v = latent[(std::size_t(c) * streams + s) * steps + t];
+  out[i] = v * stddev[c] + mean[c];
+}
+
+// [Agent] Fused UpSample1d(ratio=2, k=12, replicate pad=5, slice [15:-15]) + SnakeBeta(x) = x + sin^2(alpha*x)/beta.
+// Writes contiguous [2, 2 * x.rows, x.cols] into `up`.
+__global__ void upsample_snake_kernel(Act x, const float* filter, const float* alpha, const float* inv_beta, float* up) {
+  const int out_rows = x.rows * 2;
+  const std::size_t total = std::size_t(streams) * out_rows * x.cols;
+  const std::size_t i = std::size_t(blockIdx.x) * block + threadIdx.x;
+  if (i >= total) return;
+  const int c = int(i % x.cols);
+  const int u = int(i / x.cols % out_rows);
+  const int s = int(i / (std::size_t(x.cols) * out_rows));
+  const float* base = x.at(s);
+  const int q = u >> 1;
+  float sum = 0.f;
+  if ((u & 1) == 0) {
+    #pragma unroll
+    for (int idx = 0; idx < 6; ++idx) {
+      const int f = 2 * idx + 1;
+      const int t = min(max(q + (5 - f) / 2, 0), x.rows - 1);
+      sum += base[std::size_t(t) * x.cols + c] * filter[f];
+    }
+  } else {
+    #pragma unroll
+    for (int idx = 0; idx < 6; ++idx) {
+      const int f = 2 * idx;
+      const int t = min(max(q + 3 - idx, 0), x.rows - 1);
+      sum += base[std::size_t(t) * x.cols + c] * filter[f];
+    }
+  }
+  const float val = sum * 2.f;
+  const float sn = sinf(alpha[c] * val);
+  up[i] = val + (sn * sn) * inv_beta[c];
+}
+
+// DownSample1d(ratio=2, k=12, replicate pad_left=5, pad_right=6, stride=2): [2, 2*L, C] -> Act y [L, C].
+__global__ void downsample_kernel(const float* up, const float* filter, Act y) {
+  const int up_rows = y.rows * 2;
+  const std::size_t total = std::size_t(streams) * y.rows * y.cols;
+  const std::size_t i = std::size_t(blockIdx.x) * block + threadIdx.x;
+  if (i >= total) return;
+  const int c = int(i % y.cols);
+  const int q = int(i / y.cols % y.rows);
+  const int s = int(i / (std::size_t(y.cols) * y.rows));
+  const float* base = up + std::size_t(s) * up_rows * y.cols;
+  float sum = 0.f;
+  #pragma unroll
+  for (int f = 0; f < 12; ++f) {
+    const int u = min(max(2 * q + f - 5, 0), up_rows - 1);
+    sum += base[std::size_t(u) * y.cols + c] * filter[f];
+  }
+  y.at(s, q)[c] = sum;
+}
+
+__global__ void add_act_kernel(Act x, Act y) {
+  const std::size_t total = std::size_t(streams) * y.rows * y.cols;
+  const std::size_t i = std::size_t(blockIdx.x) * block + threadIdx.x;
+  if (i >= total) return;
+  const int c = int(i % y.cols);
+  const int t = int(i / y.cols % y.rows);
+  const int s = int(i / (std::size_t(y.cols) * y.rows));
+  y.at(s, t)[c] += x.at(s, t)[c];
+}
+
+__global__ void scale_act_kernel(Act x, float scale, Act y) {
+  const std::size_t total = std::size_t(streams) * y.rows * y.cols;
+  const std::size_t i = std::size_t(blockIdx.x) * block + threadIdx.x;
+  if (i >= total) return;
+  const int c = int(i % y.cols);
+  const int t = int(i / y.cols % y.rows);
+  const int s = int(i / (std::size_t(y.cols) * y.rows));
+  y.at(s, t)[c] = x.at(s, t)[c] * scale;
+}
+
+// Final conv_post (8 -> 1, k=7, pad=3, no bias), clamped to [-1, 1], written as interleaved stereo [length, 2].
+__global__ void conv_post_kernel(Act x, const float* weight, float* pcm) {
+  const std::size_t total = std::size_t(streams) * x.rows;
+  const std::size_t i = std::size_t(blockIdx.x) * block + threadIdx.x;
+  if (i >= total) return;
+  const int t = int(i % x.rows);
+  const int s = int(i / x.rows);
+  float sum = 0.f;
+  for (int c = 0; c < 8; ++c) {
+    for (int tap = 0; tap < 7; ++tap) {
+      sum += x.at(s, t + tap - 3)[c] * weight[c * 7 + tap];
+    }
+  }
+  pcm[std::size_t(t) * streams + s] = fminf(fmaxf(sum, -1.f), 1.f);
+}
+
+struct BigVganRunner {
+  const DecoderLayout& model;
+  const float* device;
+  const DecodeBuffers& buf;
+  cudaStream_t stream;
+
+  const float* at(Offset offset) const { return device + offset; }
+  cublasComputeType_t compute() const {
+    return model.math == Math::tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+  }
+
+  void zero(const Act& a) const { CUDA_CHECK(cudaMemsetAsync(a.data, 0, a.floats() * sizeof(float), stream)); }
+
+  void activation(const AntiAliasAct& act, const Act& x, const Act& y) const {
+    const std::size_t up_elems = std::size_t(streams) * x.rows * 2 * x.cols;
+    upsample_snake_kernel<<<blocks_for(up_elems, block), block, 0, stream>>>(
+        x, at(act.up_filter), at(act.alpha), at(act.inv_beta), buf.up);
+    CUDA_CHECK(cudaGetLastError());
+    const std::size_t down_elems = std::size_t(streams) * y.rows * y.cols;
+    downsample_kernel<<<blocks_for(down_elems, block), block, 0, stream>>>(buf.up, at(act.down_filter), y);
+    CUDA_CHECK(cudaGetLastError());
+  }
+
+  void convolve(const Layer& layer, const Act& x, int dilation, int pad, const Act& y, bool accumulate) const {
+    for (int tap = 0; tap < layer.taps; ++tap) {
+      linear::dense_gemm({.w = at(layer.weight) + std::size_t(tap) * layer.out * layer.in,
+                          .x = x.at(0) + std::ptrdiff_t(tap * dilation - pad) * x.cols,
+                          .y = y.at(0),
+                          .bias = tap == 0 ? at(layer.bias) : nullptr,
+                          .m = y.rows,
+                          .n = layer.out,
+                          .k = layer.in,
+                          .compute = compute(),
+                          .ldx = x.cols,
+                          .stride_x = std::int64_t(x.stride()),
+                          .ldy = y.cols,
+                          .stride_y = std::int64_t(y.stride()),
+                          .batches = streams,
+                          .beta = tap > 0 || accumulate ? 1.f : 0.f,
+                          .min_align = gemm_align,
+                          .workspace = buf.workspace,
+                          .workspace_bytes = workspace_bytes},
+                         stream);
+    }
+  }
+
+  // [Agent] ConvTranspose1d(stride=u, padding=(k-u)/2): each kernel tap j maps to a fixed output phase r = (j - p) mod u
+  // and input shift delta = floor((j - p) / u), writing strided output rows (ldy = u * out) with one GEMM per tap.
+  void convolve_transpose(const Layer& layer, int stride, const Act& x, const Act& y) const {
+    const int pad = (layer.taps - stride) / 2;
+    bool phase_seen[8] = {};
+    for (int tap = 0; tap < layer.taps; ++tap) {
+      const int v = tap - pad;
+      int delta = v / stride;
+      int r = v % stride;
+      if (r < 0) {
+        r += stride;
+        --delta;
+      }
+      const bool first = !phase_seen[r];
+      phase_seen[r] = true;
+      linear::dense_gemm({.w = at(layer.weight) + std::size_t(tap) * layer.out * layer.in,
+                          .x = x.at(0) - std::ptrdiff_t(delta) * x.cols,
+                          .y = y.at(0) + std::ptrdiff_t(r) * layer.out,
+                          .bias = first ? at(layer.bias) : nullptr,
+                          .m = x.rows,
+                          .n = layer.out,
+                          .k = layer.in,
+                          .compute = compute(),
+                          .ldx = x.cols,
+                          .stride_x = std::int64_t(x.stride()),
+                          .ldy = std::int64_t(stride) * y.cols,
+                          .stride_y = std::int64_t(y.stride()),
+                          .batches = streams,
+                          .beta = first ? 0.f : 1.f,
+                          .min_align = gemm_align,
+                          .workspace = buf.workspace,
+                          .workspace_bytes = workspace_bytes},
+                         stream);
+    }
+  }
+};
+
+}  // namespace
+
+std::size_t decode_scratch_bytes(const DecoderHostModel& model, int steps) {
+  if (steps < 1) throw std::invalid_argument("audio_vae::decode_scratch_bytes: steps must be positive");
+  Bump bump = Bump::measure();
+  return round_up(model.weight_bytes, weights_align) + carve_decode(bump, std::min(steps, max_dec_chunk_steps)).bytes;
+}
+
+std::vector<float> decode(const DecoderHostModel& model, const float* latent, int steps, void* scratch,
+                          cudaStream_t stream) {
+  if (steps < 1 || !latent) throw std::invalid_argument("audio_vae::decode: steps and latent must be valid");
+  const std::size_t w_stride = round_up(model.weight_bytes, weights_align);
+  CUDA_CHECK(cudaMemcpyAsync(scratch, model.pinned->data(), model.weight_bytes, cudaMemcpyHostToDevice, stream));
+  const auto* device = static_cast<const float*>(scratch);
+  void* act_scratch = static_cast<std::byte*>(scratch) + w_stride;
+  const int chunk_cap = std::min(steps, max_dec_chunk_steps);
+  Bump bump = Bump::over(act_scratch, decode_scratch_bytes(model, steps) - w_stride);
+  const DecodeBuffers buf = carve_decode(bump, chunk_cap);
+  const BigVganRunner net{model, device, buf, stream};
+
+  const bool single_chunk = (steps <= max_dec_chunk_steps);
+  const int step_stride = single_chunk ? steps : dec_chunk_core_steps;
+  std::vector<float> pcm(std::size_t(streams) * steps * step_samples);
+  std::vector<float> chunk_lat(single_chunk ? 0 : std::size_t(channels) * streams * chunk_cap);
+
+  constexpr int dilations[3] = {1, 3, 5};
+  for (int s0 = 0; s0 < steps; s0 += step_stride) {
+    const int s1 = std::min(s0 + step_stride, steps);
+    const int lo = single_chunk ? 0 : std::max(0, s0 - dec_chunk_halo_steps);
+    const int hi = single_chunk ? steps : std::min(steps, s1 + dec_chunk_halo_steps);
+    const int c_steps = hi - lo;
+
+    const float* src_lat = latent;
+    if (!single_chunk) {
+      for (int c = 0; c < channels; ++c) {
+        for (int s = 0; s < streams; ++s) {
+          std::copy_n(latent + (std::size_t(c) * streams + s) * steps + lo, c_steps,
+                      chunk_lat.data() + (std::size_t(c) * streams + s) * c_steps);
+        }
+      }
+      src_lat = chunk_lat.data();
+    }
+
+    const std::size_t lat_floats = std::size_t(channels) * streams * c_steps;
+    CUDA_CHECK(cudaMemcpyAsync(buf.latent, src_lat, lat_floats * sizeof(float), cudaMemcpyHostToDevice, stream));
+    unnorm_kernel<<<blocks_for(lat_floats, block), block, 0, stream>>>(
+        buf.latent, net.at(model.latents_mean), net.at(model.latents_std), buf.z_unnorm, c_steps);
+    CUDA_CHECK(cudaGetLastError());
+
+    // dec_in_proj: [2, c_steps, 32] -> [2, c_steps, 2048] into Act a.
+    Act cur{buf.a, c_steps, 2048, halo};
+    net.zero(cur);
+    linear::dense_gemm({.w = net.at(model.dec_in_proj.weight),
+                        .x = buf.z_unnorm,
+                        .y = cur.at(0),
+                        .bias = net.at(model.dec_in_proj.bias),
+                        .m = c_steps,
+                        .n = 2048,
+                        .k = channels,
+                        .compute = net.compute(),
+                        .ldx = channels,
+                        .stride_x = std::int64_t(c_steps) * channels,
+                        .ldy = 2048,
+                        .stride_y = std::int64_t(cur.stride()),
+                        .batches = streams,
+                        .beta = 0.f,
+                        .min_align = gemm_align,
+                        .workspace = buf.workspace,
+                        .workspace_bytes = workspace_bytes},
+                       stream);
+
+    // conv_pre: [2, c_steps, 2048] -> [2, c_steps, 1024] into Act b.
+    Act next{buf.b, c_steps, 1024, halo};
+    net.zero(next);
+    net.convolve(model.conv_pre, cur, 1, 3, next, false);
+    cur = next;
+
+    int cur_rows = c_steps;
+    int cur_cols = 1024;
+    for (int i = 0; i < 7; ++i) {
+      const UpStage& st = model.stages[i];
+      const int next_rows = cur_rows * st.stride;
+      const int next_cols = cur_cols / 2;
+
+      float* up_ptr = (cur.data == buf.a) ? buf.b : buf.a;
+      float* rb_ptr = (up_ptr == buf.a) ? buf.b : buf.a;
+      Act up_out{up_ptr, next_rows, next_cols, halo};
+      Act rb_x{rb_ptr, next_rows, next_cols, halo};
+      Act acc{buf.c, next_rows, next_cols, halo};
+      Act tmp1{buf.d, next_rows, next_cols, halo};
+      Act tmp2{buf.e, next_rows, next_cols, halo};
+      net.zero(up_out);
+      net.convolve_transpose(st.up, st.stride, cur, up_out);
+
+      net.zero(acc);
+      net.zero(tmp1);
+      net.zero(tmp2);
+      const std::size_t elems = std::size_t(streams) * next_rows * next_cols;
+      for (int j = 0; j < 3; ++j) {
+        const AmpBlock& blk = st.resblocks[j];
+        CUDA_CHECK(cudaMemcpyAsync(rb_x.data, up_out.data, up_out.floats() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        for (int m = 0; m < 3; ++m) {
+          const int d = dilations[m];
+          const int pad1 = (blk.kernel * d - d) / 2;
+          const int pad2 = (blk.kernel - 1) / 2;
+          net.activation(blk.acts[2 * m], rb_x, tmp1);
+          net.convolve(blk.convs1[m], tmp1, d, pad1, tmp2, false);
+          net.activation(blk.acts[2 * m + 1], tmp2, tmp1);
+          net.convolve(blk.convs2[m], tmp1, 1, pad2, rb_x, true);
+        }
+        if (j == 0) {
+          CUDA_CHECK(cudaMemcpyAsync(acc.data, rb_x.data, acc.floats() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        } else {
+          add_act_kernel<<<blocks_for(elems, block), block, 0, stream>>>(rb_x, acc);
+          CUDA_CHECK(cudaGetLastError());
+        }
+      }
+      // Average the 3 resblock outputs into up_out (halos already zeroed on up_out).
+      scale_act_kernel<<<blocks_for(elems, block), block, 0, stream>>>(acc, 1.f / 3.f, up_out);
+      CUDA_CHECK(cudaGetLastError());
+      cur = up_out;
+      cur_rows = next_rows;
+      cur_cols = next_cols;
+    }
+
+    // Final activation_post + conv_post (8 -> 1, k=7, pad=3, clamp [-1, 1], interleaved stereo).
+    Act post{buf.d, cur_rows, cur_cols, halo};
+    net.zero(post);
+    net.activation(model.act_post, cur, post);
+    const std::size_t chunk_pcm_floats = std::size_t(streams) * cur_rows;
+    conv_post_kernel<<<blocks_for(chunk_pcm_floats, block), block, 0, stream>>>(
+        post, net.at(model.conv_post_weight), buf.pcm);
+    CUDA_CHECK(cudaGetLastError());
+
+    const std::size_t src_off = std::size_t(s0 - lo) * step_samples * streams;
+    const std::size_t dst_off = std::size_t(s0) * step_samples * streams;
+    const std::size_t keep_floats = std::size_t(s1 - s0) * step_samples * streams;
+    CUDA_CHECK(cudaMemcpyAsync(pcm.data() + dst_off, buf.pcm + src_off, keep_floats * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
+  return pcm;
+}
+
+}  // namespace h3::audio_vae

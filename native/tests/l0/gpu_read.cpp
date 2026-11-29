@@ -1,0 +1,36 @@
+// gpu::read on the real card against nvidia-smi.
+#include "check.h"
+#include "gpu/profile.h"
+
+#include <cstdio>
+#include <iostream>
+#include <string>
+
+using namespace h3;
+
+int main() {
+  return check::run("gpu_read", [] {
+    const gpu::Facts facts = gpu::read(0);
+
+    std::string line;
+    FILE* pipe = popen("nvidia-smi -i 0 --query-gpu=compute_cap,memory.total --format=csv,noheader,nounits", "r");
+    if (!pipe) throw check::Skip{"cannot run nvidia-smi"};
+    for (int c; (c = std::fgetc(pipe)) != EOF && c != '\n';) line += static_cast<char>(c);
+    pclose(pipe);
+
+    int major = 0, minor = 0;
+    unsigned long long mib = 0;
+    check::require(std::sscanf(line.c_str(), "%d.%d, %llu", &major, &minor, &mib) == 3, "cannot parse nvidia-smi output: " + line);
+
+    const gpu::Profile profile = gpu::pick(facts, {});
+    std::cerr << "read cc=" << facts.cc << " sms=" << facts.sms << " l2=" << facts.l2 << " smem_per_sm=" << facts.smem_per_sm
+              << " smem=" << facts.smem << " vram=" << facts.vram << " has_fp8=" << facts.has_fp8
+              << " precision=" << gpu::name(profile.precision) << "  nvidia-smi: " << line << "\n";
+
+    check::require(facts.cc == major * 10 + minor, "cc matches compute_cap");
+    check::require(facts.has_fp8 == (facts.cc >= 89), "has_fp8 is cc >= 8.9");
+    // The driver reserves a slice of the card, so CUDA sees a little less than nvidia-smi's total.
+    check::require(facts.vram <= mib << 20 && facts.vram > (mib << 20) / 100 * 95, "vram matches memory.total within the driver reserve");
+    check::require(facts.sms > 0 && facts.l2 > 0 && facts.smem_per_sm > 0 && facts.smem > 0, "every size is filled");
+  });
+}

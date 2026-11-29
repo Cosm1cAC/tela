@@ -1,0 +1,416 @@
+// Fused FC1 DualSwiGLU -> FC2 smooth + H_128 + INT4 quantize + r=64 lora_down kernel and multiply_swiglu* entry points.
+#include "kernels/linear/int4_common.cuh"
+
+#include <atomic>
+#include <stdexcept>
+
+namespace h3::linear::int4 {
+namespace {
+
+using namespace detail;
+
+struct StageBuf128 {
+  alignas(128) std::uint8_t A[kBM * (kBK / 2)];  // 8,192 B
+  alignas(128) std::uint8_t B[kBN * (kBK / 2)];  // 8,192 B
+  alignas(128) __half sA[kBM];                   // 256 B
+  alignas(128) __half sB[kBN];                   // 256 B
+};  // 16,896 B
+
+struct SwiGLUQuantArgs {
+  const std::uint8_t* q_x;
+  const __half* s_x;
+  const __nv_bfloat16* lora_t;
+  const std::uint8_t* q_w;
+  const __half* w_scale;
+  const __nv_bfloat16* lora_up;
+  const __nv_bfloat16* fc2_smooth;
+  const __nv_bfloat16* fc2_lora_down;
+  std::uint8_t* fc2_codes;
+  __half* fc2_s_x;
+  float* fc2_lora_t_f32;
+  int M, N_half, K, s_x_stride, fc2_s_stride, fc1_rank;
+  bool n_serpentine;
+};
+
+// [Agent] 2 * StageBuf128 (33,792 B) + sX0[128*64] BF16 (16,384 B) = 50,176 B -> 2 CTAs/SM on sm_86 & sm_89 with
+// 0 spills. Sub-tile 0 writes SwiGLU into sX0; sub-tile 1 writes sX1 at offset 0, then quantizes + runs fc2.lora_down.
+constexpr std::size_t kSwiGLUQuantSmem = 2 * sizeof(StageBuf128) + kBM * 64 * sizeof(__nv_bfloat16);
+static_assert(kSwiGLUQuantSmem == 50176);
+
+template <int Sub>
+__device__ __forceinline__ void swiglu_quant_subtile(const SwiGLUQuantArgs& a, std::uint8_t* smem_raw, int bm,
+                                                     int bn_grp) {
+  auto* stages = reinterpret_cast<StageBuf128*>(smem_raw);
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int wm = warp >> 1;
+  const int wn = warp & 1;
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+  const int bn = bn_grp + Sub * 64;
+  const int N = a.N_half * 2;
+  const int k_bytes = a.K >> 1;
+  const int num_k_tiles = a.K / kBK;
+
+  auto global_n_row = [&](int r) -> int { return (r < 64) ? (bn + r) : (a.N_half + bn + (r - 64)); };
+
+  auto issue_stage = [&](int kt, int st) {
+    const int k_byte_off = kt * 64;
+    StageBuf128& buf = stages[st];
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int idx = tid + it * kThreads;
+      const int r = idx >> 2, c = idx & 3;
+      const int ga = bm + r;
+      cp_async_cg_16(buf.A + swizzle64_offset(r, c),
+                     a.q_x + std::size_t(min(ga, a.M - 1)) * k_bytes + k_byte_off + c * 16, ga < a.M);
+    }
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int idx = tid + it * kThreads;
+      const int r = idx >> 2, c = idx & 3;
+      const int gb = global_n_row(r);
+      cp_async_cg_16(buf.B + swizzle64_offset(r, c),
+                     a.q_w + std::size_t(gb) * k_bytes + k_byte_off + c * 16, true);
+    }
+    if (tid < 16) {
+      const int r = tid * 8, m_row = bm + r;
+      const bool pred = (m_row < a.M);
+      cp_async_cg_16(&buf.sA[r], &a.s_x[std::size_t(kt) * a.s_x_stride + (pred ? m_row : 0)], pred);
+    } else if (tid < 32) {
+      const int r = (tid - 16) * 8, n_row = global_n_row(r);
+      cp_async_cg_16(&buf.sB[r], &a.w_scale[std::size_t(kt) * N + n_row], true);
+    }
+    cp_async_commit();
+  };
+
+  float acc[4][8][4];
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+    for (int ni = 0; ni < 8; ++ni)
+      acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
+
+  if (num_k_tiles > 0) {
+    issue_stage(0, 0);
+    cp_async_wait<0>();
+  }
+  __syncthreads();
+
+  for (int kt = 0; kt < num_k_tiles; ++kt) {
+    const int st = kt & 1;
+    if (kt + 1 < num_k_tiles) issue_stage(kt + 1, st ^ 1);
+
+    const StageBuf128& buf = stages[st];
+    float sx[4][2];
+    std::uint32_t fa0[4][4], fa1[4][4];
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      const int r0 = wm * 64 + mi * 16 + gid;
+      sx[mi][0] = __half2float(buf.sA[r0]);
+      sx[mi][1] = __half2float(buf.sA[r0 + 8]);
+      const int ra = wm * 64 + mi * 16 + (lane & 15);
+      const int ca = lane >> 4;
+      ldmatrix_x4(fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], buf.A + swizzle64_offset(ra, ca));
+      ldmatrix_x4(fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], buf.A + swizzle64_offset(ra, 2 + ca));
+    }
+
+#pragma unroll
+    for (int ni2 = 0; ni2 < 4; ++ni2) {
+      const int b_base = (ni2 < 2) ? (wn * 32 + ni2 * 16) : (64 + wn * 32 + (ni2 - 2) * 16);
+      const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
+      const int bc = (lane >> 3) & 1;
+      std::uint32_t b00, b10, b01, b11, c00, c10, c01, c11;
+      ldmatrix_x4(b00, b10, b01, b11, buf.B + swizzle64_offset(br, bc));
+      ldmatrix_x4(c00, c10, c01, c11, buf.B + swizzle64_offset(br, 2 + bc));
+
+      const float2 sw0 = __half22float2(*reinterpret_cast<const __half2*>(&buf.sB[b_base + t4 * 2]));
+      const float2 sw1 = __half22float2(*reinterpret_cast<const __half2*>(&buf.sB[b_base + 8 + t4 * 2]));
+      const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
+
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        std::int32_t d0, d1, d2, d3, e0, e1, e2, e3;
+        mma_s4_m16n8k64_zero(d0, d1, d2, d3, fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], b00, b10);
+        mma_s4_m16n8k64_zero(e0, e1, e2, e3, fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], b01, b11);
+        mma_s4_m16n8k64_acc(d0, d1, d2, d3, fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], c00, c10);
+        mma_s4_m16n8k64_acc(e0, e1, e2, e3, fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], c01, c11);
+        const float s0 = sx[mi][0], s1 = sx[mi][1];
+        acc[mi][n0][0] = fmaf(float(d0), s0 * sw0.x, acc[mi][n0][0]);
+        acc[mi][n0][1] = fmaf(float(d1), s0 * sw0.y, acc[mi][n0][1]);
+        acc[mi][n0][2] = fmaf(float(d2), s1 * sw0.x, acc[mi][n0][2]);
+        acc[mi][n0][3] = fmaf(float(d3), s1 * sw0.y, acc[mi][n0][3]);
+        acc[mi][n1][0] = fmaf(float(e0), s0 * sw1.x, acc[mi][n1][0]);
+        acc[mi][n1][1] = fmaf(float(e1), s0 * sw1.y, acc[mi][n1][1]);
+        acc[mi][n1][2] = fmaf(float(e2), s1 * sw1.x, acc[mi][n1][2]);
+        acc[mi][n1][3] = fmaf(float(e3), s1 * sw1.y, acc[mi][n1][3]);
+      }
+    }
+    if (kt + 1 < num_k_tiles) cp_async_wait<0>();
+    __syncthreads();
+  }
+
+  if (a.fc1_rank == kRankTile && a.lora_t != nullptr && a.lora_up != nullptr) {
+    std::uint8_t* sT_ptr = reinterpret_cast<std::uint8_t*>(&stages[0]);
+    std::uint8_t* sL_ptr = reinterpret_cast<std::uint8_t*>(&stages[1]);
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+      const int idx = tid + it * kThreads;
+      const int row = idx >> 3, chunk = idx & 7;
+      const int g_row = bm + row;
+      cp_async_cg_16(sT_ptr + swizzle128_offset(row, chunk),
+                     a.lora_t + std::size_t(min(g_row, a.M - 1)) * kRankTile + chunk * 8, g_row < a.M);
+    }
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+      const int idx = tid + it * kThreads;
+      const int row = idx >> 3, chunk = idx & 7;
+      const int g_row = global_n_row(row);
+      cp_async_cg_16(sL_ptr + swizzle128_offset(row, chunk),
+                     a.lora_up + std::size_t(g_row) * kRankTile + chunk * 8, true);
+    }
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
+
+#pragma unroll 1
+    for (int ks = 0; ks < 4; ++ks) {
+      std::uint32_t fa[4][4];
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        const int r = wm * 64 + mi * 16 + (lane & 15);
+        const int c = ks * 2 + (lane >> 4);
+        ldmatrix_x4(fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], sT_ptr + swizzle128_offset(r, c));
+      }
+#pragma unroll
+      for (int ni2 = 0; ni2 < 4; ++ni2) {
+        const int b_base = (ni2 < 2) ? (wn * 32 + ni2 * 16) : (64 + wn * 32 + (ni2 - 2) * 16);
+        const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
+        const int bc = ks * 2 + ((lane >> 3) & 1);
+        std::uint32_t b00, b10, b01, b11;
+        ldmatrix_x4(b00, b10, b01, b11, sL_ptr + swizzle128_offset(br, bc));
+        const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+          mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3], fa[mi][0], fa[mi][1],
+                            fa[mi][2], fa[mi][3], b00, b10);
+          mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3], fa[mi][0], fa[mi][1],
+                            fa[mi][2], fa[mi][3], b01, b11);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  __nv_bfloat16* sX_dst = reinterpret_cast<__nv_bfloat16*>(smem_raw + (Sub == 0 ? (2 * sizeof(StageBuf128)) : 0));
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi) {
+    const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      const float o0 = swiglu(acc[mi][ni][0], acc[mi][ni + 4][0]);
+      const float o1 = swiglu(acc[mi][ni][1], acc[mi][ni + 4][1]);
+      const float o2 = swiglu(acc[mi][ni][2], acc[mi][ni + 4][2]);
+      const float o3 = swiglu(acc[mi][ni][3], acc[mi][ni + 4][3]);
+      const int col = wn * 32 + ni * 8 + t4 * 2;
+      const int c_blk = col >> 3, c_in = col & 7;
+      *reinterpret_cast<__nv_bfloat162*>(sX_dst + r0 * 64 + ((c_blk ^ (r0 & 7)) << 3) + c_in) =
+          __floats2bfloat162_rn(o0, o1);
+      *reinterpret_cast<__nv_bfloat162*>(sX_dst + r1 * 64 + ((c_blk ^ (r1 & 7)) << 3) + c_in) =
+          __floats2bfloat162_rn(o2, o3);
+    }
+  }
+  __syncthreads();
+}
+
+__global__ void __launch_bounds__(kThreads, 2)
+    gemm_swiglu_quant128_kernel(SwiGLUQuantArgs a) {
+  extern __shared__ std::uint8_t smem_raw[];
+
+  int tm = 0, tg = 0;
+  map_cta_swizzle(blockIdx.x, (a.M + kBM - 1) / kBM, a.N_half / 128, a.n_serpentine, tm, tg);
+  const int bm = tm * kBM;
+  const int bn_grp = tg * 128;
+
+  swiglu_quant_subtile<0>(a, smem_raw, bm, bn_grp);
+  swiglu_quant_subtile<1>(a, smem_raw, bm, bn_grp);
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int wm = warp >> 1;
+  const int wn = warp & 1;
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+
+  __nv_bfloat16* sX0 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 2 * sizeof(StageBuf128));
+  __nv_bfloat16* sX1 = reinterpret_cast<__nv_bfloat16*>(smem_raw);
+  __nv_bfloat16* sL0 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 16384);
+  __nv_bfloat16* sL1 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 24576);
+  __half* sSc = reinterpret_cast<__half*>(smem_raw + 32768);
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int idx = tid + i * kThreads;
+    const int r = idx >> 3, c = (idx & 7) << 3;
+    cp_async_cg_16(&sL0[swz_bf16_64(r, c)], a.fc2_lora_down + std::size_t(r) * a.N_half + bn_grp + c, true);
+    cp_async_cg_16(&sL1[swz_bf16_64(r, c)], a.fc2_lora_down + std::size_t(r) * a.N_half + bn_grp + 64 + c, true);
+  }
+  cp_async_commit();
+
+  const int hw = tid >> 4;
+  const int t16 = tid & 15;
+  float inv_sm[8];
+  load_inv_smooth(a.fc2_smooth, bn_grp + t16 * 8, inv_sm);
+  const __nv_bfloat16* sX_src = (t16 < 8) ? sX0 : sX1;
+  const int c_x = (t16 & 7) << 3;
+
+#pragma unroll 1
+  for (int ri = 0; ri < 16; ++ri) {
+    const int lr = hw + ri * 8;
+    const int g_row = bm + lr;
+    float v[8];
+    unpack_bf16(*reinterpret_cast<const uint4*>(sX_src + swz_bf16_64(lr, c_x)), v);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] *= inv_sm[j];
+    walsh_hadamard<128>(v, t16);
+    __half s_h;
+    const std::uint32_t pk = quantize_group_pack<128>(v, 1.f, s_h);
+    if (g_row < a.M) {
+      *reinterpret_cast<std::uint32_t*>(a.fc2_codes + std::size_t(g_row) * (a.N_half >> 1) + (bn_grp >> 1) + t16 * 4) = pk;
+      if (t16 == 0) sSc[lr] = s_h;
+    }
+  }
+
+  cp_async_wait<0>();
+  __syncthreads();
+
+  if (bm + tid < a.fc2_s_stride)
+    a.fc2_s_x[std::size_t(bn_grp >> 7) * a.fc2_s_stride + bm + tid] = (bm + tid < a.M) ? sSc[tid] : __float2half(0.f);
+
+  const int b_r = wn * 32 + (lane & 7) + ((lane & 16) >> 1), b_c = ((lane >> 3) & 1) << 3;
+#pragma unroll 1
+  for (int m_half = 0; m_half < 2; ++m_half) {
+    float lacc[2][4][4] = {{{0.f}}};
+#pragma unroll
+    for (int half_k = 0; half_k < 2; ++half_k) {
+      const __nv_bfloat16* sXh = (half_k == 0) ? sX0 : sX1;
+      const __nv_bfloat16* sLh = (half_k == 0) ? sL0 : sL1;
+#pragma unroll 1
+      for (int ks = 0; ks < 4; ++ks) {
+        std::uint32_t a0[2], a1[2], a2[2], a3[2];
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+          const int ar = wm * 64 + m_half * 32 + mi * 16 + (lane & 15);
+          const int ac = ks * 16 + ((lane >> 4) << 3);
+          ldmatrix_x4(a0[mi], a1[mi], a2[mi], a3[mi], &sXh[swz_bf16_64(ar, ac)]);
+        }
+#pragma unroll
+        for (int ni2 = 0; ni2 < 2; ++ni2) {
+          std::uint32_t b00, b10, b01, b11;
+          ldmatrix_x4(b00, b10, b01, b11, &sLh[swz_bf16_64(b_r + ni2 * 16, ks * 16 + b_c)]);
+#pragma unroll
+          for (int mi = 0; mi < 2; ++mi) {
+            mma_bf16_m16n8k16(lacc[mi][2 * ni2][0], lacc[mi][2 * ni2][1], lacc[mi][2 * ni2][2], lacc[mi][2 * ni2][3],
+                              a0[mi], a1[mi], a2[mi], a3[mi], b00, b10);
+            mma_bf16_m16n8k16(lacc[mi][2 * ni2 + 1][0], lacc[mi][2 * ni2 + 1][1], lacc[mi][2 * ni2 + 1][2],
+                              lacc[mi][2 * ni2 + 1][3], a0[mi], a1[mi], a2[mi], a3[mi], b01, b11);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+      const int r0 = bm + wm * 64 + m_half * 32 + mi * 16 + gid, r1 = r0 + 8;
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const int c0 = wn * 32 + ni * 8 + t4 * 2;
+        if (r0 < a.M) {
+          atomicAdd(a.fc2_lora_t_f32 + std::size_t(r0) * kRankTile + c0, lacc[mi][ni][0]);
+          atomicAdd(a.fc2_lora_t_f32 + std::size_t(r0) * kRankTile + c0 + 1, lacc[mi][ni][1]);
+        }
+        if (r1 < a.M) {
+          atomicAdd(a.fc2_lora_t_f32 + std::size_t(r1) * kRankTile + c0, lacc[mi][ni][2]);
+          atomicAdd(a.fc2_lora_t_f32 + std::size_t(r1) * kRankTile + c0 + 1, lacc[mi][ni][3]);
+        }
+      }
+    }
+  }
+}
+
+__global__ void cast_f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int n) {
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+  if (i + 1 < n) {
+    *reinterpret_cast<__nv_bfloat162*>(dst + i) = __floats2bfloat162_rn(src[i], src[i + 1]);
+  } else if (i < n) {
+    dst[i] = __float2bfloat16_rn(src[i]);
+  }
+}
+
+}  // namespace
+
+void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+  detail::launch_gemm<detail::EpilogueKind::DualSwiGLU>(x, w, y, Gate{}, stream);
+}
+
+Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
+                               void* scratch_f32, cudaStream_t stream) {
+  if (x.cols != fc1.cols)
+    throw std::runtime_error("int4 multiply_swiglu_quantize: x.cols != fc1.cols");
+  if (fc1.rows != 2 * fc2.cols || fc2.cols % 128 != 0)
+    throw std::runtime_error("int4 multiply_swiglu_quantize: requires fc1.rows == 2 * fc2.cols and fc2.cols % 128 == 0");
+  if (fc1.group_size != 128 || fc2.group_size != 128 || fc2.rank != 64 || fc2.lora_down == nullptr)
+    throw std::runtime_error("int4 multiply_swiglu_quantize: requires group=128 and fc2 rank=64");
+  if (fc1.cols % 128 != 0 || (fc1.rank != 0 && fc1.rank != 64) || fc1.bias != nullptr)
+    throw std::runtime_error("int4 multiply_swiglu_quantize: invalid fc1 alignment or bias");
+
+  const int rows = x.rows;
+  const int cols = fc2.cols;
+  const int stride = align_stride(rows);
+  Bump bump{static_cast<std::uint8_t*>(fc2_codes_mem)};
+  auto* codes = bump.take<std::uint8_t>(std::size_t(rows) * (cols / 2));
+  auto* s_x = bump.take<__half>(std::size_t(cols / 128) * stride);
+  auto* lora_t = bump.take<__nv_bfloat16>(std::size_t(rows) * fc2.rank);
+
+  if (rows > 0) {
+    static std::atomic<std::uint64_t> smem_configured_mask{0};
+    const int dev = configure_smem(gemm_swiglu_quant128_kernel, kSwiGLUQuantSmem, smem_configured_mask);
+
+    auto* lora_t_f32 = static_cast<float*>(scratch_f32);
+    CUDA_CHECK(cudaMemsetAsync(lora_t_f32, 0, std::size_t(rows) * kRankTile * sizeof(float), stream));
+
+    const int m_tiles = (rows + kBM - 1) / kBM;
+    const int g_tiles = cols / 128;
+    const int grid = m_tiles * g_tiles;
+    SwiGLUQuantArgs args{
+        .q_x = static_cast<const std::uint8_t*>(x.codes),
+        .s_x = x.group_scale,
+        .lora_t = x.lora_t,
+        .q_w = static_cast<const std::uint8_t*>(fc1.codes),
+        .w_scale = fc1.w_scale,
+        .lora_up = fc1.lora_up,
+        .fc2_smooth = fc2.smooth_scale,
+        .fc2_lora_down = fc2.lora_down,
+        .fc2_codes = codes,
+        .fc2_s_x = s_x,
+        .fc2_lora_t_f32 = lora_t_f32,
+        .M = rows,
+        .N_half = cols,
+        .K = fc1.cols,
+        .s_x_stride = x.scale_stride,
+        .fc2_s_stride = stride,
+        .fc1_rank = fc1.rank,
+        .n_serpentine = use_n_serpentine_swizzle(dev),
+    };
+    gemm_swiglu_quant128_kernel<<<grid, kThreads, kSwiGLUQuantSmem, stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+
+    const int total = rows * kRankTile;
+    cast_f32_to_bf16_kernel<<<((total + 1) / 2 + 255) / 256, 256, 0, stream>>>(lora_t_f32, lora_t, total);
+    CUDA_CHECK(cudaGetLastError());
+  }
+  return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, fc2.rank, 128};
+}
+
+}  // namespace h3::linear::int4

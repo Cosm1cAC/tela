@@ -1,0 +1,600 @@
+// The standalone encode and decode stages: Qwen3-VL text encoder, video VAE encoder/decoder, and transient audio VAE.
+#include "engine/codecs.h"
+#include "engine/stages.h"
+
+#include "core/check.h"
+#include "core/log.h"
+#include "core/os.h"
+#include "models/text/encoder.h"
+#include "models/vae/audio/audio_vae.h"
+#include "models/vae/video/vae.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <functional>
+#include <future>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace h3::engine {
+namespace {
+std::atomic<int> g_encode_overlap_count{0};
+
+namespace fs = std::filesystem;
+
+constexpr std::size_t k_tight_vram_bytes = std::size_t(12) << 30;
+constexpr std::size_t k_ample_host_ram_bytes = std::size_t(40) << 30;
+constexpr std::size_t k_preload_avail_floor_bytes = std::size_t(24) << 30;
+constexpr std::size_t k_resident_avail_floor_bytes = std::size_t(8) << 30;
+constexpr std::size_t k_overlap_min_budget_bytes = std::size_t(18) << 30;
+constexpr std::size_t k_overlap_min_free_bytes = std::size_t(7680) << 20;  // 7.5 GiB
+
+bool is_tokenizer_dir(const fs::path& dir) {
+  std::error_code ec;
+  return !dir.empty() && fs::is_directory(dir, ec) && fs::is_regular_file(dir / "vocab.json", ec);
+}
+
+fs::path find_tokenizer(const CodecPaths& paths) {
+  if (!paths.tokenizer.empty()) {
+    if (!is_tokenizer_dir(paths.tokenizer))
+      throw std::runtime_error("tokenizer not found (missing vocab.json): " + paths.tokenizer.string());
+    return paths.tokenizer;
+  }
+
+  std::vector<fs::path> candidates;
+  if (const fs::path dir = os::executable_dir(); !dir.empty()) {
+    for (const char* rel : {"assets/qwen2-tokenizer", "../assets/qwen2-tokenizer",
+                            "../../assets/qwen2-tokenizer", "../../../assets/qwen2-tokenizer"}) {
+      candidates.push_back(dir / rel);
+    }
+  }
+  if (!paths.models.empty()) candidates.push_back(paths.models / "text_encoders/qwen2-tokenizer");
+#ifdef H3_ASSETS_DIR
+  candidates.push_back(fs::path(H3_ASSETS_DIR) / "qwen2-tokenizer");
+#endif
+  for (const fs::path& candidate : candidates)
+    if (is_tokenizer_dir(candidate)) return candidate;
+  throw std::runtime_error("tokenizer not found: pass --tokenizer <dir> pointing to qwen2-tokenizer");
+}
+
+void check_codec_file(const fs::path& file, const char* what) {
+  if (!fs::exists(file)) throw std::runtime_error(std::string(what) + " not found: " + file.string());
+}
+
+std::vector<h3_picture> checked_sheets(const h3_inputs& in, const Geometry& g, const char* stage) {
+  std::vector<h3_picture> pics = input_sheets(in);
+  if (pics.size() != g.sheets.size())
+    throw std::runtime_error(std::string(stage) + ": sheet count does not match geometry");
+  return pics;
+}
+
+void ensure_arena(Arena& arena, std::size_t need) {
+  if (arena.capacity() < need) arena.resize(need);
+}
+
+template <class T, class Fallback>
+T take_or_run(std::optional<std::future<T>>& fut, Fallback&& fallback) {
+  if (!fut) return fallback();
+  T val = fut->get();
+  fut.reset();
+  return val;
+}
+
+template <class T>
+void drain_future(std::optional<std::future<T>>& fut) {
+  if (!fut) return;
+  try { fut->wait(); } catch (...) {}
+  fut.reset();
+}
+
+std::size_t parse_byte_env(const char* name) {
+  std::string s = os::env_var(name);
+  if (s.empty()) return 0;
+  for (char& ch : s) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+  char* end = nullptr;
+  const double val = std::strtod(s.c_str(), &end);
+  if (end == s.c_str() || val <= 0.0) return 0;
+  while (*end == ' ') ++end;
+  if (std::strcmp(end, "gb") == 0 || std::strcmp(end, "gib") == 0 || std::strcmp(end, "g") == 0)
+    return std::size_t(val * double(std::size_t(1) << 30));
+  if (std::strcmp(end, "mb") == 0 || std::strcmp(end, "mib") == 0 || std::strcmp(end, "m") == 0)
+    return std::size_t(val * double(std::size_t(1) << 20));
+  return std::size_t(val);
+}
+
+bool parse_bool_env(const char* name) {
+  const std::string s = os::env_var(name);
+  return s == "1" || s == "true" || s == "on";
+}
+
+struct RegisteredCodecs {
+  std::function<void(std::size_t, bool)> configure;
+  std::size_t vram_budget = 0;
+};
+
+std::mutex g_codecs_mu;
+std::unordered_map<const Codecs*, RegisteredCodecs> g_codecs_registry;
+
+
+}  // namespace
+
+struct Codecs::Impl {
+  CodecPaths paths;
+  fs::path tokenizer_dir;
+  std::size_t vram_budget = 0;
+  bool is_preload_codecs = false;
+
+  mutable std::mutex state_mu;
+  std::atomic<bool> encode_overlap{false};  // guards residency checks & prompt_stream creation during async encode overlap
+  cudaStream_t prompt_stream = nullptr;
+  std::unique_ptr<text_encoder::Encoder, text_encoder::Close> text;
+  mutable std::unique_ptr<vae::Encoder> video_enc;
+  mutable std::unique_ptr<vae::Decoder> video_dec;
+  std::unique_ptr<audio_vae::HostModel> audio;
+  mutable std::unique_ptr<audio_vae::DecoderHostModel> audio_dec;  // lazily loaded on first --audio generate render
+
+  // Async CPU prep futures started right before encode_prompt so fit_guide and audio_vae::resample overlap GPU.
+  std::optional<std::future<std::vector<std::uint8_t>>> prep_guide_rgb;
+  std::optional<std::future<audio_vae::Wave>> prep_sound_wave;
+
+  struct PrefixSheet {
+    int width = 0, height = 0;
+    std::vector<std::uint8_t> rgb;
+    bool operator==(const PrefixSheet&) const = default;
+  };
+  std::vector<PrefixSheet> prefix_sheets;
+  std::vector<std::vector<std::uint8_t>> prefix_vkeep;
+  std::optional<text_encoder::Prefix> prefix;
+
+  explicit Impl(const CodecPaths& p)
+      : paths(p),
+        tokenizer_dir(find_tokenizer(p)),
+        vram_budget(p.vram_budget ? p.vram_budget : parse_byte_env("H3_VRAM_BUDGET")),
+        is_preload_codecs(parse_bool_env("H3_PRELOAD_CODECS")) {
+    if (should_keep_resident()) preload_all();
+  }
+
+  ~Impl() {
+    if (prompt_stream) cudaStreamDestroy(prompt_stream);
+  }
+
+  cudaStream_t ensure_prompt_stream() {
+    std::lock_guard<std::mutex> lock(state_mu);
+    if (!prompt_stream) {
+      int least = 0, greatest = 0;
+      cudaDeviceGetStreamPriorityRange(&least, &greatest);
+      CUDA_CHECK(cudaStreamCreateWithPriority(&prompt_stream, cudaStreamNonBlocking, greatest));
+    }
+    return prompt_stream;
+  }
+
+  // [Agent] Keep codecs resident when explicitly requested (--preload-codecs on), VRAM is not tight (> 12 GiB),
+  // and host RAM is ample (> 40 GiB total). Once codecs (~15-18 GiB) are already resident, MemAvailable already
+  // accounts for them, so check remaining free headroom >= 8 GiB instead of > 40 GiB to prevent self-eviction on
+  // 60-64 GiB workstations while still safely evicting on 16-32 GiB machines.
+  bool should_keep_resident() const {
+    const bool tight_vram = vram_budget > 0 && vram_budget <= k_tight_vram_bytes;
+    if (!is_preload_codecs || tight_vram) return false;
+    const std::size_t avail = os::host_mem_available_bytes();
+    const std::size_t total = os::host_mem_total_bytes();
+    if (avail == 0 && total == 0) return true;
+    bool any_resident = false;
+    {
+      std::lock_guard<std::mutex> lock(state_mu);
+      any_resident = (text != nullptr) || (video_enc != nullptr) || (audio != nullptr);
+    }
+    if (any_resident) {
+      return (total == 0 || total > k_ample_host_ram_bytes) && (avail == 0 || avail >= k_resident_avail_floor_bytes);
+    }
+    if (total > 0 && total <= k_ample_host_ram_bytes) return false;
+    return avail == 0 || avail >= k_preload_avail_floor_bytes;
+  }
+
+  text_encoder::Encoder& ensure_text() {
+    {
+      std::lock_guard<std::mutex> lock(state_mu);
+      if (text) return *text;
+    }
+    auto loaded = text_encoder::open(
+        paths.text_encoder, tokenizer_dir,
+        paths.is_text_int4 ? text_encoder::WeightPrecision::int4 : text_encoder::WeightPrecision::int8);
+    text_encoder::set_vram_budget(*loaded, vram_budget);
+    std::lock_guard<std::mutex> lock(state_mu);
+    if (!text) text = std::move(loaded);
+    return *text;
+  }
+
+  vae::Encoder& ensure_video_enc() const {
+    {
+      std::lock_guard<std::mutex> lock(state_mu);
+      if (video_enc) return *video_enc;
+    }
+    auto loaded = std::make_unique<vae::Encoder>(
+        paths.video_vae, paths.is_vae_encode_int8 ? vae::EncodePrecision::int8_levels01 : vae::EncodePrecision::fp16);
+    loaded->set_vram_budget(vram_budget);
+    std::lock_guard<std::mutex> lock(state_mu);
+    if (!video_enc) video_enc = std::move(loaded);
+    return *video_enc;
+  }
+
+  vae::Decoder& ensure_video_dec() const {
+    {
+      std::lock_guard<std::mutex> lock(state_mu);
+      if (video_dec) return *video_dec;
+    }
+    auto loaded = std::make_unique<vae::Decoder>(
+        paths.video_vae_decode, paths.is_vae_decode_int4 ? vae::DecodePrecision::int4 : vae::DecodePrecision::int8);
+    loaded->set_vram_budget(vram_budget);
+    std::lock_guard<std::mutex> lock(state_mu);
+    if (!video_dec) video_dec = std::move(loaded);
+    return *video_dec;
+  }
+
+  audio_vae::HostModel& ensure_audio() {
+    {
+      std::lock_guard<std::mutex> lock(state_mu);
+      if (audio) return *audio;
+    }
+    auto loaded = std::make_unique<audio_vae::HostModel>(paths.audio_vae, audio_vae::Math::fp32);
+    std::lock_guard<std::mutex> lock(state_mu);
+    if (!audio) audio = std::move(loaded);
+    return *audio;
+  }
+
+  audio_vae::DecoderHostModel& ensure_audio_dec() const {
+    if (!audio_dec) audio_dec = std::make_unique<audio_vae::DecoderHostModel>(paths.audio_vae, audio_vae::Math::fp32);
+    return *audio_dec;
+  }
+
+  void preload_all() {
+    ensure_text();
+    ensure_video_enc();
+    ensure_video_dec();
+    ensure_audio();
+  }
+
+  void apply_budget(std::size_t budget, bool preload) {
+    vram_budget = budget;
+    is_preload_codecs = preload;
+    {
+      std::lock_guard<std::mutex> lock(state_mu);
+      if (text) text_encoder::set_vram_budget(*text, vram_budget);
+      if (video_enc) video_enc->set_vram_budget(vram_budget);
+      if (video_dec) video_dec->set_vram_budget(vram_budget);
+    }
+    if (should_keep_resident()) {
+      preload_all();
+    } else {
+      std::lock_guard<std::mutex> lock(state_mu);
+      text.reset();
+      video_enc.reset();
+      audio.reset();
+    }
+  }
+};
+
+void configure_codecs(Codecs& codecs, std::size_t vram_budget, bool is_preload_codecs) {
+  std::function<void(std::size_t, bool)> fn;
+  {
+    std::lock_guard<std::mutex> lock(g_codecs_mu);
+    const auto it = g_codecs_registry.find(&codecs);
+    if (it != g_codecs_registry.end()) {
+      it->second.vram_budget = vram_budget;
+      fn = it->second.configure;
+    }
+  }
+  if (fn) fn(vram_budget, is_preload_codecs);
+}
+
+bool should_overlap_encode() {
+  if (const char* env = std::getenv("H3_ENCODE_OVERLAP"); env && *env) {
+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "off") == 0) return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_codecs_mu);
+    for (const auto& [ptr, entry] : g_codecs_registry) {
+      if (entry.vram_budget > 0 && entry.vram_budget < k_overlap_min_budget_bytes) return false;
+    }
+  }
+  std::size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+  return total_b >= k_overlap_min_budget_bytes && free_b >= k_overlap_min_free_bytes;
+}
+
+void set_encode_overlap(bool active) {
+  if (active) g_encode_overlap_count.fetch_add(1, std::memory_order_acq_rel);
+  else g_encode_overlap_count.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+Codecs::Codecs(const CodecPaths& paths) {
+  check_codec_file(paths.text_encoder, "text encoder");
+  check_codec_file(paths.video_vae, "video VAE encoder");
+  check_codec_file(paths.video_vae_decode, "video VAE decoder");
+  check_codec_file(paths.audio_vae, "audio VAE");
+  impl_ = std::make_unique<Impl>(paths);
+  std::lock_guard<std::mutex> lock(g_codecs_mu);
+  g_codecs_registry[this] = {[impl = impl_.get()](std::size_t b, bool pr) { impl->apply_budget(b, pr); }, impl_->vram_budget};
+}
+
+Codecs::~Codecs() {
+  std::lock_guard<std::mutex> lock(g_codecs_mu);
+  g_codecs_registry.erase(this);
+}
+
+void Codecs::start_prep(const h3_inputs& in, const Geometry& g, bool need_guide, bool need_sound) {
+  clear_prep();
+  if (need_guide && in.guide && g.guide_frames > 0) {
+    impl_->prep_guide_rgb = std::async(std::launch::async, [=, guide = in.guide] {
+      return vae::fit_guide(guide, g.guide_frames, in.guide_width, in.guide_height,
+                            g.guide_feed_width, g.guide_feed_height, g.guide_width, g.guide_height);
+    });
+  }
+  if (need_sound && in.audio && g.sound_cut > 0) {
+    impl_->prep_sound_wave = std::async(std::launch::async, [=, audio = in.audio] {
+      return audio_vae::resample(audio, g.sound_cut, in.audio_channels, in.audio_rate);
+    });
+  }
+}
+
+void Codecs::clear_prep() {
+  drain_future(impl_->prep_guide_rgb);
+  drain_future(impl_->prep_sound_wave);
+}
+
+GazeSet Codecs::gaze(const h3_inputs& in, const Geometry& g, const CodecOpsdSettings& settings) const {
+  const std::vector<h3_picture> pics = checked_sheets(in, g, "gaze");
+  std::optional<std::future<Gaze>> guide_fut;
+  if (g.guide_frames > 0 && in.guide) {
+    guide_fut = std::async(std::launch::async, [&] {
+      const std::vector<std::uint8_t> rgb = vae::fit_guide(in.guide, g.guide_frames, in.guide_width, in.guide_height,
+                                                           g.guide_feed_width, g.guide_feed_height, g.guide_width, g.guide_height);
+      return codec_gaze(rgb.data(), g.guide_frames, g.guide_height, g.guide_width, settings.video_drop, settings.is_vlm_drop);
+    });
+  }
+  GazeSet out;
+  out.sheets.reserve(pics.size());
+  for (std::size_t i = 0; i < pics.size(); ++i) {
+    const int sw = g.sheets[i].width, sh = g.sheets[i].height;
+    const std::vector<std::uint8_t> rgb = vae::fit_sheet(pics[i].rgb, pics[i].width, pics[i].height, sw, sh);
+    out.sheets.push_back(codec_gaze(rgb.data(), 1, sh, sw, std::nullopt, settings.is_vlm_drop));
+  }
+  if (guide_fut) out.guide = guide_fut->get();
+  return out;
+}
+
+Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream,
+                             bool use_prefix_cache, const GazeSet* gazes, bool capture_saliency) {
+  // [Agent] When overlapped with Video/Audio VAE encode, DiT arena belongs to the VAE thread and text_encoder
+  // runs on its own non-blocking stream with its own internal temporary arena (~1.22 GiB).
+  const bool overlapped = g_encode_overlap_count.load(std::memory_order_acquire) > 0;
+  if (!overlapped) arena.release();
+  cudaStream_t run_stream = overlapped ? impl_->ensure_prompt_stream() : stream;
+
+  const std::vector<h3_picture> pics = checked_sheets(in, g, "encode_prompt");
+  std::vector<Impl::PrefixSheet> fitted;
+  fitted.reserve(pics.size());
+  for (std::size_t i = 0; i < pics.size(); ++i) {
+    fitted.push_back({g.sheets[i].width, g.sheets[i].height,
+                      vae::fit_sheet(pics[i].rgb, pics[i].width, pics[i].height, g.sheets[i].width, g.sheets[i].height)});
+  }
+
+  std::vector<std::uint8_t> guide_rgb;
+  int sampled_count = 0;
+  if (g.guide_frames > 0 && in.guide) {
+    // Sample 24 fps guide at 2 fps (every 12th frame) before per-frame fit_guide (~10x lower CPU cost).
+    const std::size_t raw_frame_bytes = std::size_t(in.guide_height) * in.guide_width * 3;
+    std::vector<std::uint8_t> raw_sampled;
+    raw_sampled.reserve(std::size_t((g.guide_frames + 11) / 12) * raw_frame_bytes);
+    for (int f = 0; f < g.guide_frames; f += 12, ++sampled_count) {
+      const std::uint8_t* src = in.guide + std::size_t(f) * raw_frame_bytes;
+      raw_sampled.insert(raw_sampled.end(), src, src + raw_frame_bytes);
+    }
+    guide_rgb = vae::fit_guide(
+        raw_sampled.data(), sampled_count, in.guide_width, in.guide_height, g.guide_feed_width, g.guide_feed_height,
+        g.guide_width, g.guide_height);
+  }
+
+  text_encoder::Clip clip;
+  clip.prompt = in.prompt;
+  clip.has_soundtrack = (in.audio != nullptr && g.sound_cut > 0);
+  clip.capture_saliency = capture_saliency;
+  if (sampled_count > 0) {
+    const std::size_t fit_frame_bytes = std::size_t(g.guide_height) * g.guide_width * 3;
+    clip.guide.reserve(sampled_count);
+    for (int i = 0; i < sampled_count; ++i)
+      clip.guide.push_back({guide_rgb.data() + std::size_t(i) * fit_frame_bytes, g.guide_height, g.guide_width, {}});
+  }
+
+  std::vector<std::vector<std::uint8_t>> cur_vkeep;
+  if (gazes) {
+    cur_vkeep.reserve(fitted.size());
+    for (std::size_t i = 0; i < fitted.size(); ++i)
+      cur_vkeep.push_back(sheet_vlm_keep(gazes->sheets[i], fitted[i].height / 32, fitted[i].width / 32));
+    if (sampled_count > 0) {
+      clip.vision_keep = guide_vlm_keep(gazes->guide, g.guide_frames, g.guide_height / 32, g.guide_width / 32,
+                                        (sampled_count + 1) / 2, 24.0, 2.0);
+    }
+  }
+
+  const bool is_prefix_hit = use_prefix_cache && impl_->prefix && impl_->prefix_sheets == fitted && impl_->prefix_vkeep == cur_vkeep;
+  std::optional<text_encoder::Prefix> cached;
+  if (is_prefix_hit) {
+    cached = std::move(*impl_->prefix);
+    impl_->prefix.reset();
+  }
+  log("text_encoder", std::string("prefix=") + (is_prefix_hit ? "hit" : "miss"));
+
+  std::vector<text_encoder::Picture> sheet_pics;
+  sheet_pics.reserve(fitted.size());
+  for (std::size_t i = 0; i < fitted.size(); ++i)
+    sheet_pics.push_back({fitted[i].rgb.data(), fitted[i].height, fitted[i].width, gazes ? cur_vkeep[i] : std::vector<std::uint8_t>{}});
+
+  text_encoder::Encoder& enc = impl_->ensure_text();
+  text_encoder::Batch batch =
+      text_encoder::encode(enc, sheet_pics, std::span(&clip, 1), std::move(cached), run_stream, use_prefix_cache);
+  if (use_prefix_cache) {
+    impl_->prefix = std::move(batch.prefix);
+    impl_->prefix_sheets = std::move(fitted);
+    impl_->prefix_vkeep = std::move(cur_vkeep);
+  }
+  if (!impl_->should_keep_resident()) {
+    std::lock_guard<std::mutex> lock(impl_->state_mu);
+    impl_->text.reset();
+    log("codecs", "evicted text_encoder after encode_prompt");
+  }
+
+  Prompt out; out.states = std::move(batch.prompts[0].states); out.tags = std::move(batch.prompts[0].tags);
+  if (capture_saliency) {
+    out.attn_l24 = std::move(batch.prompts[0].attn_l24);
+    out.attn_l40 = std::move(batch.prompts[0].attn_l40);
+    out.vision_rows = std::move(batch.prompts[0].vision_rows);
+    out.sheet_vision_count = batch.prompts[0].sheet_vision_count;
+    out.guide_blocks = (sampled_count + 1) / 2;
+  }
+  return out;
+}
+
+std::vector<Sheet> Codecs::encode_sheets(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream) {
+  const std::vector<h3_picture> pics = checked_sheets(in, g, "encode_sheets");
+  if (pics.empty()) return {};
+  vae::Encoder& enc = impl_->ensure_video_enc();
+  std::vector<Sheet> out;
+  out.reserve(pics.size());
+  for (std::size_t i = 0; i < pics.size(); ++i) {
+    const int sw = g.sheets[i].width, sh = g.sheets[i].height;
+    const std::vector<std::uint8_t> rgb = vae::fit_sheet(pics[i].rgb, pics[i].width, pics[i].height, sw, sh);
+    ensure_arena(arena, enc.scratch_bytes(1, sh, sw));
+    std::vector<float> latent = enc.encode_sheet(rgb.data(), sh, sw, arena.at(0), arena.capacity(), stream);
+    out.push_back(Sheet{std::move(latent), sh / 16, sw / 16, {}});
+  }
+  return out;
+}
+
+Sheet Codecs::encode_sheet(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream) {
+  return encode_sheets(in, g, arena, stream).at(0);
+}
+
+Guide Codecs::encode_guide(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream) {
+  if (g.guide_frames <= 0 || !in.guide) {
+    impl_->prep_guide_rgb.reset();
+    return Guide{};
+  }
+  const std::vector<std::uint8_t> rgb = take_or_run(impl_->prep_guide_rgb, [&] {
+    return vae::fit_guide(in.guide, g.guide_frames, in.guide_width, in.guide_height, g.guide_feed_width,
+                          g.guide_feed_height, g.guide_width, g.guide_height);
+  });
+  vae::Encoder& enc = impl_->ensure_video_enc();
+  ensure_arena(arena, enc.scratch_bytes(g.guide_frames, g.guide_height, g.guide_width));
+  std::vector<float> latent = enc.encode_guide(rgb.data(), g.guide_frames, g.guide_height, g.guide_width,
+                                               arena.at(0), arena.capacity(), stream);
+  if (!impl_->should_keep_resident()) { std::lock_guard<std::mutex> lock(impl_->state_mu); impl_->video_enc.reset(); }
+  return Guide{std::move(latent), vae::Encoder::latent_frames(g.guide_frames), g.guide_height / 16, g.guide_width / 16, {}, {}};
+}
+
+Sound Codecs::encode_sound(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream) {
+  if (!in.audio || g.sound_cut <= 0) {
+    impl_->prep_sound_wave.reset();
+    return Sound{};
+  }
+  const audio_vae::Wave wave = take_or_run(impl_->prep_sound_wave, [&] {
+    return audio_vae::resample(in.audio, g.sound_cut, in.audio_channels, in.audio_rate);
+  });
+  audio_vae::HostModel& aud = impl_->ensure_audio();
+  const audio_vae::Crop ref_crop{g.reference_offset, g.reference_t}, tgt_crop{0, g.audio_t};
+  ensure_arena(arena, audio_vae::scratch_bytes(aud, std::max(ref_crop.steps, tgt_crop.steps)));
+  std::vector<std::vector<float>> latents = audio_vae::encode(aud, wave, {ref_crop, tgt_crop}, arena.at(0), stream);
+  if (!impl_->should_keep_resident()) { std::lock_guard<std::mutex> lock(impl_->state_mu); impl_->audio.reset(); }
+  return Sound{std::move(latents[0]), std::move(latents[1]), ref_crop.steps, tgt_crop.steps};
+}
+
+std::size_t Codecs::guide_scratch_bytes(const Geometry& g) const {
+  std::size_t need = 0;
+  if (g.guide_frames > 0) {
+    need = impl_->ensure_video_enc().scratch_bytes(g.guide_frames, g.guide_height, g.guide_width);
+  } else if (!g.sheets.empty()) {
+    vae::Encoder& enc = impl_->ensure_video_enc();
+    for (const SheetGeometry& s : g.sheets) need = std::max(need, enc.scratch_bytes(1, s.height, s.width));
+  }
+  int sheet_vtokens = 0;
+  for (const SheetGeometry& s : g.sheets) sheet_vtokens += (s.height / 32) * (s.width / 32);
+  const int sampled = g.guide_frames > 0 ? (g.guide_frames + 11) / 12 : 0;
+  const int guide_blocks = (sampled + 1) / 2;
+  const int guide_vtokens = guide_blocks * (g.guide_height / 32) * (g.guide_width / 32);
+  const int vision_rows = sheet_vtokens + guide_vtokens;
+  const int cached_rows = sheet_vtokens > 0 ? sheet_vtokens + 16 : 0;
+  const int total_rows = vision_rows + 160;
+  const auto prec = impl_->paths.is_text_int4 ? text_encoder::WeightPrecision::int4 : text_encoder::WeightPrecision::int8;
+  const std::size_t text_need =
+      text_encoder::estimate_vram_bytes(prec, total_rows, vision_rows, cached_rows, impl_->vram_budget, true);
+  return std::max(need, text_need);
+}
+
+std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode) const {
+  if (!impl_->should_keep_resident()) { std::lock_guard<std::mutex> lock(impl_->state_mu); impl_->video_enc.reset(); }
+  std::size_t need = impl_->ensure_video_dec().scratch_bytes(t, h, w);
+  if (audio_mode == AudioMode::generate && audio_t > 0)
+    need = std::max(need, audio_vae::decode_scratch_bytes(impl_->ensure_audio_dec(), audio_t));
+  return need;
+}
+
+Decoded Codecs::decode(const model::Result& result, const model::Request& request, const h3_inputs& in,
+                       const Geometry& g, Arena& arena, cudaStream_t stream, AudioMode audio_mode) const {
+  if (!impl_->should_keep_resident()) { std::lock_guard<std::mutex> lock(impl_->state_mu); impl_->video_enc.reset(); }
+  Decoded out;
+  if (!result.dwd_frames.empty()) {
+    out.frame_count = result.dwd_frame_count;
+    out.width = result.dwd_width;
+    out.height = result.dwd_height;
+    out.frames = result.dwd_frames;
+  } else {
+    vae::Decoder& dec_vid = impl_->ensure_video_dec();
+    ensure_arena(arena, dec_vid.scratch_bytes(request.video_t, request.video_h, request.video_w));
+    out.frame_count = vae::Decoder::output_frames(request.video_t);
+    out.width = request.video_w * 16;
+    out.height = request.video_h * 16;
+    out.frames = dec_vid.decode(result.video.data(), request.video_t, request.video_h, request.video_w,
+                                arena.at(0), arena.capacity(), stream);
+  }
+  if (audio_mode == AudioMode::none || request.audio_t <= 0) return out;
+  if (audio_mode == AudioMode::generate) {
+    audio_vae::DecoderHostModel& dec = impl_->ensure_audio_dec();
+    std::vector<float> z = result.audio;
+    if (request.audio_scale != 1.f && request.audio_scale != 0.f) {
+      const float inv = 1.f / request.audio_scale;
+      for (float& v : z) v *= inv;
+    }
+    ensure_arena(arena, audio_vae::decode_scratch_bytes(dec, request.audio_t));
+    out.audio = audio_vae::decode(dec, z.data(), request.audio_t, arena.at(0), stream);
+    out.audio_rate = audio_vae::sample_rate;
+    const std::size_t target_samples = std::size_t(std::nearbyint(out.frame_count / 24.0 * audio_vae::sample_rate));
+    if (out.audio.size() > target_samples * 2) out.audio.resize(target_samples * 2);
+    return out;
+  }
+  if (in.audio && g.sound_cut > 0) {
+    out.audio_rate = in.audio_rate;
+    out.audio.resize(std::size_t(g.sound_cut) * 2);
+    if (in.audio_channels == 2) {
+      std::memcpy(out.audio.data(), in.audio, out.audio.size() * sizeof(float));
+    } else if (in.audio_channels == 1) {
+      for (int i = 0; i < g.sound_cut; ++i)
+        out.audio[2 * std::size_t(i)] = out.audio[2 * std::size_t(i) + 1] = in.audio[i];
+    } else {
+      throw std::runtime_error("decode: unsupported audio channel count " + std::to_string(in.audio_channels));
+    }
+  }
+  return out;
+}
+
+}  // namespace h3::engine

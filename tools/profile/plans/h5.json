@@ -1,0 +1,12 @@
+{"hold": "h5-dumps",
+ "renders": [
+  {"label": "crush05-dump", "graph": "crush-05mp",
+   "trace": {"dump_blocks": "0,1,24,49", "dump_io_steps": "0,1,2,3,4,5", "dump_full_steps": "0,2,5", "dump_inputs": true}},
+  {"label": "aqm05-ref", "graph": "aqm-05mp"},
+  {"label": "aqm092-ref", "graph": "aqm-092mp"}
+ ],
+ "post": [
+  ["tools/profile/replay_block.py", "$HOLD/crush05-dump/dump", "--step", "0", "--block", "0", "--device", "cuda", "--out", "$HOLD/replay-step0-block0.json"],
+  ["tools/profile/replay_block.py", "$HOLD/crush05-dump/dump", "--step", "2", "--block", "0", "--device", "cuda", "--weights", "$HOLD/crush05-dump/dump/step0/block0.safetensors", "--out", "$HOLD/replay-step2-block0.json"],
+  ["tools/profile/replay_block.py", "$HOLD/crush05-dump/dump", "--step", "5", "--block", "49", "--device", "cuda", "--out", "$HOLD/replay-step5-block49.json"]
+ ]}

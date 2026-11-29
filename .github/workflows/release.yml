@@ -1,0 +1,151 @@
+name: Release (Linux + Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os_label }})
+    runs-on: ${{ matrix.runner }}
+    fail-fast: false
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            os_label: linux-x86_64
+          - runner: windows-2022
+            os_label: windows-x86_64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux toolchain (g++-13, Ninja, CMake, CUDA 12.8)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y software-properties-common ninja-build curl ca-certificates gnupg
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          sudo apt-get update
+          sudo apt-get install -y g++-13 gcc-13 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8
+          echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
+          echo "CC=gcc-13" >> "$GITHUB_ENV"
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
+
+      - name: Install Windows CUDA 12.8 Toolkit
+        if: runner.os == 'Windows'
+        uses: Jimver/cuda-toolkit@v0.2.25
+        with:
+          cuda: "12.8.1"
+          method: network
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvml_dev"]'
+
+      - name: Setup MSVC 2022 environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake (fatbin sm_86;sm_89;sm_120)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S native -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
+            -DH3_TESTS=ON
+
+      - name: Build binaries, shared libraries, and CPU tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --parallel
+
+      - name: Run CPU unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir build --output-on-failure -L cpu
+
+      - name: Install and verify portable Linux artifacts
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --install build --prefix stage
+          env -u LD_LIBRARY_PATH ./stage/bin/tela --help 2>&1 | grep -qi "usage:"
+          env -u LD_LIBRARY_PATH ./stage/bin/h3 --help 2>&1 | grep -qi "usage:"
+          ldd ./stage/lib/libtela_w4a4.so
+          if ldd ./stage/lib/libtela_w4a4.so | grep -E "libtorch|libcublas|libcudart\.so"; then
+            echo "ERROR: libtela_w4a4.so has forbidden dynamic dependencies" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          cp -L ./stage/lib/libtela_w4a4.so dist/libtela_w4a4-linux-x86_64.so
+          rm -f ./stage/lib/libtela_w4a4.so
+          tar -czf dist/tela-linux-x86_64.tar.gz -C stage bin lib assets presets include
+
+      - name: Install and verify portable Windows artifacts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmake --install build --prefix stage
+          $helpOut = (& .\stage\bin\tela.exe --help 2>&1 | Out-String)
+          if ($helpOut -notmatch "usage:") { throw "tela.exe --help did not print usage" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item .\stage\bin\tela_w4a4.dll dist\tela_w4a4-windows-x86_64.dll
+          Remove-Item -Force .\stage\bin\tela_w4a4.dll -ErrorAction SilentlyContinue
+          Remove-Item -Force .\stage\lib\tela_w4a4.lib -ErrorAction SilentlyContinue
+          Compress-Archive -Path stage\bin, stage\assets, stage\presets, stage\include -DestinationPath dist\tela-windows-x86_64.zip -Force
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os_label }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Package SHA256SUMS & Publish Release
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

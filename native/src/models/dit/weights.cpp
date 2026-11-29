@@ -1,0 +1,653 @@
+// The streamed load: every tensor of the checkpoint into model.heap (resident prefix [0..R-1]) and pinned host RAM
+// (streamed tail [R..49] + optional offloaded token_refiner), plus runtime :branch LoRA attachment.
+// W4A4 sidecar/self-contained loading and export live in weights_w4a4.cpp.
+#include "core/check.h"
+#include "core/log.h"
+#include "core/math.h"
+#include "models/dit/weights_internal.h"
+
+#include <cuda_fp16.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <format>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace h3::model {
+
+namespace detail {
+
+// [Agent] Double-buffered 2x64 MiB pinned host uploader with a 4-thread memcpy pool so mmap'd large safetensors
+// tensors stream at PCIe wire speed (CPU memcpy into slot s^1 overlaps with GPU DMA from slot s). Falls back
+// cleanly to direct cudaMemcpyAsync if pinned allocation fails. Always joins workers and drains in-flight events
+// in destructor before freeing host buffers.
+class PinnedUploader {
+ public:
+  static constexpr std::size_t kSlotBytes = std::size_t(64) << 20;
+  static constexpr std::size_t kMinChunk = std::size_t(256) << 10;
+  static constexpr std::size_t kParallelMin = std::size_t(4) << 20;
+  static constexpr int kThreads = 4;
+
+  PinnedUploader() {
+    for (int i = 0; i < 2; ++i) {
+      if (cudaMallocHost(&buf_[i], kSlotBytes) != cudaSuccess ||
+          cudaEventCreateWithFlags(&done_[i], cudaEventDisableTiming) != cudaSuccess) {
+        release();
+        return;
+      }
+    }
+    for (int t = 1; t < kThreads; ++t) workers_.emplace_back([this, t] { worker_loop(t); });
+    ready_ = true;
+  }
+
+  ~PinnedUploader() { release(); }
+  PinnedUploader(const PinnedUploader&) = delete;
+  PinnedUploader& operator=(const PinnedUploader&) = delete;
+
+  void upload(void* dst_dev, const void* src_host, std::size_t bytes, cudaStream_t stream) {
+    if (bytes == 0) return;
+    if (!ready_ || bytes < kMinChunk) {
+      CUDA_CHECK(cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice, stream));
+      return;
+    }
+    const auto* src = static_cast<const std::byte*>(src_host);
+    auto* dst = static_cast<std::byte*>(dst_dev);
+    std::size_t off = 0;
+    while (off < bytes) {
+      const std::size_t chunk = std::min(kSlotBytes, bytes - off);
+      if (in_flight_[slot_]) CUDA_CHECK(cudaEventSynchronize(done_[slot_]));
+      copy_fast(static_cast<std::byte*>(buf_[slot_]), src + off, chunk);
+      CUDA_CHECK(cudaMemcpyAsync(dst + off, buf_[slot_], chunk, cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaEventRecord(done_[slot_], stream));
+      in_flight_[slot_] = true;
+      slot_ ^= 1;
+      off += chunk;
+    }
+  }
+
+  void drain() {
+    for (int i = 0; i < 2; ++i) {
+      if (in_flight_[i] && done_[i]) {
+        cudaEventSynchronize(done_[i]);
+        in_flight_[i] = false;
+      }
+    }
+  }
+
+ private:
+  void copy_fast(std::byte* dst, const std::byte* src, std::size_t bytes) {
+    if (bytes < kParallelMin || workers_.empty()) {
+      std::memcpy(dst, src, bytes);
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      job_dst_ = dst;
+      job_src_ = src;
+      job_bytes_ = bytes;
+      pending_ = kThreads - 1;
+      ++gen_;
+    }
+    cv_.notify_all();
+    const std::size_t slice = bytes / kThreads;
+    std::memcpy(dst, src, slice);
+    std::unique_lock<std::mutex> lock(mu_);
+    done_cv_.wait(lock, [this] { return pending_ == 0; });
+  }
+
+  void worker_loop(int tid) {
+    std::uint64_t seen = 0;
+    for (;;) {
+      std::byte* dst = nullptr;
+      const std::byte* src = nullptr;
+      std::size_t bytes = 0;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [&] { return stop_ || gen_ != seen; });
+        if (stop_) return;
+        seen = gen_;
+        dst = job_dst_;
+        src = job_src_;
+        bytes = job_bytes_;
+      }
+      const std::size_t begin = (bytes * std::size_t(tid)) / kThreads;
+      const std::size_t end = (tid + 1 == kThreads) ? bytes : (bytes * std::size_t(tid + 1)) / kThreads;
+      std::memcpy(dst + begin, src + begin, end - begin);
+      std::lock_guard<std::mutex> lock(mu_);
+      if (--pending_ == 0) done_cv_.notify_one();
+    }
+  }
+
+  void release() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    for (auto& w : workers_)
+      if (w.joinable()) w.join();
+    workers_.clear();
+    drain();
+    for (int i = 0; i < 2; ++i) {
+      if (done_[i]) {
+        cudaEventDestroy(done_[i]);
+        done_[i] = nullptr;
+      }
+      if (buf_[i]) {
+        cudaFreeHost(buf_[i]);
+        buf_[i] = nullptr;
+      }
+    }
+    ready_ = false;
+  }
+
+  void* buf_[2] = {nullptr, nullptr};
+  cudaEvent_t done_[2] = {nullptr, nullptr};
+  bool in_flight_[2] = {false, false};
+  int slot_ = 0;
+  bool ready_ = false;
+  std::vector<std::thread> workers_;
+  std::mutex mu_;
+  std::condition_variable cv_, done_cv_;
+  std::byte* job_dst_ = nullptr;
+  const std::byte* job_src_ = nullptr;
+  std::size_t job_bytes_ = 0;
+  std::uint64_t gen_ = 0;
+  int pending_ = 0;
+  bool stop_ = false;
+};
+
+namespace {
+
+using linear::Format;
+
+// The block linears' INT8 rows are rotated by a 256-wide Hadamard, which is what the kernels undo; any other quant is refused.
+constexpr std::string_view quant_text = R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256})";
+constexpr std::int64_t adaln_rows = 6 * modalities * hidden;  // six tables per modality
+
+std::string shape_text(const std::vector<std::int64_t>& shape) {
+  std::string text = "[";
+  for (std::size_t i = 0; i < shape.size(); ++i) text += (i ? ", " : "") + std::to_string(shape[i]);
+  return text + "]";
+}
+
+linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format target) {
+  const Format stored = check_linear(l, linear);
+  const std::string name = "model." + linear.key + ".weight";
+  const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, linear.key) > 0;
+  const bool is_copy = !is_patched && stored == target;
+  const linear::Weight in = place(is_copy ? l.alloc(linear::weight_bytes(stored, linear.rows, linear.cols)) : l.stage,
+                                  stored, linear.rows, linear.cols);
+  const TensorView& codes = l.file.at(name);
+  upload(l, in.codes, codes.data, codes.bytes);
+  if (in.scale) {
+    const TensorView& scale = l.file.at(name + "_scale");
+    upload(l, in.scale, scale.data, scale.bytes);
+  }
+  if (is_copy) return in;
+  linear::dequantize_weight(stored, in, l.values, l.stream);
+  const std::vector<lora::Factors> factors = lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream);
+  lora::fold(l.values, linear.rows, linear.cols, factors, l.stream);
+  const linear::Weight out = place(l.alloc(linear::weight_bytes(target, linear.rows, linear.cols)), target, linear.rows, linear.cols);
+  linear::quantize_weight(target, l.values, is_patched ? std::optional<std::uint64_t>(lora::seed_of(linear.key)) : std::nullopt, out, l.stream);
+  return out;
+}
+
+// Load token_refiner's 2 BF16 blocks directly into pinned host RAM (frees 1,470 MiB GPU VRAM on <= 16 GB cards).
+void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Linear>& linears,
+                         std::size_t& refiner_idx, void* out_stage) {
+  using bf16 = __nv_bfloat16;
+  std::size_t total_bytes = 0;
+  auto reserve = [&](std::size_t b) { total_bytes = round_up(total_bytes, std::size_t(256)) + b; };
+  std::size_t idx = refiner_idx;
+  for (int i = 0; i < refiner_block_count; ++i) {
+    reserve(std::size_t(hidden) * sizeof(bf16));
+    reserve(std::size_t(hidden) * sizeof(bf16));
+    reserve(std::size_t(head_dim) * sizeof(bf16));
+    reserve(std::size_t(head_dim) * sizeof(bf16));
+    for (int j = 0; j < 4; ++j, ++idx)
+      reserve(linear::weight_bytes(Format::bf16, linears[idx].rows, linears[idx].cols));
+  }
+  model.refiner_pinned = std::make_unique<Pinned>(total_bytes);
+  std::byte* base = model.refiner_pinned->data();
+  std::size_t cursor = 0;
+  auto alloc_host = [&](std::size_t b) -> std::byte* {
+    cursor = round_up(cursor, std::size_t(256));
+    std::byte* p = base + cursor;
+    cursor += b;
+    return p;
+  };
+  auto put_host = [&](const std::string& name, const std::vector<std::int64_t>& shape) -> const bf16* {
+    const TensorView& view = expect(l, std::string(root) + name, Dtype::bf16, shape);
+    std::byte* dst = alloc_host(view.bytes);
+    std::memcpy(dst, view.data, view.bytes);
+    return reinterpret_cast<const bf16*>(dst);
+  };
+
+  for (int i = 0; i < refiner_block_count; ++i) {
+    const std::string at = "token_refiner.blocks." + std::to_string(i) + ".";
+    RefinerBlock& block = model.weights.refiner[i];
+    block.norm1 = put_host(at + "norm1.weight", {hidden});
+    block.norm2 = put_host(at + "norm2.weight", {hidden});
+    block.q_norm = put_host(at + "attn.q_norm.weight", {head_dim});
+    block.k_norm = put_host(at + "attn.k_norm.weight", {head_dim});
+    for (linear::Weight* weight : {&block.qkv, &block.out, &block.fc1, &block.fc2}) {
+      const lora::Linear& lin = linears[refiner_idx++];
+      const Format stored = check_linear(l, lin);
+      const std::string name = "model." + lin.key + ".weight";
+      const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, lin.key) > 0;
+      const std::size_t bytes = linear::weight_bytes(Format::bf16, lin.rows, lin.cols);
+      std::byte* dst = alloc_host(bytes);
+      if (!is_patched && stored == Format::bf16) {
+        const TensorView& codes = l.file.at(name);
+        std::memcpy(dst, codes.data, codes.bytes);
+      } else {
+        load_folded_fp32(l, lin);
+        const linear::Weight dev_out = place(out_stage, Format::bf16, lin.rows, lin.cols);
+        linear::quantize_weight(Format::bf16, l.values,
+                                is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt,
+                                dev_out, l.stream);
+        CUDA_CHECK(cudaMemcpyAsync(dst, dev_out.codes, bytes, cudaMemcpyDeviceToHost, l.stream));
+        CUDA_CHECK(cudaStreamSynchronize(l.stream));
+      }
+      *weight = place(dst, Format::bf16, lin.rows, lin.cols);
+    }
+  }
+}
+
+}  // namespace
+
+const TensorView& expect(const Load& l, const std::string& name, Dtype dtype, const std::vector<std::int64_t>& shape) {
+  const TensorView& view = l.file.at(name);
+  if (view.dtype != dtype) throw std::runtime_error(l.path.string() + ": " + name + " has another dtype than the model reads");
+  if (view.shape != shape)
+    throw std::runtime_error(l.path.string() + ": " + name + " is " + shape_text(view.shape) + ", the model needs " + shape_text(shape));
+  return view;
+}
+
+void upload(const Load& l, void* to, const void* from, std::size_t bytes) {
+  if (l.uploader)
+    l.uploader->upload(to, from, bytes, l.stream);
+  else
+    CUDA_CHECK(cudaMemcpyAsync(to, from, bytes, cudaMemcpyHostToDevice, l.stream));
+}
+
+void drain_uploader(const Load& l) {
+  if (l.uploader) l.uploader->drain();
+}
+
+// [Agent] The AdaLN biases are FP16 in the checkpoint but the reference holds them as BF16, so each is rounded to BF16 and
+// then widened to FP32, which is what the projection kernel adds. The pageable copy has staged the host values on return.
+const float* put_adaln_bias(const Load& l, const std::string& name, std::int64_t count) {
+  const TensorView& view = expect(l, std::string(root) + name, Dtype::f16, {count});
+  const auto* half = reinterpret_cast<const __half*>(view.data);
+  std::vector<float> values(count);
+  for (std::int64_t i = 0; i < count; ++i) values[i] = __bfloat162float(__float2bfloat16_rn(__half2float(half[i])));
+  void* to = l.alloc(count * sizeof(float));
+  CUDA_CHECK(cudaMemcpyAsync(to, values.data(), count * sizeof(float), cudaMemcpyHostToDevice, l.stream));
+  return static_cast<const float*>(to);
+}
+
+linear::Weight place(void* memory, Format format, int rows, int cols) {
+  const std::size_t scales = linear::weight_bytes(format, rows, 0);
+  const std::size_t codes = linear::weight_bytes(format, rows, cols) - scales;
+  auto* bytes = static_cast<std::byte*>(memory);
+  return {.codes = bytes, .scale = scales ? reinterpret_cast<float*>(bytes + codes) : nullptr, .rows = rows, .cols = cols};
+}
+
+Format check_linear(const Load& l, const lora::Linear& linear) {
+  const std::string name = "model." + linear.key;
+  const std::vector<std::int64_t> shape{linear.rows, linear.cols};
+  if (l.file.at(name + ".weight").dtype == Dtype::bf16) {
+    expect(l, name + ".weight", Dtype::bf16, shape);
+    return Format::bf16;
+  }
+  expect(l, name + ".weight", Dtype::i8, shape);
+  expect(l, name + ".weight_scale", Dtype::f32, {linear.rows, 1});
+  const TensorView& quant = l.file.at(name + ".comfy_quant");
+  if (std::string_view(reinterpret_cast<const char*>(quant.data), quant.bytes) != quant_text)
+    throw std::runtime_error(l.path.string() + ": " + name + ".comfy_quant is not " + std::string(quant_text));
+  return Format::int8;
+}
+
+void check_counts(const Load& l) {
+  const std::pair<std::string_view, int> counts[] = {{"blocks.", block_count}, {"token_refiner.blocks.", refiner_block_count}};
+  for (const auto& [name, count] : counts) {
+    const std::string extra = std::string(root) + std::string(name) + std::to_string(count) + ".";
+    for (const std::string& tensor : l.file.names())
+      if (tensor.starts_with(extra))
+        throw std::runtime_error(l.path.string() + ": " + tensor + ": the model has " + std::to_string(count) + " of '" +
+                                 std::string(name) + "'");
+  }
+}
+
+void load_folded_fp32(const Load& l, const lora::Linear& linear) {
+  const Format stored = check_linear(l, linear);
+  const std::string name = "model." + linear.key + ".weight";
+  const linear::Weight in = place(l.stage, stored, linear.rows, linear.cols);
+  const TensorView& codes = l.file.at(name);
+  upload(l, in.codes, codes.data, codes.bytes);
+  if (in.scale) {
+    const TensorView& scale = l.file.at(name + "_scale");
+    upload(l, in.scale, scale.data, scale.bytes);
+  }
+  linear::dequantize_weight(stored, in, l.values, l.stream);
+  const std::vector<lora::Factors> factors = lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream);
+  if (!factors.empty()) lora::fold(l.values, linear.rows, linear.cols, factors, l.stream);
+}
+
+std::size_t block_header_bytes() {
+  std::size_t off = 0;
+  auto add = [&](std::size_t b) { off = round_up(off, std::size_t(256)) + b; };
+  add(std::size_t(hidden) * sizeof(__nv_bfloat16));
+  add(std::size_t(hidden) * sizeof(__nv_bfloat16));
+  add(std::size_t(head_dim) * sizeof(__nv_bfloat16));
+  add(std::size_t(head_dim) * sizeof(__nv_bfloat16));
+  add(std::size_t(adaln_rows) * curve_dim * sizeof(__nv_bfloat16));
+  add(std::size_t(adaln_rows) * sizeof(float));
+  return off;
+}
+
+void load_block_header(const Load& l, int i, Block& block) {
+  using bf16 = __nv_bfloat16;
+  const std::string at = "blocks." + std::to_string(i) + ".";
+  block.norm1 = put<bf16>(l, at + "norm1.weight", {hidden});
+  block.norm2 = put<bf16>(l, at + "norm2.weight", {hidden});
+  block.q_norm = put<bf16>(l, at + "attn.q_norm.weight", {head_dim});
+  block.k_norm = put<bf16>(l, at + "attn.k_norm.weight", {head_dim});
+  block.adaln = put<bf16>(l, at + "adaln_proj.linear.weight", {adaln_rows, curve_dim});
+  block.adaln_bias = put_adaln_bias(l, at + "adaln_proj.linear.bias", adaln_rows);
+}
+
+void finish_block(Model& model, Load& l, int i, std::byte* stage_buf) {
+  Weights& w = model.weights;
+  w.block_bytes[i] = model.heap.used() - w.block_offset[i];
+  if (l.block_stage) {
+    CUDA_CHECK(cudaMemcpyAsync(model.heap.host_mut_at(w.block_offset[i]), stage_buf, w.block_bytes[i],
+                               cudaMemcpyDeviceToHost, l.stream));
+    CUDA_CHECK(cudaStreamSynchronize(l.stream));
+    w.blocks[i] = rebase_block(w.blocks[i], std::uintptr_t(stage_buf), model.heap.base_address() + w.block_offset[i]);
+    l.block_stage = nullptr;
+  }
+}
+
+int pick_resident_blocks(std::size_t effective_budget, std::size_t non_block_bytes,
+                         const std::array<std::size_t, block_count>& aligned_block_bytes,
+                         std::size_t max_block_raw, std::size_t scratch_full, std::size_t scratch_stream) {
+  std::size_t total_blocks = 0;
+  for (std::size_t b : aligned_block_bytes) total_blocks += b;
+  const std::size_t estimated_arena = effective_budget <= (std::size_t(18) << 30)
+                                          ? (std::size_t(3277) << 20)
+                                          : (std::size_t(1536) << 20);
+  if (non_block_bytes + total_blocks + std::max(estimated_arena, scratch_full) <= effective_budget)
+    return block_count;
+  const std::size_t ring_2slot = 2 * round_up(max_block_raw, std::size_t(256));
+  const std::size_t reserve = std::max(estimated_arena + ring_2slot, scratch_stream);
+  std::size_t acc = non_block_bytes;
+  int resident = 0;
+  for (int i = 0; i < block_count; ++i) {
+    if (acc + aligned_block_bytes[i] + reserve > effective_budget) break;
+    acc += aligned_block_bytes[i];
+    resident = i + 1;
+  }
+  return resident;
+}
+
+}  // namespace detail
+
+void load(Model& model, const std::filesystem::path& checkpoint, const lora::Stack& stack, cudaStream_t stream,
+          const W4A4LoadOptions& w4a4) {
+  using Clock = std::chrono::steady_clock;
+  using bf16 = __nv_bfloat16;
+  using linear::Format;
+
+  const auto t_load_start = Clock::now();
+  const Safetensors file(checkpoint);
+  const bool file_has_w4 = has_w4a4_blocks(file);
+  const bool self_contained = is_self_contained_w4a4(file);
+  if (file_has_w4 && !self_contained) {
+    throw std::runtime_error(
+        checkpoint.string() +
+        ": this file is a W4A4 block sidecar (missing non-block tensors such as model.diffusion_model.adaln_t_table); "
+        "pass it via --w4a4-weights alongside the base checkpoint, or use a self-contained W4A4 checkpoint");
+  }
+  if (self_contained) {
+    if (model.profile.precision.weights != Format::int4) {
+      throw std::runtime_error(
+          checkpoint.string() +
+          ": checkpoint is a pre-quantized self-contained W4A4 model; pass --quant dit=int4");
+    }
+    std::string fold_name;
+    for (const lora::File& lf : stack.files)
+      if (lf.apply == lora::Apply::fold) {
+        fold_name = lf.path.filename().string();
+        break;
+      }
+    if (fold_name.empty() && !w4a4.fold_loras.empty()) fold_name = w4a4.fold_loras[0].path.filename().string();
+    if (!fold_name.empty()) {
+      throw std::runtime_error(
+          checkpoint.string() +
+          ": :fold LoRAs cannot be applied to a pre-quantized self-contained W4A4 checkpoint; "
+          "use :branch instead (e.g. --lora " +
+          fold_name + ":1.0:branch) or pass an unquantized INT8/BF16 base checkpoint for :fold");
+    }
+  }
+
+  detail::PinnedUploader uploader;
+  detail::Load l{.path = checkpoint, .file = file, .stack = stack, .heap = model.heap, .stream = stream, .uploader = &uploader};
+  detail::check_counts(l);
+  model.heap.reset();
+  model.refiner_pinned.reset();
+  Weights& w = model.weights = {};
+
+  std::size_t free_vram = 0, total_vram = 0;
+  CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+  constexpr std::size_t os_headroom = std::size_t(768) << 20;
+  const std::size_t auto_budget = free_vram > os_headroom ? free_vram - os_headroom : free_vram;
+  const std::size_t effective_budget = w4a4.vram_budget > 0 ? std::min(w4a4.vram_budget, auto_budget) : auto_budget;
+  model.vram_budget = w4a4.vram_budget;
+  const bool offload_refiner = effective_budget < (std::size_t(18) << 30);
+
+  w.curve_table = detail::put<float>(l, "adaln_t_table", {curve_rows, curve_dim});
+  w.inv_freq = detail::put<float>(l, "rope.inv_freq", {rope_freqs});
+  w.video_patch = detail::put<bf16>(l, "video_patch_proj.weight", {hidden, video_in});
+  w.video_patch_bias = detail::put<float>(l, "video_patch_proj.bias", {hidden});
+  w.audio_patch = detail::put<bf16>(l, "audio_patch_proj.weight", {hidden, audio_in});
+  w.audio_patch_bias = detail::put<float>(l, "audio_patch_proj.bias", {hidden});
+  w.head_norm = detail::put<bf16>(l, "final_layer.norm.weight", {hidden});
+  w.head_adaln = detail::put<bf16>(l, "final_layer.adaln_proj.linear.weight", {2 * hidden, curve_dim});
+  w.head_adaln_bias = detail::put_adaln_bias(l, "final_layer.adaln_proj.linear.bias", 2 * hidden);
+  w.video_head = detail::put<bf16>(l, "final_layer.video_out.weight", {video_in, hidden});
+  w.video_head_bias = detail::put<float>(l, "final_layer.video_out.bias", {video_in});
+  w.audio_head = detail::put<bf16>(l, "final_layer.audio_out.weight", {audio_in, hidden});
+  w.audio_head_bias = detail::put<float>(l, "final_layer.audio_out.bias", {audio_in});
+  w.refiner_norm = detail::put<bf16>(l, "token_refiner.final_norm.weight", {hidden});
+
+  const std::vector<lora::Linear> linears = model::linears();
+  const std::size_t block_linear_count = std::size_t(block_count) * 4;
+  std::size_t ref_value_bytes = 0, ref_stage_bytes = 0, ref_factor_bytes = 0, ref_out_bytes = 0;
+  std::size_t blk_value_bytes = 0, blk_stage_bytes = 0, blk_factor_bytes = 0;
+  bool blk_needs_fold_or_convert = false;
+  for (std::size_t i = 0; i < linears.size(); ++i) {
+    if (self_contained && i < block_linear_count) continue;
+    const lora::Linear& linear = linears[i];
+    const Format stored = detail::check_linear(l, linear);
+    const std::size_t vbytes = std::size_t(linear.rows) * linear.cols * sizeof(float);
+    const std::size_t sbytes = linear::weight_bytes(stored, linear.rows, linear.cols);
+    const std::size_t fbytes = lora::factor_bytes(stack, lora::Apply::fold, linear.key);
+    if (i < block_linear_count) {
+      blk_value_bytes = std::max(blk_value_bytes, vbytes);
+      blk_stage_bytes = std::max(blk_stage_bytes, sbytes);
+      blk_factor_bytes = std::max(blk_factor_bytes, fbytes);
+      if (fbytes > 0 || stored != model.profile.precision.weights) blk_needs_fold_or_convert = true;
+    } else if (fbytes > 0 || stored != Format::bf16) {
+      ref_value_bytes = std::max(ref_value_bytes, vbytes);
+      ref_stage_bytes = std::max(ref_stage_bytes, sbytes);
+      ref_factor_bytes = std::max(ref_factor_bytes, fbytes);
+      ref_out_bytes = std::max(ref_out_bytes, linear::weight_bytes(Format::bf16, linear.rows, linear.cols));
+    }
+  }
+
+  Heap scratch;
+  void* ref_out_stage = nullptr;
+  if (ref_value_bytes > 0) {
+    l.values = static_cast<float*>(scratch.alloc(ref_value_bytes));
+    l.stage = scratch.alloc(ref_stage_bytes);
+    if (ref_factor_bytes > 0) l.factors = scratch.alloc(ref_factor_bytes);
+    if (offload_refiner) ref_out_stage = scratch.alloc(ref_out_bytes);
+  }
+
+  std::size_t refiner_idx = block_linear_count;
+  if (offload_refiner) {
+    detail::load_refiner_pinned(model, l, linears, refiner_idx, ref_out_stage);
+  } else {
+    for (int i = 0; i < refiner_block_count; ++i) {
+      const std::string at = "token_refiner.blocks." + std::to_string(i) + ".";
+      RefinerBlock& block = w.refiner[i];
+      block.norm1 = detail::put<bf16>(l, at + "norm1.weight", {hidden});
+      block.norm2 = detail::put<bf16>(l, at + "norm2.weight", {hidden});
+      block.q_norm = detail::put<bf16>(l, at + "attn.q_norm.weight", {head_dim});
+      block.k_norm = detail::put<bf16>(l, at + "attn.k_norm.weight", {head_dim});
+      for (linear::Weight* weight : {&block.qkv, &block.out, &block.fc1, &block.fc2})
+        *weight = detail::load_linear(l, linears[refiner_idx++], Format::bf16);
+    }
+  }
+  w.condition = detail::load_linear(l, linears[refiner_idx++], Format::bf16);
+  w.condition.bias = detail::put<bf16>(l, "condition_proj.bias", {hidden});
+
+  if (scratch.used() > 0) {
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    scratch.reset();
+    l.values = nullptr, l.stage = nullptr, l.factors = nullptr;
+  }
+
+  model.heap.align_granularity();
+  w.non_block_bytes = model.heap.used();
+
+  int resident = block_count;
+  if (model.profile.precision.weights == Format::int4) {
+    resident = detail::load_w4a4_blocks(model, l, scratch, checkpoint, self_contained, w4a4, linears,
+                                        effective_budget, blk_value_bytes, blk_stage_bytes, blk_factor_bytes, t_load_start);
+  } else {
+    const Format target = model.profile.precision.weights;
+    const std::size_t gran = model.heap.granularity();
+    const std::size_t hdr_bytes = detail::block_header_bytes();
+    std::array<std::size_t, block_count> aligned_bytes{};
+    std::size_t max_block_raw = 0, total_logical = w.non_block_bytes;
+    for (int i = 0; i < block_count; ++i) {
+      std::size_t raw = hdr_bytes;
+      for (int j = 0; j < 4; ++j) {
+        const lora::Linear& lin = linears[std::size_t(i) * 4 + j];
+        raw = round_up(raw, std::size_t(256)) + linear::weight_bytes(target, lin.rows, lin.cols);
+      }
+      max_block_raw = std::max(max_block_raw, raw);
+      aligned_bytes[i] = round_up(raw, gran);
+      total_logical += aligned_bytes[i];
+    }
+    const std::size_t fold_scratch =
+        blk_needs_fold_or_convert ? (blk_value_bytes + blk_stage_bytes + blk_factor_bytes) : 0;
+    resident = detail::pick_resident_blocks(effective_budget, w.non_block_bytes, aligned_bytes, max_block_raw,
+                                            fold_scratch, fold_scratch + round_up(max_block_raw, gran));
+    if (blk_needs_fold_or_convert) {
+      l.values = static_cast<float*>(scratch.alloc(blk_value_bytes));
+      l.stage = scratch.alloc(blk_stage_bytes);
+      if (blk_factor_bytes > 0) l.factors = scratch.alloc(blk_factor_bytes);
+    }
+    std::byte* stage_buf = nullptr;
+    if (resident < block_count) {
+      model.heap.reserve_host(total_logical);
+      stage_buf = static_cast<std::byte*>(scratch.alloc(max_block_raw, 256));
+    }
+    for (int i = 0; i < block_count; ++i) {
+      model.heap.align_granularity();
+      w.block_offset[i] = model.heap.used();
+      if (i >= resident) {
+        l.block_stage = stage_buf;
+        l.block_base_offset = w.block_offset[i];
+        l.block_stage_bytes = max_block_raw;
+      }
+      Block& block = w.blocks[i];
+      detail::load_block_header(l, i, block);
+      std::size_t lin_idx = std::size_t(i) * 4;
+      for (linear::Weight* weight : {&block.qkv, &block.out, &block.fc1, &block.fc2})
+        *weight = detail::load_linear(l, linears[lin_idx++], target);
+      detail::finish_block(model, l, i, stage_buf);
+    }
+  }
+
+  model.resident_blocks = resident;
+  model.stream_pieces = {};
+  if (resident < block_count) {
+    std::size_t max_blk = 0;
+    for (int i = 0; i < block_count; ++i) max_blk = std::max(max_blk, w.block_bytes[i]);
+    model.stream_pieces.slot_bytes = round_up(max_blk, std::size_t(256));
+    model.stream_pieces.copies.reserve(block_count - resident);
+    for (int i = resident; i < block_count; ++i)
+      model.stream_pieces.copies.push_back({Copy{.host = model.heap.host_at(w.block_offset[i]), .offset = 0, .bytes = w.block_bytes[i]}});
+  }
+  if (offload_refiner || resident < block_count) {
+    log("dit_load",
+        std::format("budget_mib={:.0f} refiner={} resident={}/{} heap_mapped_mib={:.1f} heap_used_mib={:.1f}",
+                    double(effective_budget) / (1024.0 * 1024.0), offload_refiner ? "pinned" : "gpu",
+                    resident, block_count, double(model.heap.mapped()) / (1024.0 * 1024.0),
+                    double(model.heap.used()) / (1024.0 * 1024.0)));
+  }
+  uploader.drain();
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream) {
+  Weights& w = model.weights;
+  w.branch_factors.clear();
+  for (Block& blk : w.blocks) blk.branch = {};
+  for (RefinerBlock& blk : w.refiner) blk.branch = {};
+  w.condition_branch = {};
+  model.branch_heap.reset();
+
+  const std::vector<lora::Linear> linears = model::linears();
+  struct Slice {
+    std::size_t begin = 0, count = 0;
+  };
+  std::vector<Slice> slices(linears.size());
+
+  std::size_t total_bytes = 0;
+  for (std::size_t i = 0; i < linears.size(); ++i) {
+    const std::size_t bytes = lora::factor_bytes(stack, lora::Apply::branch, linears[i].key);
+    if (bytes == 0) continue;
+    void* mem = model.branch_heap.alloc(bytes, 256);
+    std::vector<lora::Factors> factors = lora::read_factors(stack, lora::Apply::branch, linears[i].key, mem, stream);
+    slices[i] = {w.branch_factors.size(), factors.size()};
+    w.branch_factors.insert(w.branch_factors.end(), factors.begin(), factors.end());
+    total_bytes += bytes;
+  }
+
+  // [Agent] Assign spans AFTER w.branch_factors is fully populated so vector reallocation never invalidates spans.
+  std::size_t idx = 0;
+  auto span_at = [&](std::size_t k) -> std::span<const lora::Factors> {
+    if (slices[k].count == 0) return {};
+    return {w.branch_factors.data() + slices[k].begin, slices[k].count};
+  };
+  for (int i = 0; i < block_count; ++i)
+    for (int j = 0; j < 4; ++j) w.blocks[i].branch[j] = span_at(idx++);
+  for (int i = 0; i < refiner_block_count; ++i)
+    for (int j = 0; j < 4; ++j) w.refiner[i].branch[j] = span_at(idx++);
+  w.condition_branch = span_at(idx++);
+
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  if (!w.branch_factors.empty()) {
+    log("lora_branch", std::format("attached {} factor pairs ({:.1f} MiB VRAM)", w.branch_factors.size(),
+                                   double(total_bytes) / (1024.0 * 1024.0)));
+  }
+}
+
+}  // namespace h3::model
