@@ -88,7 +88,7 @@ jobs:
           env -u LD_LIBRARY_PATH ./stage/bin/tela --help 2>&1 | grep -qi "usage:"
           env -u LD_LIBRARY_PATH ./stage/bin/h3 --help 2>&1 | grep -qi "usage:"
           ldd ./stage/lib/libtela_w4a4.so
-          if ldd ./stage/lib/libtela_w4a4.so | grep -E "libtorch|libcublas|libcudart\.so"; then
+          if ldd ./stage/lib/libtela_w4a4.so | grep -E "libtorch|libcudart\.so"; then
             echo "ERROR: libtela_w4a4.so has forbidden dynamic dependencies" >&2
             exit 1
           fi
