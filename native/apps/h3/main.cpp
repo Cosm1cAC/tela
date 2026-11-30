@@ -15,6 +15,7 @@
 #include <fstream>
 #include <future>
 #include <memory>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -45,7 +46,7 @@ struct QuantizeCli {
 
 std::string usage_text() {
   return
-      "usage: tela render [--ref <path>[:<size>] ...] --prompt <text|@file> [--prompt-neg <text|@file>] [--cfg <float>] [--sampler <lcm|euler|piflow>] [--size <0.92mp|WxH>] [--audio forced|generate|none] [--lora none|file[:s[:fold|branch|ref]]] [--ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]]] [--ref-mask <path>] [--dwd-adapter <path>] [--frames n] [--seed n] [-o out.mp4|out.png|folder/] [--quant <part>=<type> ...] [--key value ...]\n"
+      "usage: tela render [--ref <path>[:<size>] ...] --prompt <text|@file> [--prompt-neg <text|@file>] [--cfg <float>] [--sampler <lcm|euler|piflow>] [--size <0.92mp|WxH>] [--audio forced|generate|none] [--lora none|file[:s[:fold|branch|ref]]] [--ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]]] [--ref-mask <path>] [--dwd-adapter <path>] [--frames n] [--seed n|-1] [-o out.mp4|out.png|folder/] [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--key value ...]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
@@ -138,7 +139,15 @@ Cli parse(const std::vector<std::string>& args) {
       else cli.audio = val;
     } else if (key == "output") cli.output = need_value();
     else if (key == "request") cli.request = need_value();
-    else if (key == "seed") cli.seed = parse_flag_int<std::uint64_t>(key, need_value());
+    else if (key == "seed") {
+      const std::string& val = need_value();
+      if (val == "-1" || val == "random") {
+        std::random_device rd;
+        cli.seed = (std::uint64_t(rd()) << 32) ^ std::uint64_t(rd());
+      } else {
+        cli.seed = parse_flag_int<std::uint64_t>(key, val);
+      }
+    }
     else if (key == "width") cli.width = parse_flag_int<int>(key, need_value());
     else if (key == "height") cli.height = parse_flag_int<int>(key, need_value());
     else if (key == "frames") cli.frames = parse_flag_int<int>(key, need_value());
