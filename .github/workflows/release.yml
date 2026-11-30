@@ -13,8 +13,8 @@ jobs:
   build:
     name: Build (${{ matrix.os_label }})
     runs-on: ${{ matrix.runner }}
-    fail-fast: false
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-22.04
@@ -73,7 +73,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
             -DH3_TESTS=ON \
-            "${EXTRA_FLAGS[@]}"
+            ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 
       - name: Build binaries, shared libraries, and CPU tests
         shell: bash
