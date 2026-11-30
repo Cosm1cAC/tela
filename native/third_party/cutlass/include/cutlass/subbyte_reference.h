@@ -455,7 +455,7 @@ public:
     // Homebrew read-modify-write
     //
     Storage assumed;
-#if (__CUDACC_VER_MAJOR__ > 12) || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8)
+#if !defined(_WIN32) && ((__CUDACC_VER_MAJOR__ > 12) || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
     Storage original = __nv_atomic_load_n(ptr_, __NV_ATOMIC_RELAXED);
 #else
     Storage original = *const_cast<Storage const volatile *>(ptr_);
