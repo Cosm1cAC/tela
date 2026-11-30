@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/sfumato-ai/tela/releases"><strong>Release v0.1.0</strong></a>
+  <a href="https://github.com/sfumato-ai/tela/releases"><strong>Release v0.1.0 (Beta)</strong></a>
   &nbsp;·&nbsp;
   <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><strong>Weights (11.77 GB INT4)</strong></a>
   &nbsp;·&nbsp;
@@ -20,7 +20,10 @@
   <a href="skills/tela/SKILL.md"><strong>Agent Skill</strong></a>
 </p>
 
-# tela
+# tela *(Public Beta · v0.1.0)*
+
+> [!NOTE]
+> **Public Beta (`v0.1.0`):** `tela` is under active development — CLI flags, server JSON fields, and checkpoint recipes may evolve before `v1.0`. Please open an issue with `tela doctor --json` output if you hit any edge case on your GPU.
 
 **ComfyUI and Python/PyTorch leave nearly half your GPU on the table — wasting VRAM on framework overhead, burning 18 s on cold loads, and OOMing below 16 GB.**
 `tela` replaces the entire stack with one bare-metal C++20/CUDA binary for MiniMax-H3: **+81% faster than ComfyUI**, zero Python/PyTorch/libtorch, and zero-OOM streaming of the full ~54B stack down to **6 GB VRAM** (+0.0–0.6% overhead).
