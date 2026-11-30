@@ -101,7 +101,7 @@ std::wstring utf8_to_wide(const std::string& s) {
   if (s.empty()) return {};
   const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
   if (n <= 0) throw std::runtime_error("os: MultiByteToWideChar failed");
-  std::wstring out(static_cast<std::size_t>(n), L0);
+  std::wstring out(static_cast<std::size_t>(n), L'\0');
   MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
   return out;
 }
@@ -573,7 +573,7 @@ int terminal_cols(int fd) noexcept {
 
 fs::path executable_dir() {
 #ifdef _WIN32
-  std::wstring buf(MAX_PATH, L0);
+  std::wstring buf(MAX_PATH, L'\0');
   for (;;) {
     const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
     if (n == 0) return {};
