@@ -127,14 +127,25 @@ void test_latent_to_rgb_matrix() {
 }
 
 void test_grid_and_resize() {
-  const cli::PreviewGrid portrait = cli::preview_grid(46, 82, 120);
-  require(portrait.rows >= 12 && portrait.rows <= 16, "portrait rows in [12, 16]");
-  require(portrait.cols >= 16 && portrait.cols <= 40, "portrait cols in [16, 40]");
+  const cli::PreviewGrid portrait = cli::preview_grid(46, 82, 120, 34);
+  require(portrait.rows == 20 && portrait.cols >= 16 && portrait.cols <= 44, "wide portrait expands to 20 rows");
   const double p_ratio = double(portrait.px_w()) / double(portrait.px_h());
   require(std::abs(p_ratio - (46.0 / 82.0)) < 0.04, "portrait aspect preserved");
 
-  const cli::PreviewGrid landscape = cli::preview_grid(82, 46, 120);
-  require(landscape.rows >= 12 && landscape.rows <= 16 && landscape.cols == 40, "landscape clamped to 40 cols");
+  const cli::PreviewGrid dama = cli::preview_grid(68, 92, 96, 34);
+  require(dama.rows == 20 && dama.cols == 30 && dama.cols + 2 + 56 <= 96, "3:4 portrait on 96x34 -> 30x40 px");
+
+  const cli::PreviewGrid square = cli::preview_grid(64, 64, 120, 34);
+  require(square.rows == 20 && square.cols == 40, "square on wide terminal -> 40x40 px");
+
+  const cli::PreviewGrid landscape = cli::preview_grid(82, 46, 120, 34);
+  require(landscape.rows >= 12 && landscape.rows <= 20 && landscape.cols >= 42 && landscape.cols <= 44,
+          "wide landscape fits within 44 cols");
+  const double l_ratio = double(landscape.px_w()) / double(landscape.px_h());
+  require(std::abs(l_ratio - (82.0 / 46.0)) < 0.04, "landscape aspect preserved");
+
+  const cli::PreviewGrid compact = cli::preview_grid(46, 82, 80, 24);
+  require(compact.rows <= 14 && compact.cols + 2 + 56 <= 80, "80x24 terminal stays compact");
 
   const cli::PreviewGrid narrow = cli::preview_grid(82, 46, 74);
   require(narrow.cols + 2 + 56 <= 74, "narrow terminal shrinks preview to prevent wrap");
@@ -147,6 +158,146 @@ void test_grid_and_resize() {
   std::vector<std::uint8_t> dst(3, 0);
   cli::resize_rgb(src.data(), 2, 2, dst.data(), 1, 1);
   require(dst[0] == 100 && dst[1] == 100 && dst[2] == 100, "bilinear midpoint exact");
+
+  // Gamma-accurate sRGB linear-light box-filter downsampling
+  {
+    // 1. Constant color round-trips identically for every channel value
+    std::vector<std::uint8_t> solid(16 * 16 * 3);
+    for (int i = 0; i < 16 * 16; ++i) {
+      solid[std::size_t(i) * 3 + 0] = 37;
+      solid[std::size_t(i) * 3 + 1] = 142;
+      solid[std::size_t(i) * 3 + 2] = 231;
+    }
+    std::vector<std::uint8_t> out_solid(3 * 5 * 3, 0);
+    cli::downsample_rgb_box(solid.data(), 16, 16, out_solid.data(), 3, 5);
+    for (int i = 0; i < 15; ++i) {
+      require(out_solid[std::size_t(i) * 3 + 0] == 37 &&
+                  out_solid[std::size_t(i) * 3 + 1] == 142 &&
+                  out_solid[std::size_t(i) * 3 + 2] == 231,
+              "sRGB box downsample preserves constant color exactly");
+    }
+
+    // 2. 50/50 black & white checkerboard averages to 0.5 linear light -> sRGB ~188 (NOT naive gamma-space 128!)
+    std::vector<std::uint8_t> checker(4 * 4 * 3, 0);
+    for (int y = 0; y < 4; ++y) {
+      for (int x = 0; x < 4; ++x) {
+        const std::uint8_t v = ((x + y) & 1) ? 255 : 0;
+        const std::size_t off = (std::size_t(y) * 4 + std::size_t(x)) * 3;
+        checker[off + 0] = checker[off + 1] = checker[off + 2] = v;
+      }
+    }
+    std::vector<std::uint8_t> avg(3, 0);
+    cli::downsample_rgb_box(checker.data(), 4, 4, avg.data(), 1, 1);
+    require(avg[0] == 188 && avg[1] == 188 && avg[2] == 188,
+            "sRGB linear-light 50% average must be 188, got " + std::to_string(avg[0]));
+
+    // 3. Sharp vertical split (left red, right blue) stays razor-sharp at exact boundary
+    std::vector<std::uint8_t> split(16 * 8 * 3, 0);
+    for (int y = 0; y < 8; ++y) {
+      for (int x = 0; x < 16; ++x) {
+        const std::size_t off = (std::size_t(y) * 16 + std::size_t(x)) * 3;
+        if (x < 8) split[off + 0] = 240;
+        else split[off + 2] = 240;
+      }
+    }
+    std::vector<std::uint8_t> ds(4 * 2 * 3, 0);
+    cli::downsample_rgb_box(split.data(), 16, 8, ds.data(), 4, 2);
+    for (int y = 0; y < 2; ++y) {
+      for (int x = 0; x < 4; ++x) {
+        const std::size_t off = (std::size_t(y) * 4 + std::size_t(x)) * 3;
+        if (x < 2) require(ds[off + 0] == 240 && ds[off + 2] == 0, "left half pure red");
+        else require(ds[off + 0] == 0 && ds[off + 2] == 240, "right half pure blue");
+      }
+    }
+  }
+}
+
+std::vector<std::uint8_t> decode_b64_test(std::string_view b64) {
+  auto val = [](char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+  };
+  std::vector<std::uint8_t> out;
+  require(b64.size() % 4 == 0, "base64 length multiple of 4");
+  for (std::size_t i = 0; i < b64.size(); i += 4) {
+    const int v0 = val(b64[i]), v1 = val(b64[i + 1]);
+    const int v2 = (b64[i + 2] == '=') ? 0 : val(b64[i + 2]);
+    const int v3 = (b64[i + 3] == '=') ? 0 : val(b64[i + 3]);
+    require(v0 >= 0 && v1 >= 0 && v2 >= 0 && v3 >= 0, "valid base64 chars");
+    const std::uint32_t t = (std::uint32_t(v0) << 18) | (std::uint32_t(v1) << 12) |
+                            (std::uint32_t(v2) << 6) | std::uint32_t(v3);
+    out.push_back(std::uint8_t((t >> 16) & 0xFFu));
+    if (b64[i + 2] != '=') out.push_back(std::uint8_t((t >> 8) & 0xFFu));
+    if (b64[i + 3] != '=') out.push_back(std::uint8_t(t & 0xFFu));
+  }
+  return out;
+}
+
+void test_kitty_graphics() {
+  auto b64_str = [](std::string_view s) {
+    return cli::base64_encode(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());
+  };
+  require(b64_str("") == "", "b64 empty");
+  require(b64_str("f") == "Zg==", "b64 f");
+  require(b64_str("fo") == "Zm8=", "b64 fo");
+  require(b64_str("foo") == "Zm9v", "b64 foo");
+  require(b64_str("foobar") == "Zm9vYmFy", "b64 foobar");
+
+  require(cli::supports_kitty_graphics("kitty", "", "", "xterm-256color", ""), "TELA_PREVIEW_PROTO=kitty forces on");
+  require(!cli::supports_kitty_graphics("ansi", "1", "ghostty", "xterm-kitty", ""), "TELA_PREVIEW_PROTO=ansi forces off");
+  require(!cli::supports_kitty_graphics("kitty", "1", "ghostty", "xterm-kitty", "1"), "NO_COLOR forces off");
+  require(cli::supports_kitty_graphics("", "42", "", "xterm-256color", ""), "KITTY_WINDOW_ID enables");
+  require(cli::supports_kitty_graphics("auto", "", "ghostty", "xterm-256color", ""), "TERM_PROGRAM=ghostty enables");
+  require(cli::supports_kitty_graphics("", "", "WezTerm", "xterm-256color", ""), "TERM_PROGRAM=WezTerm enables");
+  require(cli::supports_kitty_graphics("", "", "Konsole", "xterm-256color", ""), "TERM_PROGRAM=Konsole enables");
+  require(cli::supports_kitty_graphics("", "", "", "xterm-kitty", ""), "TERM=xterm-kitty enables");
+  require(cli::supports_kitty_graphics("", "", "", "xterm-ghostty", ""), "TERM=xterm-ghostty enables");
+  require(!cli::supports_kitty_graphics("", "", "Apple_Terminal", "xterm-256color", ""), "plain xterm disables");
+
+  // Aspect-preserving max-256px Kitty bitmap sizing
+  require(cli::kitty_preview_size(1088, 1472) == std::pair<int, int>(189, 256), "3:4 portrait -> 189x256");
+  require(cli::kitty_preview_size(1280, 720) == std::pair<int, int>(256, 144), "16:9 landscape -> 256x144");
+  require(cli::kitty_preview_size(1024, 1024) == std::pair<int, int>(256, 256), "square -> 256x256");
+  require(cli::kitty_preview_size(128, 96) == std::pair<int, int>(128, 96), "small input not upscaled");
+
+  const std::vector<std::uint8_t> small_rgb = {10, 20, 30, 40, 50, 60};
+  const std::string small_apc = cli::render_kitty_image(small_rgb.data(), 2, 1, 10, 5);
+  require(small_apc.starts_with("\x1b_Ga=T,f=24,s=2,v=1,c=10,r=5,C=1,q=2,m=0;"), "single-chunk Kitty header");
+  require(small_apc.ends_with("\x1b\\"), "single-chunk Kitty ST terminator");
+
+  constexpr int kw = 64, kh = 48;  // 9216 RGB bytes -> 12288 b64 bytes -> 3 chunks of 4096
+  std::vector<std::uint8_t> img(std::size_t(kw) * std::size_t(kh) * 3);
+  for (std::size_t i = 0; i < img.size(); ++i) img[i] = std::uint8_t((i * 37 + 13) & 0xFFu);
+  const std::string apc = cli::render_kitty_image(img.data(), kw, kh, 30, 20);
+
+  std::string joined_b64;
+  int chunks = 0;
+  std::size_t pos = 0;
+  while (pos < apc.size()) {
+    require(apc.substr(pos, 3) == "\x1b_G", "chunk starts with APC G");
+    const std::size_t semi = apc.find(';', pos + 3);
+    const std::size_t st = apc.find("\x1b\\", semi + 1);
+    require(semi != std::string::npos && st != std::string::npos, "chunk has header + ST");
+    const std::string hdr = apc.substr(pos + 3, semi - (pos + 3));
+    const std::string payload = apc.substr(semi + 1, st - (semi + 1));
+    require(payload.size() <= 4096, "chunk payload <= 4096 bytes");
+    const bool is_last = (st + 2 == apc.size());
+    if (chunks == 0) {
+      require(hdr == "a=T,f=24,s=64,v=48,c=30,r=20,C=1,q=2,m=1", "first chunk exact header: " + hdr);
+    } else {
+      require(hdr == (is_last ? "m=0" : "m=1"), "continuation chunk header: " + hdr);
+    }
+    joined_b64 += payload;
+    ++chunks;
+    pos = st + 2;
+  }
+  require(chunks == 3, "expected 3 chunks of 4096 b64 bytes, got " + std::to_string(chunks));
+  const std::vector<std::uint8_t> decoded = decode_b64_test(joined_b64);
+  require(decoded == img, "Kitty APC base64 round-trip matches input RGB bytes exactly");
 }
 
 void test_halfblock_ansi() {
@@ -270,6 +421,7 @@ int main() {
     test_preview_option_and_tty();
     test_latent_to_rgb_matrix();
     test_grid_and_resize();
+    test_kitty_graphics();
     test_halfblock_ansi();
     test_sfumato_bar();
     test_full_hud_layout();

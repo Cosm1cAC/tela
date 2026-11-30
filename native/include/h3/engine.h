@@ -103,6 +103,8 @@ typedef struct h3_progress_event {
   int is_device;                   // H3_STAGE_STEP_X0: 1 if denoised is on GPU, 0 if host
   void* cuda_stream;               // active cudaStream_t
   const char* label;               // optional sub-stage / calibration cache key label
+  const uint8_t* decoded_rgb;      // H3_STAGE_DECODE_DONE / H3_STAGE_DONE: host RGB24 [decoded_h, decoded_w, 3] preview frame
+  int decoded_w, decoded_h;        // dimensions of decoded_rgb (0 when absent)
 } h3_progress_event;
 
 typedef void (*h3_progress_fn)(void* ctx, const h3_progress_event* event);

@@ -79,9 +79,24 @@ void PreviewHud::set_output_name(std::string output_name) {
   snap_.output_name = output_name.empty() ? "out.mp4" : std::move(output_name);
 }
 
+namespace {
+
+std::string build_kitty_preview_apc(const std::uint8_t* decoded_rgb, int decoded_w, int decoded_h,
+                                    const PreviewGrid& grid) {
+  if (!decoded_rgb || decoded_w <= 0 || decoded_h <= 0 || grid.cols <= 0 || grid.rows <= 0) return {};
+  const auto [kw, kh] = kitty_preview_size(decoded_w, decoded_h, 256);
+  if (kw <= 0 || kh <= 0) return {};
+  std::vector<std::uint8_t> kitty_rgb(std::size_t(kw) * std::size_t(kh) * 3);
+  downsample_rgb_box(decoded_rgb, decoded_w, decoded_h, kitty_rgb.data(), kw, kh);
+  return render_kitty_image(kitty_rgb.data(), kw, kh, grid.cols, grid.rows);
+}
+
+}  // namespace
+
 PreviewHud::PreviewHud(std::string output_name) {
   snap_.output_name = output_name.empty() ? "out.mp4" : std::move(output_name);
   render_t0_ = stage_t0_ = Clock::now();
+  kitty_enabled_ = supports_kitty_graphics();
   preview_rgb_ = make_placeholder_rgb(grid_.px_w(), grid_.px_h());
 
   saved_stderr_fd_ = ::dup(STDERR_FILENO);
@@ -89,8 +104,10 @@ PreviewHud::PreviewHud(std::string output_name) {
     struct winsize ws {};
     if (::ioctl(saved_stderr_fd_, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40) {
       term_cols_ = int(ws.ws_col);
+      term_rows_ = int(ws.ws_row);
     } else {
       term_cols_ = 0;
+      term_rows_ = 0;
     }
     const int tty_dup = ::dup(saved_stderr_fd_);
     if (tty_dup >= 0) {
@@ -300,7 +317,12 @@ void PreviewHud::on_event(const h3_progress_event& ev) {
         snap_.phase = HudPhase::encode;
         snap_.has_encode = true;
         snap_.has_decode = true;
-        grid_ = preview_grid(ev.video_w, ev.video_h, term_cols_);
+        grid_ = preview_grid(ev.video_w, ev.video_h, term_cols_, term_rows_);
+        has_grid_ = true;
+        has_decoded_rgb_ = false;
+        decoded_preview_rgb_.clear();
+        kitty_apc_.clear();
+        preview_frames_.clear();
         preview_rgb_ = make_placeholder_rgb(grid_.px_w(), grid_.px_h());
         render_t0_ = stage_t0_ = Clock::now();
         dirty_ = true;
@@ -335,7 +357,12 @@ void PreviewHud::on_event(const h3_progress_event& ev) {
         if (!had_encode) {
           snap_.has_encode = false;
           snap_.has_decode = false;
-          grid_ = preview_grid(ev.video_w, ev.video_h, term_cols_);
+          grid_ = preview_grid(ev.video_w, ev.video_h, term_cols_, term_rows_);
+          has_grid_ = true;
+          has_decoded_rgb_ = false;
+          decoded_preview_rgb_.clear();
+          kitty_apc_.clear();
+          preview_frames_.clear();
           preview_rgb_ = make_placeholder_rgb(grid_.px_w(), grid_.px_h());
           render_t0_ = Clock::now();
         }
@@ -422,9 +449,33 @@ void PreviewHud::on_event(const h3_progress_event& ev) {
       break;
     }
     case H3_STAGE_DECODE_DONE: {
+      PreviewGrid target_grid;
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!has_grid_ && ev.decoded_w > 0 && ev.decoded_h > 0) {
+          grid_ = preview_grid(ev.decoded_w, ev.decoded_h, term_cols_, term_rows_);
+          has_grid_ = true;
+        }
+        target_grid = grid_;
+      }
+      std::vector<std::uint8_t> sharp_rgb;
+      std::string kitty_apc;
+      if (ev.decoded_rgb && ev.decoded_w > 0 && ev.decoded_h > 0) {
+        sharp_rgb.resize(std::size_t(target_grid.px_w()) * std::size_t(target_grid.px_h()) * 3);
+        downsample_rgb_box(ev.decoded_rgb, ev.decoded_w, ev.decoded_h,
+                           sharp_rgb.data(), target_grid.px_w(), target_grid.px_h());
+        if (kitty_enabled_) {
+          kitty_apc = build_kitty_preview_apc(ev.decoded_rgb, ev.decoded_w, ev.decoded_h, target_grid);
+        }
+      }
       {
         std::lock_guard<std::mutex> lock(mu_);
         snap_.decode_ms = ev.decode_ms;
+        if (!sharp_rgb.empty()) {
+          decoded_preview_rgb_ = std::move(sharp_rgb);
+          has_decoded_rgb_ = true;
+        }
+        if (!kitty_apc.empty()) kitty_apc_ = std::move(kitty_apc);
         dirty_ = true;
       }
       cv_.notify_one();
@@ -439,20 +490,43 @@ void PreviewHud::on_event(const h3_progress_event& ev) {
       {
         std::lock_guard<std::mutex> lock(mu_);
         copy_common(snap_);
+        if (!has_grid_ && ev.decoded_w > 0 && ev.decoded_h > 0) {
+          grid_ = preview_grid(ev.decoded_w, ev.decoded_h, term_cols_, term_rows_);
+          has_grid_ = true;
+        }
         snap_.phase = HudPhase::done;
         snap_.elapsed_s = ev.stage_ms > 0.0 ? ev.stage_ms / 1000.0 : elapsed_sec(render_t0_);
         snap_.stage_elapsed_s = snap_.elapsed_s;
-        if (has_latent_ && latent_dirty_ && pinned_z0_[active_buf_]) {
+        const std::size_t expected_bytes = std::size_t(grid_.px_w()) * std::size_t(grid_.px_h()) * 3;
+        if (has_decoded_rgb_ && decoded_preview_rgb_.size() == expected_bytes) {
+          preview_rgb_ = decoded_preview_rgb_;
+        } else if (ev.decoded_rgb && ev.decoded_w > 0 && ev.decoded_h > 0) {
+          preview_rgb_.resize(expected_bytes);
+          downsample_rgb_box(ev.decoded_rgb, ev.decoded_w, ev.decoded_h,
+                             preview_rgb_.data(), grid_.px_w(), grid_.px_h());
+          has_decoded_rgb_ = true;
+        } else if (has_latent_ && latent_dirty_ && pinned_z0_[active_buf_]) {
           std::vector<std::uint8_t> done_rgb(std::size_t(latent_h_) * std::size_t(latent_w_) * 3);
           project_latent_rgb(pinned_z0_[active_buf_], latent_h_, latent_w_, done_rgb.data());
-          preview_rgb_.resize(std::size_t(grid_.px_w()) * std::size_t(grid_.px_h()) * 3);
+          preview_rgb_.resize(expected_bytes);
           resize_rgb(done_rgb.data(), latent_w_, latent_h_, preview_rgb_.data(), grid_.px_w(), grid_.px_h());
           latent_dirty_ = false;
         } else if (!preview_frames_.empty()) {
           preview_rgb_ = preview_frames_[0];
         }
+        if (kitty_enabled_ && kitty_apc_.empty() && ev.decoded_rgb && ev.decoded_w > 0 && ev.decoded_h > 0) {
+          kitty_apc_ = build_kitty_preview_apc(ev.decoded_rgb, ev.decoded_w, ev.decoded_h, grid_);
+        }
         const std::string frame = format_hud(snap_, preview_rgb_.data(), grid_.rows, grid_.cols, term_cols_, has_drawn_);
         write_tty(frame);
+        if (kitty_enabled_ && !kitty_apc_.empty()) {
+          std::string overlay;
+          overlay.reserve(kitty_apc_.size() + 32);
+          overlay += std::format("\x1b[{}A\r", grid_.rows);
+          overlay += kitty_apc_;
+          overlay += std::format("\x1b[{}B\r", grid_.rows);
+          write_tty(overlay);
+        }
         has_drawn_ = true;
       }
       is_finished_ = true;
@@ -464,13 +538,14 @@ void PreviewHud::on_event(const h3_progress_event& ev) {
 
 void PreviewHud::worker_loop() {
   std::vector<float> local_z0;
-  std::vector<std::uint8_t> local_full_rgb, local_placeholder;
+  std::vector<std::uint8_t> local_full_rgb, local_placeholder, local_decoded;
   constexpr auto kAnimPeriod = std::chrono::milliseconds(220);
   last_anim_t_ = Clock::now();
   while (true) {
     HudSnapshot local_snap;
     PreviewGrid local_grid;
     bool need_project = false;
+    bool use_decoded = false;
     bool anim_tick = false;
     int lh = 0, lw = 0, lframes = 0;
 
@@ -479,7 +554,7 @@ void PreviewHud::worker_loop() {
       cv_.wait_for(lock, std::chrono::milliseconds(80), [&] { return !running_ || dirty_; });
       if (!running_) break;
       const auto now = Clock::now();
-      const bool has_anim = preview_frames_.size() > 1;
+      const bool has_anim = !has_decoded_rgb_ && preview_frames_.size() > 1;
       anim_tick = has_anim && (now - last_anim_t_ >= kAnimPeriod);
       const bool periodic = (snap_.phase == HudPhase::encode || snap_.phase == HudPhase::decode);
       if (!dirty_ && !periodic && !anim_tick) continue;
@@ -490,7 +565,10 @@ void PreviewHud::worker_loop() {
       local_snap.stage_elapsed_s = elapsed_sec(stage_t0_);
       local_grid = grid_;
 
-      if (has_latent_ && latent_dirty_ && pinned_z0_[active_buf_] && latent_frames_ > 0) {
+      if (has_decoded_rgb_ && !decoded_preview_rgb_.empty()) {
+        local_decoded = decoded_preview_rgb_;
+        use_decoded = true;
+      } else if (has_latent_ && latent_dirty_ && pinned_z0_[active_buf_] && latent_frames_ > 0) {
         const std::size_t floats =
             std::size_t(latent_frames_) * std::size_t(24) * std::size_t(latent_h_) * std::size_t(latent_w_);
         local_z0.resize(floats);
@@ -506,23 +584,27 @@ void PreviewHud::worker_loop() {
     }
 
     // [Agent] Project all keyframes, resize, advance mini-GIF loop, and write unlocked off the GPU critical path.
-    if (need_project) {
-      const std::size_t frame_floats = std::size_t(24) * std::size_t(lh) * std::size_t(lw);
-      const std::size_t px_bytes = std::size_t(local_grid.px_w()) * std::size_t(local_grid.px_h()) * 3;
-      local_full_rgb.resize(std::size_t(lh) * std::size_t(lw) * 3);
-      preview_frames_.resize(std::size_t(lframes));
-      for (int fi = 0; fi < lframes; ++fi) {
-        project_latent_rgb(local_z0.data() + std::size_t(fi) * frame_floats, lh, lw, local_full_rgb.data());
-        preview_frames_[std::size_t(fi)].resize(px_bytes);
-        resize_rgb(local_full_rgb.data(), lw, lh, preview_frames_[std::size_t(fi)].data(), local_grid.px_w(), local_grid.px_h());
+    if (!use_decoded) {
+      if (need_project) {
+        const std::size_t frame_floats = std::size_t(24) * std::size_t(lh) * std::size_t(lw);
+        const std::size_t px_bytes = std::size_t(local_grid.px_w()) * std::size_t(local_grid.px_h()) * 3;
+        local_full_rgb.resize(std::size_t(lh) * std::size_t(lw) * 3);
+        preview_frames_.resize(std::size_t(lframes));
+        for (int fi = 0; fi < lframes; ++fi) {
+          project_latent_rgb(local_z0.data() + std::size_t(fi) * frame_floats, lh, lw, local_full_rgb.data());
+          preview_frames_[std::size_t(fi)].resize(px_bytes);
+          resize_rgb(local_full_rgb.data(), lw, lh, preview_frames_[std::size_t(fi)].data(), local_grid.px_w(), local_grid.px_h());
+        }
+        if (anim_idx_ >= preview_frames_.size()) anim_idx_ = 0;
+        last_anim_t_ = Clock::now();
+      } else if (anim_tick && preview_frames_.size() > 1) {
+        anim_idx_ = (anim_idx_ + 1) % preview_frames_.size();
+        last_anim_t_ = Clock::now();
       }
-      if (anim_idx_ >= preview_frames_.size()) anim_idx_ = 0;
-      last_anim_t_ = Clock::now();
-    } else if (anim_tick && preview_frames_.size() > 1) {
-      anim_idx_ = (anim_idx_ + 1) % preview_frames_.size();
-      last_anim_t_ = Clock::now();
     }
-    const std::uint8_t* rgb_ptr = preview_frames_.empty() ? local_placeholder.data() : preview_frames_[anim_idx_].data();
+    const std::uint8_t* rgb_ptr = use_decoded
+                                      ? local_decoded.data()
+                                      : (preview_frames_.empty() ? local_placeholder.data() : preview_frames_[anim_idx_].data());
     const std::string frame = format_hud(local_snap, rgb_ptr, local_grid.rows, local_grid.cols, term_cols_, has_drawn_);
     write_tty(frame);
     has_drawn_ = true;

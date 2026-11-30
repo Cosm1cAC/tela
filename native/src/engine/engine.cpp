@@ -824,6 +824,15 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
     out.decode_ms = since_ms(mark);
     if (relay.fn) {
       relay.base.decode_ms = out.decode_ms;
+      if (!e.decoded.frames.empty() && e.decoded.frame_count > 0 && e.decoded.width > 0 && e.decoded.height > 0) {
+        const int preview_idx = e.decoded.frame_count / 2;  // frame 0 for still, middle frame for video
+        const std::size_t frame_bytes = std::size_t(e.decoded.width) * std::size_t(e.decoded.height) * 3;
+        if (std::size_t(preview_idx + 1) * frame_bytes <= e.decoded.frames.size()) {
+          relay.base.decoded_rgb = e.decoded.frames.data() + std::size_t(preview_idx) * frame_bytes;
+          relay.base.decoded_w = e.decoded.width;
+          relay.base.decoded_h = e.decoded.height;
+        }
+      }
       relay.emit(H3_STAGE_DECODE_DONE, out.decode_ms);
     }
     out.frames = e.decoded.frames.data(), out.frame_count = e.decoded.frame_count, out.width = e.decoded.width, out.height = e.decoded.height;

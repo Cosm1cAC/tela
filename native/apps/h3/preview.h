@@ -90,27 +90,30 @@ struct PreviewGrid {
   int px_w() const { return cols; }
 };
 
-// [Agent] Size the half-block preview to match video_w:video_h (1 cell = 1x2 px), keeping height in [12, 16] rows
-// and width in [16, 40] columns, and shrinking gracefully on narrow terminals so no HUD row ever wraps.
-inline PreviewGrid preview_grid(int video_w, int video_h, int term_cols = 0) {
+// [Agent] Size the half-block preview to match video_w:video_h (1 cell = 1x2 px), expanding up to 20x44 cells
+// (44x40 TrueColor px) when terminal width/height allow, and shrinking cleanly on narrow/short terminals to never wrap.
+inline PreviewGrid preview_grid(int video_w, int video_h, int term_cols = 0, int term_rows = 0) {
+  constexpr int min_right = 56;
+  const bool wide_term = (term_cols >= 92) && (term_rows == 0 || term_rows >= 28);
+  int max_rows = wide_term ? 20 : 15;
+  if (term_rows > 0) max_rows = std::clamp(std::min(max_rows, term_rows - 10), 12, 20);
+  int max_cols = wide_term ? 44 : 40;
+  if (term_cols > 0) {
+    const int avail = term_cols - 2 - min_right;
+    max_cols = (avail >= 12) ? std::min(max_cols, avail) : std::max(8, term_cols / 3);
+  }
+
   PreviewGrid g;
-  int rows = 15;
-  int cols = 17;
+  int rows = max_rows;
+  int cols = std::min(17, max_cols);
   if (video_w > 0 && video_h > 0) {
     const double aspect = double(video_w) / double(video_h);
     double raw_cols = double(rows * 2) * aspect;
-    if (raw_cols > 40.0) {
-      rows = std::clamp(int(std::lround(40.0 / (2.0 * aspect))), 12, 15);
+    if (raw_cols > double(max_cols)) {
+      rows = std::clamp(int(std::lround(double(max_cols) / (2.0 * aspect))), 12, max_rows);
       raw_cols = double(rows * 2) * aspect;
     }
-    cols = std::clamp(int(std::lround(raw_cols)), 16, 40);
-  }
-  if (term_cols > 0) {
-    constexpr int min_right = 56;
-    if (cols + 2 + min_right > term_cols) {
-      cols = std::max(12, std::min(cols, term_cols - 2 - min_right));
-    }
-    if (cols >= term_cols - 4) cols = std::max(8, term_cols / 3);
+    cols = std::clamp(int(std::lround(raw_cols)), std::min(16, max_cols), max_cols);
   }
   g.rows = rows;
   g.cols = cols;
@@ -158,6 +161,73 @@ inline void resize_rgb(const std::uint8_t* src, int src_w, int src_h, std::uint8
   }
 }
 
+// IEC 61966-2-1 sRGB -> linear-light lookup table for gamma-accurate box-filter downsampling.
+inline const std::array<float, 256>& srgb_to_linear_lut() {
+  static const std::array<float, 256> lut = [] {
+    std::array<float, 256> t{};
+    for (int i = 0; i < 256; ++i) {
+      const float u = float(i) / 255.0f;
+      t[std::size_t(i)] = (u <= 0.04045f) ? (u / 12.92f) : std::pow((u + 0.055f) / 1.055f, 2.4f);
+    }
+    return t;
+  }();
+  return lut;
+}
+
+inline std::uint8_t linear_to_srgb_u8(float x) {
+  const float c = std::clamp(x, 0.0f, 1.0f);
+  const float s = (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+  return static_cast<std::uint8_t>(std::clamp(s * 255.0f, 0.0f, 255.0f) + 0.5f);
+}
+
+// Gamma-accurate linear-light area/box-filter downsample of RGB24 [src_h, src_w, 3] -> [dst_h, dst_w, 3].
+inline void downsample_rgb_box(const std::uint8_t* src, int src_w, int src_h,
+                               std::uint8_t* dst, int dst_w, int dst_h) {
+  if (!src || !dst || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return;
+  if (src_w < dst_w || src_h < dst_h) {
+    resize_rgb(src, src_w, src_h, dst, dst_w, dst_h);
+    return;
+  }
+  const auto& lut = srgb_to_linear_lut();
+  const double sx = double(src_w) / double(dst_w);
+  const double sy = double(src_h) / double(dst_h);
+  for (int dy = 0; dy < dst_h; ++dy) {
+    const double y0 = double(dy) * sy;
+    const double y1 = double(dy + 1) * sy;
+    const int iy0 = std::max(0, int(std::floor(y0)));
+    const int iy1 = std::min(src_h, int(std::ceil(y1)));
+    for (int dx = 0; dx < dst_w; ++dx) {
+      const double x0 = double(dx) * sx;
+      const double x1 = double(dx + 1) * sx;
+      const int ix0 = std::max(0, int(std::floor(x0)));
+      const int ix1 = std::min(src_w, int(std::ceil(x1)));
+      double acc_r = 0.0, acc_g = 0.0, acc_b = 0.0, w_sum = 0.0;
+      for (int y = iy0; y < iy1; ++y) {
+        const double wy = std::min(double(y + 1), y1) - std::max(double(y), y0);
+        const std::uint8_t* row = src + std::size_t(y) * std::size_t(src_w) * 3;
+        double row_r = 0.0, row_g = 0.0, row_b = 0.0, row_w = 0.0;
+        for (int x = ix0; x < ix1; ++x) {
+          const double wx = std::min(double(x + 1), x1) - std::max(double(x), x0);
+          const std::uint8_t* px = row + std::size_t(x) * 3;
+          row_r += wx * double(lut[px[0]]);
+          row_g += wx * double(lut[px[1]]);
+          row_b += wx * double(lut[px[2]]);
+          row_w += wx;
+        }
+        acc_r += wy * row_r;
+        acc_g += wy * row_g;
+        acc_b += wy * row_b;
+        w_sum += wy * row_w;
+      }
+      const double inv = w_sum > 0.0 ? (1.0 / w_sum) : 0.0;
+      std::uint8_t* out = dst + (std::size_t(dy) * std::size_t(dst_w) + std::size_t(dx)) * 3;
+      out[0] = linear_to_srgb_u8(float(acc_r * inv));
+      out[1] = linear_to_srgb_u8(float(acc_g * inv));
+      out[2] = linear_to_srgb_u8(float(acc_b * inv));
+    }
+  }
+}
+
 // Quiet dark-grey checkerboard placeholder matching the exact preview footprint before step 0 completes.
 inline std::vector<std::uint8_t> make_placeholder_rgb(int w, int h) {
   std::vector<std::uint8_t> rgb(std::size_t(w) * std::size_t(h) * 3);
@@ -171,6 +241,86 @@ inline std::vector<std::uint8_t> make_placeholder_rgb(int w, int h) {
     }
   }
   return rgb;
+}
+
+// Standard RFC 4648 base64 encoder (zero dependencies) for Kitty Graphics Protocol payloads.
+inline std::string base64_encode(const std::uint8_t* data, std::size_t len) {
+  static constexpr char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  if (!data || len == 0) return {};
+  std::string out;
+  out.reserve(((len + 2) / 3) * 4);
+  for (std::size_t i = 0; i < len; i += 3) {
+    const std::uint32_t b0 = data[i];
+    const std::uint32_t b1 = (i + 1 < len) ? data[i + 1] : 0u;
+    const std::uint32_t b2 = (i + 2 < len) ? data[i + 2] : 0u;
+    const std::uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+    out.push_back(kAlphabet[(triple >> 18) & 0x3Fu]);
+    out.push_back(kAlphabet[(triple >> 12) & 0x3Fu]);
+    out.push_back((i + 1 < len) ? kAlphabet[(triple >> 6) & 0x3Fu] : '=');
+    out.push_back((i + 2 < len) ? kAlphabet[triple & 0x3Fu] : '=');
+  }
+  return out;
+}
+
+inline std::string ascii_lower_copy(std::string_view s) {
+  std::string out(s);
+  for (char& ch : out) {
+    if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+  }
+  return out;
+}
+
+// Detects Kitty Graphics Protocol support (Ghostty, Kitty, WezTerm, Konsole) with TELA_PREVIEW_PROTO override.
+inline bool supports_kitty_graphics(std::string_view proto, std::string_view kitty_window_id,
+                                    std::string_view term_program, std::string_view term,
+                                    std::string_view no_color) {
+  if (!no_color.empty()) return false;
+  const std::string p = ascii_lower_copy(proto);
+  if (p == "ansi") return false;
+  if (p == "kitty") return true;
+  if (!p.empty() && p != "auto") return false;
+  if (!kitty_window_id.empty()) return true;
+  const std::string tp = ascii_lower_copy(term_program);
+  if (tp == "ghostty" || tp == "wezterm" || tp == "kitty" || tp == "konsole") return true;
+  const std::string tm = ascii_lower_copy(term);
+  return tm.find("kitty") != std::string::npos || tm.find("ghostty") != std::string::npos;
+}
+
+inline bool supports_kitty_graphics() {
+  return supports_kitty_graphics(os::env_var("TELA_PREVIEW_PROTO"), os::env_var("KITTY_WINDOW_ID"),
+                                 os::env_var("TERM_PROGRAM"), os::env_var("TERM"), os::env_var("NO_COLOR"));
+}
+
+// Computes aspect-preserving Kitty bitmap dimensions capped at `max_edge` px (default 256: ~145 KiB RGB24, SSH-fast).
+inline std::pair<int, int> kitty_preview_size(int decoded_w, int decoded_h, int max_edge = 256) {
+  if (decoded_w <= 0 || decoded_h <= 0 || max_edge <= 0) return {0, 0};
+  const int long_edge = std::max(decoded_w, decoded_h);
+  if (long_edge <= max_edge) return {decoded_w, decoded_h};
+  const double scale = double(max_edge) / double(long_edge);
+  return {std::max(1, int(std::lround(double(decoded_w) * scale))),
+          std::max(1, int(std::lround(double(decoded_h) * scale)))};
+}
+
+// Encodes RGB24 [h, w, 3] as chunked Kitty Graphics Protocol APC sequence (<= 4096 base64 bytes per chunk)
+// over the exact cell footprint (cols x rows) at the current cursor without advancing it (C=1, q=2).
+inline std::string render_kitty_image(const std::uint8_t* rgb, int w, int h, int cols, int rows) {
+  if (!rgb || w <= 0 || h <= 0 || cols <= 0 || rows <= 0) return {};
+  const std::string b64 = base64_encode(rgb, std::size_t(w) * std::size_t(h) * 3);
+  constexpr std::size_t kChunkBytes = 4096;
+  std::string out;
+  out.reserve(b64.size() + (b64.size() / kChunkBytes + 2) * 48);
+  for (std::size_t off = 0; off < b64.size(); off += kChunkBytes) {
+    const std::size_t chunk_len = std::min(kChunkBytes, b64.size() - off);
+    const int more = (off + chunk_len < b64.size()) ? 1 : 0;
+    if (off == 0) {
+      out += std::format("\x1b_Ga=T,f=24,s={},v={},c={},r={},C=1,q=2,m={};", w, h, cols, rows, more);
+    } else {
+      out += std::format("\x1b_Gm={};", more);
+    }
+    out.append(b64.data() + off, chunk_len);
+    out += "\x1b\\";
+  }
+  return out;
 }
 
 // Encodes two vertical pixel rows (y0 upper, y1 lower) into one terminal row of 24-bit TrueColor half-blocks.
@@ -591,6 +741,8 @@ class PreviewHud {
   int saved_stderr_fd_ = -1;
   std::FILE* tty_ = nullptr;
   int term_cols_ = 80;
+  int term_rows_ = 0;
+  bool has_grid_ = false;
   void* last_stream_ = nullptr;
   bool has_stream_work_ = false;
 
@@ -609,6 +761,10 @@ class PreviewHud {
   int latent_h_ = 0, latent_w_ = 0, latent_frames_ = 0;
 
   std::vector<std::uint8_t> preview_rgb_;
+  std::vector<std::uint8_t> decoded_preview_rgb_;
+  bool has_decoded_rgb_ = false;
+  bool kitty_enabled_ = false;
+  std::string kitty_apc_;
   std::vector<std::vector<std::uint8_t>> preview_frames_;
   std::size_t anim_idx_ = 0;
   std::chrono::steady_clock::time_point last_anim_t_{};
