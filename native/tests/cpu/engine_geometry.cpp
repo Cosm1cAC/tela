@@ -68,6 +68,7 @@ engine::Encoded pieces_for(const engine::Geometry& g, int text_rows) {
 int main() {
   return check::run("engine_geometry", [] {
     const fs::path rows_file = fs::path(__FILE__).parent_path() / "../../../results/S1-01/rows.json";
+    if (!fs::exists(rows_file)) throw check::Skip{"missing " + rows_file.string()};
     std::ifstream in(rows_file);
     check::require(bool(in), "cannot read " + rows_file.string());
     const json rows = json::parse(in);

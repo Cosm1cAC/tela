@@ -32,7 +32,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y software-properties-common ninja-build curl ca-certificates gnupg
+          sudo apt-get install -y software-properties-common ninja-build curl ca-certificates gnupg ffmpeg
           sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
           curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
           sudo dpkg -i /tmp/cuda-keyring.deb
@@ -51,6 +51,8 @@ jobs:
           cuda: "12.8.1"
           method: network
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvml_dev"]'
+          use-github-cache: false
+          use-local-cache: false
 
       - name: Setup MSVC 2022 environment
         if: runner.os == 'Windows'

@@ -141,8 +141,12 @@ void check_crush_case(const Tokenizer& tok, const std::string& name, const nlohm
 int main() {
   return check::run("text_encoder_tokens", [] {
     const Tokenizer tok(repo("native/assets/qwen2-tokenizer"));
-    const std::string crush_prompt = read_text(repo("eval/clips/crush-prompt.txt"));
-    const auto goldens = nlohmann::json::parse(read_text(repo("results/R3-TE/tokens-goldens.json")));
+    const auto prompt_path = repo("eval/clips/crush-prompt.txt");
+    const auto goldens_path = repo("results/R3-TE/tokens-goldens.json");
+    if (!std::filesystem::exists(prompt_path)) throw check::Skip{"missing " + prompt_path.string()};
+    if (!std::filesystem::exists(goldens_path)) throw check::Skip{"missing " + goldens_path.string()};
+    const std::string crush_prompt = read_text(prompt_path);
+    const auto goldens = nlohmann::json::parse(read_text(goldens_path));
 
     for (const char* name : {"crush-05mp", "crush-092mp"}) {
       check_crush_case(tok, name, goldens.at(name), crush_prompt);

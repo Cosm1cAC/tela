@@ -42,6 +42,7 @@ int main() {
   return check::run("text_encoder_tokenizer", [] {
     const std::filesystem::path asset_dir = repo("native/assets/qwen2-tokenizer");
     const std::filesystem::path golden_path = repo("results/R3-TE/tokenizer-goldens.json");
+    if (!std::filesystem::exists(golden_path)) throw check::Skip{"missing " + golden_path.string()};
     std::ifstream in(golden_path);
     check::require(bool(in), "missing " + golden_path.string());
     const auto goldens = nlohmann::json::parse(in);

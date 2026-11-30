@@ -359,7 +359,7 @@ curl -s http://127.0.0.1:8765/health
 
 curl -s -X POST http://127.0.0.1:8765/render -H "Content-Type: application/json" -d '{
   "refs": ["/abs/sheet.png:0.92mp", "/abs/guide.mp4"],
-  "prompt": "@/abs/prompt.txt", "size": "0.92mp", "seed": -1, "audio": "forced", "out": "/abs/out.mp4"
+  "prompt": "Replace the person in <Video 1> with the woman from <Picture 1>, preserving motion and lighting.", "size": "0.92mp", "seed": -1, "audio": "forced", "out": "/abs/out.mp4"
 }'
 # -> {"ok":true,"out":"/abs/out.mp4","wall_ms":38940.0,"dit_ms":33560.0,"encode_ms":1820.0,"pack_ms":12.4,"restore_ms":0.0,"sample_ms":33560.0,"decode_ms":2730.0,"io_ms":818.0,"cache_hit":false,"frames":73,"width":736,"height":1312,"audio_samples":144000,"audio_rate":48000}
 

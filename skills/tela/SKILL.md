@@ -82,7 +82,7 @@ huggingface-cli download Lakonik/pi-H3 \
   --local-dir "$H3_MODELS/loras"
 ```
 
-Place `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$H3_MODELS/loras/` for 6-step Ref2VA/I2V/T2I. *(ComfyUI drop-in node `ComfyUI-Tela` is coming soon.)*
+Place community Ref2VA LoRA `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$H3_MODELS/loras/` for 6-step Ref2VA/I2V/T2I (if absent, run undistilled 25-step Euler with `--lora none --sampler euler` per Recipe 6). Optional 21 GB INT8 oracle (`Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors`) goes in `$H3_MODELS/diffusion_models/`. *(ComfyUI drop-in node `ComfyUI-Tela` is coming soon.)*
 
 ---
 
@@ -151,7 +151,7 @@ tela render \
   -o /abs/swap.mp4
 ```
 
-*(For `--prompt @/abs/prompt.txt`, reference the image sheet as `<Picture 1>` and the guide video as `<Video 1>`.)*
+*(For `--prompt @/abs/prompt.txt`, reference the image sheet as `<Picture 1>` and the guide video as `<Video 1>`. For a separate guide audio file `.wav`/`.mp3`, pass `--ref /abs/guide.wav`; if the guide `.mp4` has no audio track, use `--audio generate` or `--audio none` since `--audio forced` requires an audio track.)*
 
 ### 2. Multi-Ref Compositional Video (`<Picture 1..N>` + Generated Stereo Audio)
 
@@ -282,7 +282,8 @@ tela serve \
 - **Required fields in `POST /render`:** `"prompt"` and `"out"` (omitting either returns `400`).
 - **Prompts are ALWAYS literal text:** Do **not** pass `"@/abs/prompt.txt"` over HTTP (`@file` is CLI-only; HTTP renders the literal string).
 - **Integer seed:** Use JSON integer `"seed": -1` for random (`"random"` returns `400`).
-- **Stills over HTTP:** Image `"out"` paths (`.png`/`.jpg`/`.jpeg`/`.webp`) auto-set `"frames": 1`, `"audio": "none"`, and `"image_vae": "auto"`.
+- **Stills over HTTP:** Image `"out"` paths (`.png`/`.jpg`/`.jpeg`/`.webp`) auto-set `"frames": 1` (when `"frames"` is omitted or `0`) and `"audio": "none"`; `"image_vae"` inherits the server default (`"auto"` unless started with `--image-vae off`, or pass `"image_vae": "auto"` explicitly).
+- **Separate guide audio over HTTP:** Put `.wav`/`.mp3` files inside `"refs": [..., "/abs/guide.wav"]` (`"audio"` only accepts `"forced"`, `"generate"`, or `"none"`).
 - **Non-top-level options:** Pass `knots`, `shift`, `lora`, `checkpoint`, `quant`, and `spark` inside `"options": [...]` (`reset` and `device` are rejected).
 - **Framing:** Send an explicit `Content-Length` header (`Transfer-Encoding: chunked` is rejected).
 
@@ -321,8 +322,8 @@ curl -fsS -X POST http://127.0.0.1:8765/free
 
 ## 5. Agent Operational Tips & Guardrails
 
-- **Non-interactive runs:** Pass `--preview off` (or rely on non-TTY auto-disable) when parsing structured stdout logs.
+- **Non-interactive runs:** Pass `--preview off` (or rely on non-TTY auto-disable) and read structured `stages`/`clip` logs from **`stderr`** (only `tela doctor`, `--version`, and `--help` write to `stdout`).
 - **Dimensions:** Explicit `WxH` dimensions must be multiples of 32 (prefer `--size 0.92mp` to preserve input aspect ratio).
 - **Frame counts:** Valid counts are `1` (stills) or `17k + 5` (`22`, `39`, `56`, `73`, `90`, `124`, `141`, `243`).
-- **Interrupts:** `SIGINT` / `SIGTERM` exits `tela render` cleanly (`< 100 ms`, exit `130`); `tela serve` drains cleanly on `SIGINT` / `SIGTERM`.
+- **Interrupts:** `tela render` exits cleanly in `< 100 ms` on `SIGINT` (exit `130`) and `SIGTERM` (exit `143` on POSIX); `tela serve` drains cleanly on `SIGINT` / `SIGTERM`.
 - **Fast failure diagnosis:** Always run `tela doctor --json` first to verify `$H3_MODELS`, free VRAM, and `ffmpeg`.
