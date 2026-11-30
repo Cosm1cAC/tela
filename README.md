@@ -25,97 +25,108 @@
 **One bare-metal C++20/CUDA binary for MiniMax-H3 — +81% faster than ComfyUI with zero Python, zero PyTorch, and zero libtorch.**
 It runs the entire ~54B multimodal stack (20B DiT + Qwen3-VL 32B + 2.4B ViT3D Video VAE + BigVGAN Audio) on consumer GPUs down to **6 GB VRAM** with **+0.0–0.6% streaming overhead** and zero OOMs.
 
-- **+81% faster than ComfyUI (apples-to-apples):** 26.7 s vs 48.3 s on RTX 4090 (1.81×), and 67.2 s vs 117.4 s on RTX 3090 (1.75×) on identical 6-step 0.92 MP Ref2VA — with zero step-cache tricks.
-- **6 GB VRAM zero-OOM streaming:** Hardware-verified under real driver VRAM caps (5.44–5.51 GiB peak) via 2 MiB hugepage double-buffered streaming from host RAM (32–64 GB host RAM recommended).
-- **One 11.77 GB INT4 checkpoint, two Tensor Core precisions:** Loads in 1.02 s (0 s calibration) and runs both **W4A4** (1,004 TOPS isolated) and **W4A8** (8-bit activations, −31.6% flicker, closes 73–74% of Step-5/6 detail gap).
-- **All modalities in one binary:** Ref2VA character swap, Multi-Ref, I2V, FL2VA T2V + stereo audio, native 4 MP stills (**15.1 s** 25-step base — faster and +43% sharper than 8-step ComfyUI Krea 2 Turbo at 17.5 s), and decoder-free **Stanford pi-H3 DWD** (**6.9 s** for 3 s 736p, 0 Video VAE Decoder).
-- **60 s+ flat-VRAM long video:** MultiDiffusion overlapping temporal windows hold constant O(1) VRAM (−0.01% delta from 6 s to 60 s) with 1.001× linear runtime.
-- **Zero-leak production hardened:** 27/27 ASan+UBSan+LSan PASS, `compute-sanitizer` 0 errors / 0 hazards, 0 register spills across all 161 CUDA kernels, 0 MiB drift across 10-render server soak, and sharp inline **Kitty Graphics Protocol** final preview inside Ghostty / Kitty / WezTerm.
+- **+81% faster than ComfyUI (apples-to-apples):** 26.7 s vs 48.3 s on RTX 4090 (1.81×), and 67.2 s vs 117.4 s on RTX 3090 (1.75×) on identical 6-step 0.92 MP Ref2VA — zero step-cache tricks.
+- **6 GB VRAM zero-OOM streaming:** Hardware-verified under real driver VRAM caps (5.44–5.56 GiB net peak) via 2 MiB hugepage double-buffered streaming from host RAM (32–64 GB host RAM recommended).
+- **One 11.77 GB INT4 checkpoint, two Tensor Core precisions:** Loads in 1.02 s (0 s calibration) and drives both **W4A4** (1,004 TOPS isolated) and **W4A8** (8-bit activations, −31.6% flicker, closes 73–74% of Step-5/6 detail gap).
+- **Native 4 MP & 8.09 MP stills with zero upscaler:** 25-step base H3 at 4 MP runs in **15.1 s** warm on RTX 4090 (faster and +43% sharper than 8-step ComfyUI Krea 2 Turbo at 17.5 s), and native **8.09 MP (`2432×3328`)** renders in **33.6 s** warm on 4090.
+- **60 s+ flat-VRAM long video & decoder-free `pi-H3`:** MultiDiffusion temporal windows hold constant O(1) VRAM (−0.01% delta from 6 s to 60 s), while native Stanford `pi-H3` DWD decodes 3 s 736p video in **6.75 s** with **0 Video VAE Decoder**.
+- **Zero-leak production hardened:** 27/27 ASan+UBSan+LSan PASS, `compute-sanitizer` 0 errors / 0 hazards, 0 register spills across all 161 CUDA kernels, 0 MiB drift across 10-render server soak, and inline **Kitty Graphics Protocol** sharp final preview inside Ghostty / Kitty / WezTerm.
 
 <p align="center">
   <img src="docs/assets/fig_speedup_vs_comfyui.png" alt="Speedup and Wall-Clock Render Time vs ComfyUI on RTX 4090 and RTX 3090" width="100%">
 </p>
 
-<p align="center">
-  <img src="docs/assets/cli-hud-live.gif" alt="Live RTX 3090 PTY capture of tela CLI HUD with Kitty Graphics Protocol sharp final preview" width="100%">
-  <br>
-  <sub><em>Live RTX 3090 PTY capture (<code>tela render --preview on</code>): steps 1–6 denoise live in TrueColor half-blocks, then snap instantaneously from in-memory decoded RGB into a razor-sharp inline photo via Kitty Graphics Protocol (&lt;3 ms CPU, 0 disk reads; automatic half-block fallback on SSH/tmux).</em></sub>
-</p>
+| Live RTX 4090 CLI HUD · Still (35mm Club Flash · 411 TOPS) | Live RTX 4090 CLI HUD · Video (`W4A4` 11.9 GB · Live Mini-GIF) |
+|:---:|:---:|
+| <img src="docs/assets/cli-hud-live.gif" width="430" alt="RTX 4090 still Kitty HUD"> | <img src="docs/assets/cli-hud-crush-video.gif" width="430" alt="RTX 4090 video mini-GIF Kitty HUD"> |
+| 25-step base Euler (`DiT 6.7 s · dec 0.8 s`) snapping to sharp `189×256` Kitty photo | 94-frame live looping mini-GIF during steps `1/6→6/6` snapping to sharp `144×256` Kitty frame (`dec 1.4 s`) |
 
 ---
 
-## Visual Proof of Work — Every Modality
+## Visual Proof of Work — The *La Dama* Stress-Test Story
 
-> **Why *La Dama con l'Ermellino*?** *Sfumato* ("in the manner of smoke") is Leonardo da Vinci's painting technique. To test zero-shot identity preservation, Renaissance costume detail, lip-sync, low-light relighting, and cross-domain transfer with **zero subject LoRA training**, we bring Leonardo's public-domain *Lady with an Ermine* (c. 1489) out of her painting into a studio character sheet (alongside *Giulia*, a modern Milanese editorial sheet) and run every modality `tela` supports.
+> **Checkpoints Used (Zero Subject LoRA Training):**
+> - **INT4 (`W4A4` / `W4A8` / `6 GB`):** [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) (`minimax-h3-ref2va-v1.3-int4.safetensors`, 11.77 GB Full-Hessian HSVDQuant + Hadamard-GPTQ quant of `Singularity v1.3`)
+> - **INT8 Oracle (`Ref2VA`, `I2V`, `1.5–8 MP` Stills):** `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors` (21.0 GB)
+> - **Pure `T2V` + Audio:** `minimax_h3_fl2va_pruned_int8_convrot.safetensors` + `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors`
+> - **Decoder-Free `pi-H3` DWD:** `pi_h3_{2,4}step_dwd_adapter_int8_convrot.safetensors` (`SolH3DWDHead`, 0 Video VAE Decoder)
 >
-> **Click any GIF or preview** to open the full **HD MP4 (with audio)** or **lossless 4 MP PNG** on [`sfumato-ai/tela-showcase`](https://huggingface.co/datasets/sfumato-ai/tela-showcase) (raw logs: [4090 JSON](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/metrics/metrics_4090.json) · [3090 JSON](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/metrics/metrics_3090.json)).
+> *Sfumato* ("in the manner of smoke") is Leonardo da Vinci's painting technique. We pull his public-domain *Lady with an Ermine* (c. 1489) out of her painting into one studio character sheet ([`dama_sheet_final.png`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_sheet_final.png)) and walk through every escalating test below. **Every task is one complete `Row = Input × Column = Setting` matrix — click any GIF or preview for the full HD MP4 (with audio) or lossless PNG on [`sfumato-ai/tela-showcase`](https://huggingface.co/datasets/sfumato-ai/tela-showcase).**
 
-### 1 · Ref2VA Character Swap — Precision & 6 GB Streaming
-**RTX 4090 · 3 s (73 f) · 736×1312 · Forced Audio · Seed 1489 · ComfyUI INT8 baseline: 48.3 s (4090) / 117.4 s (3090) · ComfyUI at 6 GB: OOM**
+### Chapter 1 · `Ref2VA` Character Swap — Can 11.77 GB Match 21 GB, Even Inside 6 GB VRAM?
 
-| Guide (3 s) | INT8 Oracle (23.4 GB) | ★ W4A8 (15.7 GB) | W4A4 (15.7 GB) | 6 GB Streaming (5.5 GB) |
+Every row uses the exact same sheet, motion guide, prompt, seed, and forced 48 kHz guide audio on RTX 4090. Across all three scenes, **6 GB VRAM streaming (`5.49–5.56 GiB` net peak)** matches resident `W4A8` (`15.7–17.6 GB`) in both DiT speed (`+0.0%` overhead) and fidelity (`23.60–26.15 dB`) where ComfyUI OOMs.
+*ComfyUI INT8 baseline on `crush` (3 s · 0.92 MP): **48.3 s** (RTX 4090) / **117.4 s** (RTX 3090) · ComfyUI at 6 GB: **OOM**.*
+
+| Input Guide (3 s · 73 f) | INT8 Oracle (21 GB) | ★ W4A8 (11.9 GB) | W4A4 (11.9 GB) | 6 GB Stream (5.5 GiB) |
 |:---:|:---:|:---:|:---:|:---:|
-| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/guide-crush-3s.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/guide-crush-3s.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_int8.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_int8.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_w4a8.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_w4a8.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_w4a4.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_w4a4.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_6gb.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_6gb.mp4) |
-| Motion + 48 kHz audio<br>[Final Sheet](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_sheet_final.png) | DiT **27.5 s** · Dec 2.7 s<br>Reference oracle | DiT **33.6 s** · Dec 2.7 s<br>**20.85 dB** · 0.858 SSIM | DiT **24.1 s** · Dec **1.4 s**<br>19.47 dB · 0.837 SSIM | DiT **33.6 s (+0.0%)**<br>**5,513 MiB** peak · 20.56 dB |
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/guide-crush-3s.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/guide-crush-3s.mp4)<br>**1 · `crush` (736×1312)** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_int8.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_int8.mp4)<br>DiT 27.5 s · Dec 2.7 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_w4a8.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_w4a8.mp4)<br>DiT 33.6 s · **20.85 dB** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_w4a4.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_w4a4.mp4)<br>DiT **24.1 s** · Dec **1.4 s** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_6gb.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_6gb.mp4)<br>DiT 33.6 s (**+0.0%**) · 20.56 dB |
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/drive-car-night-3s.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/drive-car-night-3s.mp4)<br>**2 · Night Car (1120×864)** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_car_int8.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_car_int8.mp4)<br>DiT 28.0 s · Wall 35.3 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_car_w4a8.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_car_w4a8.mp4)<br>DiT 34.4 s · **26.16 dB** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_car_w4a4.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_car_w4a4.mp4)<br>DiT **24.7 s** · **27.80 dB** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_car_6gb.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_car_6gb.mp4)<br>DiT 34.3 s · **26.15 dB** (0.930) |
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/guide-mountain-3s.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/guide-mountain-3s.mp4)<br>**3 · Alpine Ridge (1280×736)** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_mountain_int8.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_mountain_int8.mp4)<br>DiT 27.0 s · Dec 2.8 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_mountain_w4a8.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_mountain_w4a8.mp4)<br>DiT 41.7 s · **23.65 dB** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_mountain_w4a4.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_mountain_w4a4.mp4)<br>DiT **23.7 s** · Dec **1.4 s** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_mountain_6gb.gif" width="150">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_mountain_6gb.mp4)<br>DiT 33.0 s · **23.60 dB** |
 
-*Need even faster Ref2VA?* Opt-in [CodecOPSD](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_codecopsd.mp4) prunes reference tokens down to **18.9 s DiT / 25.0 s wall** (1.94× vs ComfyUI).
+*Need even faster Ref2VA?* Opt-in [CodecOPSD (`dama_crush_codecopsd.mp4`)](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_codecopsd.mp4) prunes reference tokens down to **18.9 s DiT / 25.0 s wall** (1.94× vs ComfyUI). Additional pure-Ref2VA scenes (no motion guide, generated 32 kHz BigVGAN audio): [Candlelit Palazzo + Live Ermine (24.5 s)](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_palazzo_ermine_w4a8.mp4) · [Rainy Shinjuku Walk (26.4 s)](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_tokyo_walk_w4a8.mp4).
 
-### 2 · Ref2VA Multi-Scene Showcase — *La Dama* Everywhere (W4A8 · 11.9 GB DiT · RTX 4090)
-**Zero subject LoRA · Forced 48 kHz audio (guides) & generated 32 kHz BigVGAN audio (pure Ref2VA) · ComfyUI INT8 baseline: ~48–60 s (4090)**
+---
 
-| Night Car (Low-Light · 39.9 s) | Alpine Mountain (50.4 s) | Night Car Hands (59.7 s) | Candlelit Palazzo + Ermine (24.5 s) |
+### Chapter 2 · Breaking the Memory Wall — `MultiDiffusion` Long-Video Windowing (`3 s → 10 s → 60 s`)
+
+What happens when a shot stretches past 3 seconds? Naive full-sequence attention explodes quadratically in VRAM and OOMs. `tela` implements **per-step MultiDiffusion temporal context windows** (`--window-frames 141 --window-overlap 39 --window-rope local`) on MiniMax-H3's `5k+2` latent grid with pyramid blending — locking peak VRAM strictly flat at **O(1)** from 6 s all the way to **60 s (1,433 frames)** with **zero seam pops** (`ΔY_seam / ΔY_intra = 0.959×`).
+
+| Real 10.1 s Motion Guide (`243 f` · 48 kHz Audio) | ★ `tela` MultiDiffusion 2-Window Output (`W4A8` · `243 f` · 0 Seam Pop) | Flat-VRAM Scaling Verified on RTX 4090 (0.92 MP) |
+|:---:|:---:|:---|
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/guide-crush-10s-real.gif" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/guide-crush-10s-real.mp4)<br>Full `crush-source.mp4` (`10.125 s`) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_10s_windowed_w4a8.gif" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_10s_windowed_w4a8.mp4)<br>**2 windows** · DiT 171.5 s · Dec 9.3 s · 20.4 GB | **5.9 s (1 win):** 17,425 MiB · 61.4 s DiT<br>**10.1 s (2 win):** 17,423 MiB · **123.6 s DiT** *(−18.3 s faster than full-seq!)*<br>**20.0 s (5 win):** 17,423 MiB (**−0.01%**) · 311.5 s DiT<br>**60.0 s (14 win · 1,433 f):** **17,423 MiB (−0.01% O(1))** · **1.001× linear** · seam `0.959×` |
+
+---
+
+### Chapter 3 · Beyond Swaps — Zero-Shot `1.5 → 4 → 8.09 MP` Photography & `I2V + Audio`
+
+Can one video engine beat dedicated image generators at **4 MP**, scale all the way to **native 8.09 MP (`2432×3328`) with zero upscaler**, and then animate those stills with synchronized stereo audio?
+
+#### 3A · Zero-Shot Ref-to-Image Matrix (*La Dama* · No LoRA · 25-Step Base Euler · RTX 4090)
+
+| Scene (`--ref dama_sheet_final.png:640x768`) | 1.5 MP INT8 (1088×1472) | 4 MP INT8 (1728×2368) | ★ 4 MP W4A8 (11.9 GB) | ★ Native 8.09 MP INT8 (2432×3328) |
+|:---:|:---:|:---:|:---:|:---:|
+| **1 · Milan Sidewalk Café** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_milan_cafe.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_15mp_milan_cafe.png)<br>Warm **10.5 s** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_milan_cafe.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_milan_cafe.png)<br>Warm **19.1 s** (DiT 14.1 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_milan_cafe_w4a8.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_milan_cafe_w4a8.png)<br>Warm **23.3 s** (−5+ GB VRAM) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_8mp_milan_cafe.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_8mp_milan_cafe.png)<br>Warm **33.6 s** (DiT 27.4 s · 0 upscaler) |
+| **2 · Tokyo Shinjuku Neon** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_tokyo_neon.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_15mp_tokyo_neon.png)<br>Warm **10.5 s** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_tokyo_neon.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_tokyo_neon.png)<br>Warm **18.5 s** (DiT 13.6 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_tokyo_neon_w4a8.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_tokyo_neon_w4a8.png)<br>Warm **21.9 s** (DiT 18.2 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_8mp_tokyo_neon.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_8mp_tokyo_neon.png)<br>Warm **35.0 s** (DiT 26.8 s · 0 upscaler) |
+| **3 · Milan Art Gallery Flash** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_gallery_flash.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_15mp_gallery_flash.png)<br>Warm **10.4 s** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_gallery_flash.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_gallery_flash.png)<br>Warm **18.6 s** (DiT 13.6 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_gallery_flash_w4a8.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_gallery_flash_w4a8.png)<br>Warm **22.1 s** (DiT 18.3 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_8mp_gallery_flash.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_8mp_gallery_flash.png)<br>Warm **34.0 s** (DiT 26.9 s · 0 upscaler) |
+
+*Spark on T2I (`8.09 MP` A/B):* Because MiniMax-H3 packs `32×32` pixels per DiT token (`16×16` VAE × `2×2` DiT), even 8.09 MP (`8,384` total rows) sits below `min_rows = 12,288`, so default `--spark on` stays bit-exact dense (`PSNR = ∞`). Forcing `--spark on --spark-min-rows 0` at 8 MP saves **−11.2% DiT** (`27.42 s → 24.36 s`) at **23.01 dB / 0.859 SSIM** ([`dama_8mp_milan_cafe_sparkon.png`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_8mp_milan_cafe_sparkon.png)).
+
+#### 3B · Native 4 MP & 8.09 MP Still Showdown vs ComfyUI Krea 2 Turbo (Exact Prompts & Seeds)
+
+At 4 MP (`1728×2368`), undistilled **25-step `tela` Base H3 (`15.1 s` warm)** beats **8-step ComfyUI Krea 2 Turbo (`17.5 s` avg, `18.3 s` shown)** in both speed and fine optical detail (**+43.3% Laplacian variance**), while single-face zero-shot **8.09 MP (`2432×3328`)** renders directly in one pass with zero upscaler.
+
+| Scene | ComfyUI Krea 2 Turbo (4 MP · 8 Steps) | tela Base 25-Step (4 MP · 15.1 s) | ★ tela Zero-Shot Cara Ref (8.09 MP · 0 Upscaler) |
 |:---:|:---:|:---:|:---:|
-| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_car_w4a8.gif" width="195">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_car_w4a8.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_mountain_w4a8.gif" width="195">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_mountain_w4a8.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crash_car_w4a8.gif" width="195">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crash_car_w4a8.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_palazzo_ermine_w4a8.gif" width="195">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_palazzo_ermine_w4a8.mp4) |
-| **26.16 dB · 0.927 SSIM**<br>[Guide](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/drive-car-night-3s.mp4) · [W4A4 29.2 s](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_car_w4a4.mp4) | **41.7 s DiT** · 1280×736<br>Forced audio · [Guide](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/guide-mountain-3s.mp4) | **48.7 s DiT** · 1120×864<br>Forced audio · [Guide](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/guide-crash-3s.mp4) | **18.6 s DiT** · 736×1024<br>Pure Ref2VA + BigVGAN audio |
+| **1 · Retro Diner** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_01_diner_krea2_4mp.jpg" width="215">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_01_diner_krea2_4mp.png)<br>18.3 s warm (Lap 302) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_01_diner_noturbo_25step_cfg1_sparkoff_4mp.jpg" width="215">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_01_diner_noturbo_25step_cfg1_sparkoff_4mp.png)<br>**15.1 s** · **+43%** detail (Lap 433) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_01_diner_cara_8mp.jpg" width="215">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_01_diner_cara_8mp.png)<br>**2432×3328** · 21.8 GiB · 16.3 MB PNG *(4 MP ref: 18.3 s on 4090)* |
+| **2 · Matcha Café** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_02_matcha_cafe_krea2_4mp.jpg" width="215">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_02_matcha_cafe_krea2_4mp.png)<br>18.3 s warm | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_02_matcha_cafe_noturbo_25step_cfg1_sparkoff_4mp.jpg" width="215">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_02_matcha_cafe_noturbo_25step_cfg1_sparkoff_4mp.png)<br>**15.0 s** (DiT 10.6 s · Dec 1.6 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_02_matcha_cafe_cara_8mp.jpg" width="215">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_02_matcha_cafe_cara_8mp.png)<br>**2432×3328** · 21.8 GiB · 16.8 MB PNG *(4 MP ref: 18.3 s on 4090)* |
+| **3 · Boutique Flash** | *Krea 2 caps at 4 MP* | *Zero-shot face lock at 4 MP: 18.3 s* | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_04_boutique_flash_cara_8mp.jpg" width="215">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_04_boutique_flash_cara_8mp.png)<br>**2432×3328** · 21.8 GiB · 16.3 MB PNG *(0 upscaler)* |
 
-Also rendered in pure Ref2VA: [*La Dama* Rainy Tokyo Shinjuku Walk (26.4 s wall, 22.3 s DiT, BigVGAN audio)](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_tokyo_walk_w4a8.mp4) · [*Giulia* Night Car Swap (39.1 s wall, W4A8)](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/giulia_car_w4a8.mp4).
+#### 3C · Image-to-Video Matrix (`I2V + BigVGAN Stereo Audio` · `736×1024` · 73 f · RTX 4090)
 
-### 3 · Zero-Shot Ref-to-Image at Native 1.5 MP & 4 MP (No LoRA · 25 Steps · RTX 4090)
-**10.4 s warm at 1.5 MP (1088×1472) · 18.5–19.1 s warm at 4 MP (1728×2368) · Zero upscaler, zero subject LoRA**
+Animating all three 4 MP *La Dama* stills from 3A with synchronized 32 kHz stereo BigVGAN audio.
+*ComfyUI INT8 baseline: **~27.3 s est.** → `tela` W4A4: **14.5–15.7 s wall (~1.8× faster)**.*
 
-| Painting (1489) → Final Sheet | Milan Sidewalk Café (4 MP · 19.1 s) | Tokyo Shinjuku Neon (4 MP · 18.5 s) | Milan Art Gallery Flash (4 MP · 18.6 s) |
+| Input 4 MP Frame | INT8 Oracle (21 GB) | ★ W4A8 (11.9 GB) | W4A4 (11.9 GB) |
 |:---:|:---:|:---:|:---:|
-| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_con_ermellino.jpg" width="180">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_con_ermellino.jpg) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_milan_cafe.jpg" width="195">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_milan_cafe.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_tokyo_neon.jpg" width="195">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_tokyo_neon.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_gallery_flash.jpg" width="195">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_gallery_flash.png) |
-| Leonardo da Vinci<br>[Final Sheet](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_sheet_final.png) | **4 MP PNG** (14.1 s DiT)<br>[1.5 MP (10.5 s)](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_15mp_milan_cafe.png) | **4 MP PNG** (13.6 s DiT)<br>[1.5 MP (10.5 s)](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_15mp_tokyo_neon.png) | **4 MP PNG** (13.6 s DiT)<br>[1.5 MP (10.4 s)](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_15mp_gallery_flash.png) |
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_milan_cafe.jpg" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_milan_cafe.png)<br>**1 · Milan Café** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_milan_int8.gif" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_milan_int8.mp4)<br>Wall 19.6 s · DiT 13.4 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_milan_w4a8.gif" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_milan_w4a8.mp4)<br>Wall 22.0 s · **21.64 dB** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_milan_w4a4.gif" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_milan_w4a4.mp4)<br>Wall **15.1 s** · Dec **1.12 s** |
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_tokyo_neon.jpg" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_tokyo_neon.png)<br>**2 · Tokyo Neon** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_tokyo_int8.gif" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_tokyo_int8.mp4)<br>Wall 24.8 s · DiT 13.4 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_tokyo_w4a8.gif" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_tokyo_w4a8.mp4)<br>Wall 22.2 s · 19.15 dB | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_tokyo_w4a4.gif" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_tokyo_w4a4.mp4)<br>Wall **15.7 s** · **20.06 dB** |
+| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_gallery_flash.jpg" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_gallery_flash.png)<br>**3 · Art Gallery Flash** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_gallery_int8.gif" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_gallery_int8.mp4)<br>Wall 18.5 s · DiT 13.4 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_gallery_w4a8.gif" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_gallery_w4a8.mp4)<br>Wall 21.0 s · **24.73 dB** (0.873) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_gallery_w4a4.gif" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_gallery_w4a4.mp4)<br>Wall **14.5 s** · **25.47 dB** (0.888) |
 
-### 4 · Image-to-Video (I2V + BigVGAN Stereo Audio · 736×1024 · 73 f · RTX 4090)
-**ComfyUI INT8 baseline: ~27.3 s est. (4090) → `tela` W4A4: 15.1 s wall (~1.8× faster)**
+*Multi-Ref Compositional Video (`<Picture 1>` + `<Picture 2>` → W4A8 + BigVGAN Audio):* Combining [`giulia_sheet_final.png`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/giulia_sheet_final.png) + [`prop_sunglasses_espresso.png`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/prop_sunglasses_espresso.png) renders in **23.3 s wall (18.9 s DiT)** transferring exact sunglasses rivets & porcelain cup ([`giulia_multiref_milan.mp4`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/giulia_multiref_milan.mp4)).
 
-| Input 4 MP Frame | I2V · INT8 (22.3 GB) | ★ I2V · W4A8 (17.2 GB) | I2V · W4A4 (16.5 GB) |
+---
+
+### Chapter 4 · Pure Creation — `FL2VA` T2V + Audio vs Decoder-Free Stanford `pi-H3` DWD
+
+Drop every reference image — and then drop the entire **2.4B Video VAE Decoder** via native Stanford **`pi-H3` `SolH3DWDHead`** (51.72 dB vs PyTorch).
+*ComfyUI 6-step T2V baseline: **~44.5 s est.** (4090) → `tela pi-H3` 4-step: **10.3 s GPU** / 2-step draft: **6.75 s GPU (0 Video VAE)**.*
+
+| Scene (`73 f` · 3 s) | ★ FL2VA + LightX2V 8-Step + Audio (Cinema · 3090) | pi-H3 4-Step DWD (10.3 s · 0 VAE · 4090) | pi-H3 2-Step DWD (6.8 s Draft · 0 VAE · 4090) |
 |:---:|:---:|:---:|:---:|
-| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_milan_cafe.jpg" width="190">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_milan_cafe.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_milan_int8.gif" width="190">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_milan_int8.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_milan_w4a8.gif" width="190">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_milan_w4a8.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_i2v_milan_w4a4.gif" width="190">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_i2v_milan_w4a4.mp4) |
-| From Section 3 | Wall **19.6 s** · DiT 13.4 s<br>32 kHz BigVGAN audio | Wall **22.0 s** · DiT 17.2 s<br>**21.64 dB** · 0.743 SSIM | Wall **15.1 s** · DiT **11.5 s**<br>21.40 dB · Dec **1.12 s** |
-
-### 5 · Multi-Ref Compositional Video (736×1024 · 73 f · W4A8 · BigVGAN Audio · RTX 4090)
-
-| Character Ref (`<Picture 1>`) | Prop Ref (`<Picture 2>`) | Multi-Ref Output · W4A8 (23.3 s Wall) |
-|:---:|:---:|:---:|
-| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/giulia_sheet_final.jpg" width="290">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/giulia_sheet_final.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/prop_sunglasses_espresso.jpg" width="205">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/prop_sunglasses_espresso.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/giulia_multiref_milan.gif" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/giulia_multiref_milan.mp4) |
-| Giulia Final Sheet (3776×2021) | Tortoiseshell glasses + espresso cup | DiT **18.9 s** · Dec 2.2 s · 17.4 GB<br>Transfers rivets, cup, outfit & 32 kHz audio |
-
-### 6 · Text-to-Video + Synchronized BigVGAN Audio (FL2VA + LightX2V 8-Step · 1280×704 · 73 f · RTX 3090)
-**FL2VA INT8 + LightX2V 8-step Turbo (`euler`, `shift=6/3`, `CFG=1.0`, `vae-dec=int8`) — zero Bayer/VAE grid, organic 35mm cinema texture**
-
-| Tokyo Lantern Alley (Audio) | Macro Espresso Extraction (Audio) | Amalfi Coastal Cliffs (Audio) |
-|:---:|:---:|:---:|
-| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/t2v_tokyo_neon_fl2va.gif" width="265">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/t2v_tokyo_neon_fl2va.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/t2v_espresso_macro_fl2va.gif" width="265">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/t2v_espresso_macro_fl2va.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/t2v_amalfi_cliffs_fl2va.gif" width="265">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/t2v_amalfi_cliffs_fl2va.mp4) |
-| RTX 3090 · DiT **65.9 s** · Dec 5.2 s<br>Stereo 32 kHz rain & izakaya hum | RTX 3090 · DiT **65.9 s** · Dec 5.2 s<br>Stereo 32 kHz espresso hiss & pour | RTX 3090 · DiT **65.9 s** · Dec 5.1 s<br>Stereo 32 kHz ocean surf & breeze |
-
-### 7 · Stanford pi-H3 Decoding Without a Decoder (1280×736 · 73 f · 0 Video VAE Decoder)
-**Bypasses the 2.4B Video VAE Decoder via native 8-block `SolH3DWDHead` (51.72 dB vs PyTorch) · ComfyUI 6-step T2V baseline: ~44.5 s est. (4090)**
-
-| pi-H3 2-Step DWD (6.9 s on 4090 · 16.8 s on 3090) | pi-H3 4-Step DWD (10.2 s on 4090 · 25.5 s on 3090) |
-|:---:|:---:|
-| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/pih3_2step_dwd.gif" width="380">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/pih3_2step_dwd.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/pih3_4step_dwd.gif" width="380">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/pih3_4step_dwd.mp4) |
-| 3090: DiT **11.8 s** + DWD 5.0 s (14.6 GB) · 4090: **6.87 s total** | 3090: DiT **20.4 s** + DWD 5.0 s (14.6 GB) · 4090: **10.18 s total** |
-
-### 8 · Native 4 MP Still Showdown: `tela` Base H3 (25 Steps) vs ComfyUI Krea 2 Turbo (8 Steps)
-**1728×2368 · RTX 4090 warm · Exact same prompts & seeds · `tela` 25-step base averages 15.1 s vs ComfyUI Krea 2 Turbo 17.5 s avg (18.3 s on shown scenes) with +43.3% higher Laplacian detail**
-
-| tela Base 25-Step (15.1 s) | ComfyUI Krea 2 (18.3 s) | tela Base 25-Step (15.0 s) | ComfyUI Krea 2 (18.3 s) |
-|:---:|:---:|:---:|:---:|
-| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_01_diner_noturbo_25step_cfg1_sparkoff_4mp.jpg" width="195">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_01_diner_noturbo_25step_cfg1_sparkoff_4mp.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_01_diner_krea2_4mp.jpg" width="195">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_01_diner_krea2_4mp.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_02_matcha_cafe_noturbo_25step_cfg1_sparkoff_4mp.jpg" width="195">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_02_matcha_cafe_noturbo_25step_cfg1_sparkoff_4mp.png) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/ig_02_matcha_cafe_krea2_4mp.jpg" width="195">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/ig_02_matcha_cafe_krea2_4mp.png) |
-| **15.1 s** warm · **+43.3%** detail (Lap var 433) | 18.3 s warm (Lap var 302) | **15.0 s** warm · DiT 10.6 s · Dec 1.6 s | 18.3 s warm (ComfyUI INT8) |
+| **1 · Tokyo Lantern Alley** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/t2v_tokyo_neon_fl2va.gif" width="245">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/t2v_tokyo_neon_fl2va.mp4)<br>1280×704 · DiT 65.9 s · 32 kHz rain audio | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/pih3_tokyo_4step.gif" width="245">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/pih3_tokyo_4step.mp4)<br>1280×736 · DiT **8.13 s** + DWD **2.52 s** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/pih3_tokyo_2step.gif" width="245">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/pih3_tokyo_2step.mp4)<br>1280×736 · DiT **4.63 s** + DWD **2.24 s** |
+| **2 · Macro Espresso** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/t2v_espresso_macro_fl2va.gif" width="245">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/t2v_espresso_macro_fl2va.mp4)<br>1280×704 · DiT 65.9 s · 32 kHz pour audio | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/pih3_espresso_4step.gif" width="245">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/pih3_espresso_4step.mp4)<br>1280×736 · DiT **8.14 s** + DWD **2.12 s** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/pih3_espresso_2step.gif" width="245">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/pih3_espresso_2step.mp4)<br>1280×736 · DiT **4.63 s** + DWD **2.12 s** |
+| **3 · Amalfi Coastal Cliffs** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/t2v_amalfi_cliffs_fl2va.gif" width="245">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/t2v_amalfi_cliffs_fl2va.mp4)<br>1280×704 · DiT 65.9 s · 32 kHz surf audio | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/pih3_amalfi_4step.gif" width="245">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/pih3_amalfi_4step.mp4)<br>1280×736 · DiT **8.14 s** + DWD **2.13 s** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/pih3_amalfi_2step.gif" width="245">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/pih3_amalfi_2step.mp4)<br>1280×736 · DiT **4.63 s** + DWD **2.12 s** |
 
 ---
 
@@ -147,16 +158,16 @@ cmake --build build --parallel && cmake --install build --prefix ~/.local
 ```text
 $H3_MODELS/
 ├── diffusion_models/
-│   ├── minimax-h3-ref2va-v1.3-int4.safetensors          # 11.77 GB Sfumato INT4 (W4A4 + W4A8)
-│   └── Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors  # optional INT8 oracle
+│   ├── minimax-h3-ref2va-v1.3-int4.safetensors                    # 11.77 GB Sfumato INT4 (W4A4 + W4A8)
+│   └── Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors # optional 21 GB INT8 oracle
 ├── text_encoders/
-│   └── qwen3-vl-32b-instruct-int8/                      # Qwen3-VL 32B multimodal encoder
+│   └── qwen3-vl-32b-instruct-int8/                                # Qwen3-VL 32B multimodal encoder
 ├── vae/
-│   ├── minimax_h3_video_vae_bf16.safetensors            # 2.4B ViT3D Video VAE
-│   └── minimax_h3_audio_vae_bf16.safetensors            # BigVGAN Audio VAE
+│   ├── minimax_h3_video_vae_bf16.safetensors                      # 2.4B ViT3D Video VAE
+│   └── minimax_h3_audio_vae_bf16.safetensors                      # BigVGAN Audio VAE
 └── loras/
-    ├── pika_h3_flex_ref2va_v1_bf16.safetensors          # 6-step Ref2VA LoRA
-    └── minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors  # optional 8-step T2V LoRA
+    ├── pika_h3_flex_ref2va_v1_bf16.safetensors                    # 6-step Ref2VA LoRA
+    └── minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors
 ```
 
 Download the self-contained **11.77 GB** INT4 checkpoint (`0 s` calibration, `1.02 s` load) and verify your setup:
@@ -182,7 +193,6 @@ One copy-paste command per task. Omit `-o` to auto-save timestamped files into `
 
 ```bash
 # 1. Ref2VA Character Swap (W4A8 HQ · 11.9 GB DiT · forced guide audio)
-#    Reference images map to <Picture 1>, <Picture 2>, ...; reference video maps to <Video 1>.
 tela render \
   --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
@@ -198,7 +208,7 @@ tela render \
   --prompt "The woman from <Picture 1> wears the sunglasses and lifts the espresso cup from <Picture 2> at a sunlit Milanese cafe." \
   -o multiref.mp4
 
-# 3. Image-to-Video (I2V + BigVGAN stereo audio · 15.1 s warm in W4A4 on RTX 4090)
+# 3. Image-to-Video (I2V + BigVGAN stereo audio · 14.5–15.7 s warm in W4A4 on RTX 4090)
 tela render \
   --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=int4 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
@@ -215,14 +225,14 @@ tela render \
   --size 1280x704 --frames 73 --audio generate \
   --prompt @t2v_prompt.txt -o t2v.mp4
 
-# 5. Zero-Shot Ref-to-Image at Native 4 MP (zero LoRA · 25 steps · 18.3 s warm on 4090)
+# 5. Zero-Shot Ref-to-Image at Native 4 MP or 8.09 MP (zero LoRA · 25 steps · 18.5 s / 33.6 s on 4090)
 tela render \
   --checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
   --quant dit=int8 --quant vae-dec=int8 --lora none --sampler euler --cfg 1.0 \
   --knots 1.0,0.986,0.972,0.957,0.940,0.923,0.905,0.885,0.864,0.842,0.818,0.792,0.765,0.735,0.702,0.667,0.628,0.585,0.538,0.486,0.429,0.364,0.290,0.207,0.111,0.0 \
-  --ref face.png:640x768 --size 1728x2368 --frames 1 --seed -1 \
-  --prompt "Candid 35mm street portrait of the woman from <Picture 1> in Milan, natural afternoon sun." \
-  -o portrait_4mp.png
+  --ref face.png:640x768 --size 2432x3328 --frames 1 --seed -1 \
+  --prompt "Candid 35mm direct-flash portrait of the woman from <Picture 1> in Milan." \
+  -o portrait_8mp.png
 
 # 6. Fast Text-to-Image (auto --frames 1 on .png/.jpg/.webp · 4.6 s at 2 MP / 7.1 s at 4 MP)
 tela render \
@@ -231,38 +241,24 @@ tela render \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0 \
   --size 1216x1664 --seed -1 --prompt "Candid sunlit Milanese sidewalk cafe portrait, 24mm f/1.8" -o cafe.png
 
-# 7. Stanford pi-H3 Decoding Without a Decoder (2-step · 6.87 s on 4090 · 0 Video VAE Decoder!)
+# 7. Stanford pi-H3 Decoding Without a Decoder (2-step · 6.75 s GPU on 4090 · 0 Video VAE Decoder!)
 tela render \
   --sampler piflow --dwd-adapter pi_h3_2step_dwd_adapter_int8_convrot.safetensors \
   --knots 0.993767,0.865340,0.0 --size 1280x736 --frames 73 --audio none \
-  --prompt "Golden-hour Venice Grand Canal gondolas gliding beneath a stone bridge" -o venice_dwd.mp4
+  --prompt "Golden-hour Amalfi Coast villas above turquoise Mediterranean swells" -o amalfi_dwd.mp4
 
-# 8. 6 GB GPU Zero-OOM Streaming (5.5 GiB peak VRAM · +0.0% DiT overhead vs resident W4A8)
+# 8. 6 GB GPU Zero-OOM Streaming (5.5 GiB net peak VRAM · +0.0% DiT overhead vs resident W4A8)
 tela render --vram-budget 6gb \
   --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --prompt @prompt.txt -o swap_6gb.mp4
 
-# 9. 60 s+ Flat-VRAM Long Video (MultiDiffusion overlapping windows · O(1) VRAM)
+# 9. 10 s–60 s+ Flat-VRAM Long Video (MultiDiffusion overlapping windows · O(1) VRAM)
 tela render --window-frames 141 --window-overlap 39 --window-rope local \
-  --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=int4 \
+  --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
-  --ref sheet.png:0.92mp --ref long_60s_guide.mp4 --audio forced --prompt @prompt.txt -o long_60s.mp4
+  --ref sheet.png:0.92mp --ref guide_10s.mp4 --audio forced --prompt @prompt.txt -o long_10s.mp4
 ```
-
-<details>
-<summary><strong>FlowMatch Euler + Classifier-Free Guidance (<code>--cfg</code> + <code>--prompt-neg</code>)</strong></summary>
-
-```bash
-# Note: Official MiniMax-H3 is CFG-distilled (use --cfg 1.0 by default);
-# explicit --cfg > 1.0 + --prompt-neg is supported for custom fine-tunes / negative steering:
-tela render --sampler euler --cfg 3.0 --lora none \
-  --knots 1.0,0.94,0.86,0.75,0.60,0.42,0.22,0.08,0.0 --size 1024x1024 --frames 1 \
-  --prompt "Macro ceramic espresso cup on basalt stone, morning raking light" \
-  --prompt-neg "blurry, flat lighting, plastic texture, oversaturated" -o espresso_cfg.png
-```
-
-</details>
 
 ### Swapping Weights, Precision & LoRAs
 
@@ -270,7 +266,7 @@ tela render --sampler euler --cfg 3.0 --lora none \
 |---|---|---|
 | **Fastest INT4 (`W4A4`)** | `--checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=int4` | 11.9 GB DiT · 1.02 s load · 0 s calib |
 | **HQ Skin / Low Flicker (`W4A8`)** | `--checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8` | Same 11.77 GB file · −31.6% flicker |
-| **Full INT8 Oracle** | `--checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors --quant dit=int8 --quant vae-dec=int8` | 21.0 GB DiT · best for 25-step base stills |
+| **Full INT8 Oracle** | `--checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors --quant dit=int8 --quant vae-dec=int8` | 21.0 GB DiT · best for 25-step 4–8 MP stills |
 | **LoRA on INT4 (`:branch`)** | `--lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch` | Runtime BF16 branch — no re-quantization |
 | **LoRA on INT8 (`:fold`)** | `--lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0` | 0 ms runtime cost (`--lora none` clears preset) |
 | **Ref-Only CodecOPSD LoRA** | `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref --ref-tokens codec` | Prunes reference tokens (18.9 s DiT on 4090) |
@@ -278,32 +274,24 @@ tela render --sampler euler --cfg 3.0 --lora none \
 
 ### Server (`tela serve`)
 
-Keep DiT weights, codecs, and the Qwen3-VL `<Picture 1..N>` KV prefix cache warm across requests (**0 MiB VRAM drift** over 10 renders; `POST /free` reclaims **12.69 GiB** on demand and restores in 473 ms). Requests execute serially on the bound GPU and return synchronous JSON on completion.
+Keep DiT weights, codecs, and the Qwen3-VL `<Picture 1..N>` KV prefix cache warm across requests (**0 MiB VRAM drift** over 10 renders; `POST /free` reclaims **12.69 GiB** on demand and restores in 473 ms). Requests execute serially on the bound GPU and return synchronous JSON.
 
 ```bash
-# Start persistent HTTP/JSON daemon
 tela serve \
   --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors \
   --quant dit=w4a8 --quant vae-dec=int8 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --listen 127.0.0.1:8765
 
-# 1. Readiness & live VRAM
 curl -s http://127.0.0.1:8765/health
 # -> {"ok":true,"device":0,"gpu":"NVIDIA GeForce RTX 4090","vram_used_mib":12185,"vram_total_mib":24564,"resident_blocks":50}
 
-# 2. Submit synchronous render job
 curl -s -X POST http://127.0.0.1:8765/render -H "Content-Type: application/json" -d '{
   "refs": ["/abs/sheet.png:0.92mp", "/abs/guide.mp4"],
-  "prompt": "@/abs/prompt.txt",
-  "size": "0.92mp",
-  "seed": -1,
-  "audio": "forced",
-  "out": "/abs/out.mp4"
+  "prompt": "@/abs/prompt.txt", "size": "0.92mp", "seed": -1, "audio": "forced", "out": "/abs/out.mp4"
 }'
 # -> {"ok":true,"out":"/abs/out.mp4","frames":73,"width":736,"height":1312,"encode_ms":1820,"dit_ms":33560,"decode_ms":2730,"total_ms":38940}
 
-# 3. Evict weights & codecs to reclaim ~13 GiB VRAM without stopping the server
 curl -s -X POST http://127.0.0.1:8765/free
 # -> {"ok":true,"freed_mib":12994}
 ```
@@ -367,25 +355,25 @@ Everything engineered from scratch in C++20/CUDA inside `tela`:
 - **Fused QKV→Attention HBM Elision & DualSwiGLU:** Eliminates intermediate global-memory round-trips across all 50 DiT blocks.
 
 ### 3. Attention & Token Pruning
-- **Spark-H3 Block-Sparse Attention (`2d/20%`):** `<48 KB` SMEM `reblock`, pinned-host `ReblockCache` prefetch, and Stage-2 Online Softmax PV-Skip for multi-frame video; automatically routes `--frames 1` stills to full dense FlashAttention (`MSE = 0.0`, 168 dB parity).
+- **Spark-H3 Block-Sparse Attention (`2d/20%`):** `<48 KB` SMEM `reblock`, pinned-host `ReblockCache` prefetch, and Stage-2 Online Softmax PV-Skip for multi-frame video; auto-gates dense below `min_rows = 12,288` (`1.5–8 MP` stills lossless dense by default; `--spark-min-rows 0` saves −11.2% DiT at 8 MP).
 - **SageAttention FP8 (`sm_89`) & Tile-Median INT8 (`sm_86`):** Full-rate `mma.m16n8k32.f16.e4m3` P·V on Ada and tile-median-centered INT8 P·V on Ampere.
 - **Opt-In Reference-Token Pruning (`--ref-tokens`, `--ref-mask`):** H.264 motion-vector & residual **CodecOPSD** (`--ref-tokens codec[:drop]`), training-free 3-tier **PCRG** (`--ref-tokens pcrg[:drop[:sigma]]`), and arbitrary foreground keep masks (`--ref-mask`).
 - **Opt-In Step Caching (`--step-cache`):** Supports `reuse` (LCM-safe reference-row KV reuse), `tea`, and `taylor` (all off by default so benchmarks never cheat).
 
 ### 4. Video VAE, Audio VAE & Decoder-Free `pi-H3`
-- **TileShare ViT3D Video VAE Decoder (`k=6`):** Resident 1.22 GB W4A4/INT8 ViT3D decoder with spatial tile token sharing — **1.41× faster** (1.29 s 4090 / 3.27 s 3090 for 73 f 0.92 MP), −334 MiB scratch, 41.7–42.5 dB PSNR; switchable `--quant vae-dec=int8` for zero-grid 2–4 MP photography and clean FL2VA T2V.
-- **Native Stanford `pi-H3` `SolH3DWDHead` (`--sampler piflow --dwd-adapter`):** 8-block `NonCausalViT3DDecoder` (612.9 MiB INT8 ConvRot, **51.72 dB PSNR** vs PyTorch) bypassing the 2.4B Video VAE Decoder completely (6.87 s 2-step / 10.18 s 4-step on 4090).
+- **TileShare ViT3D Video VAE Decoder (`k=6`):** Resident 1.22 GB W4A4/INT8 ViT3D decoder matching Reference PyTorch FP16 to **53.4–58.8 dB PSNR** under `--quant vae-dec=int8`, and **1.41× faster** (`1.29 s` 4090 / `3.27 s` 3090 for 73 f 0.92 MP) under `vae-dec=int4` with TileShare.
+- **Native Stanford `pi-H3` `SolH3DWDHead` (`--sampler piflow --dwd-adapter`):** 8-block `NonCausalViT3DDecoder` (612.9 MiB INT8 ConvRot, **51.72 dB PSNR** vs PyTorch) bypassing the 2.4B Video VAE Decoder completely (6.75 s 2-step / 10.26 s 4-step GPU on 4090).
 - **Chunked BigVGAN Stereo Audio VAE:** Supports `--audio forced` (pin guide soundtrack), `--audio generate` (joint DiT + BigVGAN 32 kHz stereo AAC), `--audio <path>`, or `--audio none`.
 
 ### 5. Memory, Streaming & Long-Video Architecture
-- **2 MiB Hugepage Async Double-Buffered `Ring` Streaming:** Streams DiT blocks (`0/50` to `50/50` resident) and 32B Qwen3-VL weights over PCIe (26.9 GB/s 4090 / 24.0 GB/s 3090), offloads `token_refiner`, and micro-batches VAE decode to fit inside **6 GB VRAM** (5.44 GiB peak, +0.0–0.6% DiT overhead, `R=0/50` floor at 3.61 GiB).
-- **MultiDiffusion Flat-VRAM Long Video (`--window-frames`, `--window-overlap`, `--window-rope`):** Pyramid-blended overlapping temporal windows on MiniMax-H3's `5k+2` latent grid for 60 s+ clips at O(1) VRAM (−0.01% delta) and 1.001× linear scaling.
+- **2 MiB Hugepage Async Double-Buffered `Ring` Streaming:** Streams DiT blocks (`0/50` to `50/50` resident) and 32B Qwen3-VL weights over PCIe (26.9 GB/s 4090 / 24.0 GB/s 3090), offloads `token_refiner`, and micro-batches VAE decode to fit inside **6 GB VRAM** (5.44–5.56 GiB net peak, +0.0–0.6% DiT overhead, `R=0/50` floor at 3.61 GiB).
+- **MultiDiffusion Flat-VRAM Long Video (`--window-frames`, `--window-overlap`, `--window-rope`):** Pyramid-blended overlapping temporal windows on MiniMax-H3's `5k+2` latent grid for 10 s–60 s+ clips at O(1) VRAM (−0.01% delta) and 1.001× linear scaling.
 - **Qwen3-VL 32B Sheet KV Prefix Cache & Async Codec Overlap:** Automatically caches `<Picture 1..N>` vision+text KV prefixes across prompts/renders (0.0 ms sheet re-encode) and overlaps Video VAE encode asynchronously with Qwen decoding.
 - **Virtual Memory Management (`cudaMallocAsync` / VMM Heap) & `POST /free`:** Zero fragmentation, 0 MiB drift across 10 consecutive renders, and 12.69 GiB instant VRAM eviction with 473 ms restore.
 
 ### 6. Modalities, Samplers, CLI UX & Cross-Platform Engineering
-- **All Modalities in One Binary:** Ref2VA, Multi-Ref (`<Picture 1..N>` + `<Video 1>`), I2V, FL2VA T2V + Audio, 1.5–4 MP Zero-Shot Ref-to-Image, T2I, and `pi-H3` DWD; supports `lcm`, `euler` + `--cfg` + `--prompt-neg` + dual-clock `--option shift=V/A`, and `piflow` samplers with arbitrary `--knots`.
-- **Ergonomic CLI, Live HUD & Kitty Graphics Sharp Preview:** Live 24-bit TrueColor half-block terminal denoising preview (`--preview auto|on|off`, `NO_COLOR` 7-bit fallback) that snaps instantaneously on decode completion from the in-memory RGB buffer into a **razor-sharp inline photo** (max 256 px long edge, ~145 KB payload, `<3 ms` CPU, 0 disk reads) via zero-dependency **Kitty Graphics Protocol** (`a=T,f=24`, auto-detected in Ghostty / Kitty / WezTerm / Konsole, override via `TELA_PREVIEW_PROTO=kitty|ansi`); optional `-o` auto-naming into `$TELA_OUTPUT_DIR`, `--seed -1` cryptographic RNG, `tela doctor [--json]`, 77 ms clean `SIGINT` exit restoring terminal cursor.
+- **All Modalities in One Binary:** Ref2VA, Multi-Ref (`<Picture 1..N>` + `<Video 1>`), I2V, FL2VA T2V + Audio, 1.5–8.09 MP Zero-Shot Ref-to-Image, T2I, and `pi-H3` DWD; supports `lcm`, `euler` + `--cfg` + `--prompt-neg` + dual-clock `--option shift=V/A`, and `piflow` samplers with arbitrary `--knots`.
+- **Live HUD, Looping Video Mini-GIF & Kitty Graphics Sharp Preview:** Live 24-bit TrueColor half-block terminal denoising preview (animating 5–8 video keyframes at 4.5 fps during video renders!) that snaps instantaneously on decode completion from the in-memory RGB buffer into a **razor-sharp inline photo** (max 256 px long edge, ~145 KB payload, `<3 ms` CPU, 0 disk reads) via zero-dependency **Kitty Graphics Protocol** (`a=T,f=24`, auto-detected in Ghostty / Kitty / WezTerm / Konsole, override via `TELA_PREVIEW_PROTO=kitty|ansi`, `NO_COLOR` 7-bit fallback); optional `-o` auto-naming into `$TELA_OUTPUT_DIR`, `--seed -1` cryptographic RNG, `tela doctor [--json]`, 77 ms clean `SIGINT` exit.
 - **Portable Linux + Windows C++20 & Clean C ABIs:** Zero-dependency `core/os` layer, 14-symbol `libh3` / `libtela` ABI v2 + 8-symbol standalone `libtela_w4a4.so` / `tela_w4a4.dll` (`-fvisibility=hidden`, version-scripted, `$ORIGIN` RPATH), GitHub Actions fatbin CI (`sm_86;89;120`).
 - **Verification Gates:** 27/27 CTest PASS under ASan+UBSan+LSan (0 leaks), `compute-sanitizer` (`memcheck` + `racecheck`) 0 errors / 0 hazards, 0 compiler warnings (`g++-13`, `g++-15`, MSVC 2022), 7/7 dual-GPU `h3-validate` PASS.
 
@@ -412,8 +400,8 @@ Everything engineered from scratch in C++20/CUDA inside `tela`:
 | `--prompt <text\|@file>` | required | Positive prompt string or `@path/to/prompt.txt` |
 | `--prompt-neg <text\|@file>` | empty | Negative prompt (used when `--cfg > 1.0`) |
 | `-o <path>` | auto in `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |
-| `--size <WxH\|Xmp>` | `0.92mp` | Output resolution (e.g. `1280x704`, `1728x2368`, `0.92mp`) |
-| `--frames <N>` | auto (`1` for image ext, guide len for video) | Frame count (`1` for stills, `17k+5` e.g. `73`, `124`, `209` for video) |
+| `--size <WxH\|Xmp>` | `0.92mp` | Output resolution (e.g. `1280x704`, `1728x2368`, `2432x3328`, `0.92mp`) |
+| `--frames <N>` | auto (`1` for image ext, guide len for video) | Frame count (`1` for stills, `17k+5` e.g. `73`, `124`, `209`, `243` for video) |
 | `--seed <N>` | `0` | Deterministic RNG seed (`-1` for cryptographic random seed) |
 | `--sampler <name>` | `lcm` | `lcm`, `euler`, or `piflow` |
 | `--knots <csv>` | Pika 6-step ladder | Comma-separated sigma schedule ending in `0.0` |
@@ -423,7 +411,7 @@ Everything engineered from scratch in C++20/CUDA inside `tela`:
 | `--quant <part>=<type>` | `dit=int4, vae-dec=int4, vae-enc=int8, text=int8` | Repeatable: `dit=bf16\|int8\|int4\|w4a8`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int4\|int8`, `text=int8\|int4` |
 | `--lora <spec>` | preset default | Repeatable: `file[:strength[:fold\|branch\|ref]]`; pass `--lora none` first to clear preset |
 | `--audio <mode\|path>` | `forced` (if guide) / `generate` | `forced`, `generate`, `none`, or path to external audio file |
-| `--spark <on\|off>` | `on` (auto-dense on `--frames 1`) | Toggle Spark-H3 `2d/20%` block-sparse attention |
+| `--spark <on\|off>` | `on` (`min_rows = 12288`) | Toggle Spark-H3 `2d/20%` block-sparse attention (`--spark-min-rows 0` forces on stills) |
 | `--ref-tokens <spec>` | `full` | `full`, `codec[:drop]`, or `pcrg[:drop[:sigma]]` reference-token pruning |
 | `--ref-mask <path>` | off | Optional foreground keep-mask video/image for reference pruning |
 | `--step-cache <mode>` | `off` | Opt-in step caching: `off`, `reuse`, `tea`, or `taylor` |
@@ -460,7 +448,7 @@ Every paper, algorithm, model, and open-source reference implemented or used in 
 | **FlashAttention-2** | [`arXiv:2307.08691`](https://arxiv.org/abs/2307.08691) | `<48 KB` SMEM online-softmax tiled dense attention and Spark-H3 block-sparse Stage-2 PV-Skip |
 | **TileShare** | [`arXiv:2610.32233`](https://arxiv.org/abs/2610.32233) | `k=6` spatial tile token sharing inside the resident ViT3D Video VAE Decoder (1.41× speedup, −334 MiB scratch) |
 | **Decoding Without a Decoder (`pi-H3`)** | [`arXiv:2611.22287`](https://arxiv.org/abs/2611.22287) · [Lakonik/ComfyUI-piFlow](https://github.com/Lakonik/ComfyUI-piFlow) | Native C++/CUDA 8-block `SolH3DWDHead` (51.72 dB vs PyTorch) + `piflow` schedule bypassing the 2.4B Video VAE |
-| **MultiDiffusion** | [`arXiv:2302.08113`](https://arxiv.org/abs/2302.08113) | Overlapping temporal context windows with pyramid blending for 60 s+ constant-VRAM video |
+| **MultiDiffusion** | [`arXiv:2302.08113`](https://arxiv.org/abs/2302.08113) | Overlapping temporal context windows with pyramid blending for 10 s–60 s+ constant-VRAM video |
 | **LCM & Rectified Flow / FlowMatch** | [`arXiv:2310.04378`](https://arxiv.org/abs/2310.04378) · [`arXiv:2209.03003`](https://arxiv.org/abs/2209.03003) | Distilled 6/8-step LCM sampler, 25-step FlowMatch Euler + CFG, dual-clock shifted sigma schedules |
 | **Qwen3-VL 32B** | [Qwen / Qwen3-VL](https://huggingface.co/Qwen) | Bare-metal C++/CUDA streaming multimodal text/vision encoder with `<Picture 1..N>` KV prefix cache |
 | **BigVGAN** | [`arXiv:2206.04658`](https://arxiv.org/abs/2206.04658) | Chunked native C++/CUDA audio neural vocoder (32 kHz stereo AAC output) |
