@@ -378,6 +378,10 @@ inline RenderJob parse_render_json(std::string_view json_body) {
     if (!j["dwd_adapter"].is_string()) throw std::runtime_error("'dwd_adapter' must be a path string");
     if (const std::string p = j["dwd_adapter"].get<std::string>(); !p.empty()) job.options.push_back("dwd_adapter=" + p);
   }
+  if (j.contains("image_vae") && !j["image_vae"].is_null()) {
+    if (!j["image_vae"].is_string()) throw std::runtime_error("'image_vae' must be \"auto\", \"off\", or a path string");
+    if (const std::string p = j["image_vae"].get<std::string>(); !p.empty()) job.options.push_back("image_vae=" + p);
+  }
   if (j.contains("size") && !j["size"].is_null()) {
     if (!j["size"].is_string()) throw std::runtime_error("'size' must be a string (e.g. \"0.92mp\" or \"736x1312\")");
     job.size = j["size"].get<std::string>();

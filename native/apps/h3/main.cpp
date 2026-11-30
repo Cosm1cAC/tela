@@ -46,7 +46,7 @@ struct QuantizeCli {
 
 std::string usage_text() {
   return
-      "usage: tela render [--ref <path>[:<size>] ...] --prompt <text|@file> [--prompt-neg <text|@file>] [--cfg <float>] [--sampler <lcm|euler|piflow>] [--size <0.92mp|WxH>] [--audio forced|generate|none] [--lora none|file[:s[:fold|branch|ref]]] [--ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]]] [--ref-mask <path>] [--dwd-adapter <path>] [--frames n] [--seed n|-1] [-o out.mp4|out.png|folder/] [--quant <part>=<type> ...] [--key value ...]\n"
+      "usage: tela render [--ref <path>[:<size>] ...] --prompt <text|@file> [--prompt-neg <text|@file>] [--cfg <float>] [--sampler <lcm|euler|piflow>] [--size <0.92mp|WxH>] [--audio forced|generate|none] [--lora none|file[:s[:fold|branch|ref]]] [--ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]]] [--ref-mask <path>] [--dwd-adapter <path>] [--image-vae auto|off|path] [--frames n] [--seed n|-1] [-o out.mp4|out.png|folder/] [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--key value ...]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"

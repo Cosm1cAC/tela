@@ -17,6 +17,8 @@ namespace h3::engine {
 
 inline constexpr std::string_view vae_fp16_file = "minimax_h3_video_vae_fp16.safetensors";
 inline constexpr std::string_view vae_int8_file = "minimax_h3_video_vae_int8_convrot.safetensors";
+inline constexpr std::string_view ostris_image_vae_file = "ostris_h3_image_vae_fp16.safetensors";
+inline constexpr std::string_view minimax_image_vae_file = "minimax_h3_image_vae_fp16.safetensors";
 
 enum class PreviewMode : std::uint8_t { auto_, on, off };
 
@@ -26,6 +28,7 @@ struct Options {
   std::filesystem::path text_encoder = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors";  // relative -> models/text_encoders
   std::filesystem::path video_vae = vae_fp16_file;          // relative -> models/vae
   std::filesystem::path video_vae_decode = vae_int8_file;   // relative -> models/vae
+  std::filesystem::path image_vae = "auto";                 // auto (ostris -> minimax in models/vae), off/none, or file (stills only)
   std::filesystem::path audio_vae = "minimax_h3_audio_vae_fp32.safetensors";               // relative -> models/vae
   std::filesystem::path tokenizer;     // empty = auto-discover native/assets/qwen2-tokenizer
   std::filesystem::path w4a4_weights;  // optional pre-calibrated h3_svdquant_w4a4_v1 .safetensors override
@@ -58,6 +61,9 @@ std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir =
 
 // Auto-discover a MiniMax-H3 checkpoint in models_dir/diffusion_models (prefers self-contained W4A4 over INT8/BF16).
 std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir);
+
+// Auto-discover a 2D MiniMaxH3ImageVAE checkpoint in models_dir/vae (prefers Ostris over official MiniMax).
+std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir);
 
 // [Agent] parse() owns checkpoint, models, codec paths, lora, device, encode_cache (alias: cache), quant=<part>=<type>,
 // ref_tokens=full|codec[:drop]|pcrg[:drop[:sigma]], cfg, prompt_neg, sampler, the overrides, pack's keys (knots, shift,

@@ -140,6 +140,7 @@ std::string render_line(const RenderLine& r) {
                                        r.name, r.output_s, r.megapixels, r.total_s, stages);
   if (r.joules) line += std::format(" \xc2\xb7 {:.1f} kJ", *r.joules / 1000);
   if (!is_still) line += std::format(" \xc2\xb7 {:.1f} s per output second", r.total_s / r.output_s);
+  if (!r.vae.empty()) line += std::format(" \xc2\xb7 vae {}", r.vae);
   return line;
 }
 

@@ -271,7 +271,12 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
   else if (key == "text_encoder" || key == "text-encoder") set_path(options.text_encoder, key, value);
   else if (key == "video_vae" || key == "video-vae") set_path(options.video_vae, key, value);
   else if (key == "video_vae_decode" || key == "video-vae-decode") { set_path(options.video_vae_decode, key, value); options.is_vae_decode_int4 = false; }
-  else if (key == "audio_vae" || key == "audio-vae") set_path(options.audio_vae, key, value);
+  else if (key == "image_vae" || key == "image-vae") {
+    const std::string low = lower(value);
+    if (low == "off" || low == "none" || low == "0" || low == "false") options.image_vae.clear();
+    else if (low.empty() || low == "auto") options.image_vae = "auto";
+    else set_path(options.image_vae, key, value);
+  } else if (key == "audio_vae" || key == "audio-vae") set_path(options.audio_vae, key, value);
   else if (key == "tokenizer") set_path(options.tokenizer, key, value);
   else if (key == "w4a4_weights" || key == "w4a4-weights") set_path(options.w4a4_weights, key, value);
   else if (key == "lora") apply_lora(options, key, value, state);
@@ -409,6 +414,18 @@ std::filesystem::path find_default_checkpoint(const std::filesystem::path& model
   std::sort(others.begin(), others.end());
   if (!w4a4.empty()) return w4a4.front();
   if (!others.empty()) return others.front();
+  return {};
+}
+
+std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir) {
+  namespace fs = std::filesystem;
+  if (models_dir.empty()) return {};
+  const fs::path dir = models_dir / "vae";
+  std::error_code ec;
+  for (const std::string_view name : {ostris_image_vae_file, minimax_image_vae_file}) {
+    const fs::path cand = dir / name;
+    if (fs::is_regular_file(cand, ec)) return cand;
+  }
   return {};
 }
 

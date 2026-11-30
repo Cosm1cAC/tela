@@ -88,6 +88,11 @@ Options resolved(Options options) {
   options.text_encoder = resolve(options.text_encoder, options.models, "text_encoders");
   options.video_vae = resolve(options.video_vae, options.models, "vae");
   options.video_vae_decode = resolve(options.video_vae_decode, options.models, "vae");
+  if (options.image_vae == "auto") {
+    options.image_vae = find_default_image_vae(options.models);
+  } else if (!options.image_vae.empty() && !fs::exists(options.image_vae)) {
+    options.image_vae = resolve(options.image_vae, options.models, "vae");
+  }
   options.audio_vae = resolve(options.audio_vae, options.models, "vae");
   if (!options.tokenizer.empty()) options.tokenizer = resolve(options.tokenizer, options.models, "text_encoders");
   if (!options.w4a4_weights.empty() && !fs::exists(options.w4a4_weights))
@@ -200,7 +205,7 @@ bool same(const std::vector<lora::File>& a, const std::vector<lora::File>& b) {
 
 bool same_codecs(const Options& a, const Options& b) {
   return a.text_encoder == b.text_encoder && a.video_vae == b.video_vae && a.video_vae_decode == b.video_vae_decode &&
-         a.audio_vae == b.audio_vae && a.tokenizer == b.tokenizer && a.is_vae_encode_int8 == b.is_vae_encode_int8 &&
+         a.image_vae == b.image_vae && a.audio_vae == b.audio_vae && a.tokenizer == b.tokenizer && a.is_vae_encode_int8 == b.is_vae_encode_int8 &&
          a.is_vae_decode_int4 == b.is_vae_decode_int4 && a.is_text_int4 == b.is_text_int4 &&
          a.vram_budget == b.vram_budget;
 }
@@ -237,8 +242,8 @@ void check_file(const fs::path& file, const char* what) {
 
 std::string identity_of(const Options& options) {
   std::string id = options.checkpoint.string() + "|" + options.models.string() + "|" + options.text_encoder.string() + "|" +
-                   options.video_vae.string() + "|" + options.video_vae_decode.string() + "|" + options.audio_vae.string() + "|" +
-                   options.tokenizer.string();
+                   options.video_vae.string() + "|" + options.video_vae_decode.string() + "|" + options.image_vae.string() + "|" +
+                   options.audio_vae.string() + "|" + options.tokenizer.string();
   if (options.is_vae_encode_int8) id += "|vae_enc_int8=1";
   if (options.is_vae_decode_int4) id += "|vae_dec_int4=1";
   if (options.is_text_int4) id += "|text_int4=1";
@@ -258,6 +263,7 @@ Codecs& ensure_codecs(h3_engine& e) {
         .text_encoder = e.options.text_encoder,
         .video_vae = e.options.video_vae,
         .video_vae_decode = e.options.video_vae_decode,
+        .image_vae = e.options.image_vae,
         .audio_vae = e.options.audio_vae,
         .tokenizer = e.options.tokenizer,
         .models = e.options.models,
@@ -918,7 +924,7 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
                   .megapixels = double(request.video_h) * 16 * request.video_w * 16 / (1024.0 * 1024.0),
                   .total_s = total_ms / 1000,
                   .dit_s = dit_ms / 1000, .encode_s = {}, .decode_s = {}, .joules = {}, .frames = frames};
-  if (!in.request) line.encode_s = out.encode_ms / 1000, line.decode_s = out.decode_ms / 1000;
+  if (!in.request) line.encode_s = out.encode_ms / 1000, line.decode_s = out.decode_ms / 1000, line.vae = e.decoded.vae_label;
   write_text(render_line(line));
 }
 

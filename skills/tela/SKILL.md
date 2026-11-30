@@ -71,6 +71,14 @@ For ComfyUI users who only want the 11.77 GB quantized DiT inside ComfyUI withou
 - On base INT8/BF16 checkpoints: `:fold` (default) folds LoRAs into weights at `0 ms` runtime cost, or bake once with `tela quantize`.
 - Optional skin-detail LoRA: if using `MMH3-RealismSlider-V1.safetensors`, keep strength at **`:1.0`** (never `:2.0`, which collapses skin texture).
 
+### Choosing `--image-vae` (Stills Only · `--frames 1`)
+
+Both **`ostris_h3_image_vae_fp16.safetensors`** and **`minimax_h3_image_vae_fp16.safetensors`** (`1.11 GB` FP16, 24-layer 1024-dim 2D ViT) are **100% bit-for-bit latent-compatible** (`0 / 118` encoder diffs) with MiniMax-H3 Video DiT for single-frame stills (`--frames 1`), running in **native lossless FP16** (`60.05–61.74 dB` vs PyTorch FP16; `0.38 s` at 8.09 MP, `0.73 s` at 16.15 MP on 4090 — **`8.2–8.7×` faster** than 3D Video VAE and **`−68%` 16 px grid** with Ostris!):
+
+- **`--image-vae auto` (default):** Automatically picks `$H3_MODELS/vae/ostris_h3_image_vae_fp16.safetensors` → `minimax_h3_image_vae_fp16.safetensors` **only when `--frames 1`**, falling back silently to the 3D Video VAE if absent.
+- **`--image-vae minimax_h3_image_vae_fp16.safetensors`** (max sharpness) or **`ostris_h3_image_vae_fp16.safetensors`** (lowest 16 px grid) or **`--image-vae off`** (force 3D Video VAE).
+- **STRICTLY STILLS-ONLY — NEVER USED FOR VIDEO (`--frames > 1`):** H3 video latents alternate keyframes every 5th slot with compressed temporal inter-frames that only the 3D `ViT3DDecoder` can expand. `tela` enforces this automatically and logs the exact loaded VAE (`decode image_vae: <file> (MiniMaxH3ImageVAE 24L 1024d 2D)` vs `decode video_vae: ...`).
+
 ### Choosing `--vram-budget`
 
 | Free VRAM | Flag | Behavior |
@@ -159,14 +167,14 @@ tela render \
   -o /abs/pih3_4step.mp4
 ```
 
-### 6. Native `4 MP / 8.09 MP / 16.15 MP` Photography (Undistilled 25-Step Base Euler · Zero Upscaler)
+### 6. Native `4 MP / 8.09 MP / 16.15 MP` Photography (Undistilled 25-Step Base Euler · `--image-vae auto` · Zero Upscaler)
 
-Image extensions (`.png`, `.jpg`, `.webp`) auto-set `--frames 1 --audio none`. Omit `--ref` for pure T2I, or pass `--ref face.png:640x768` for zero-shot identity lock (`1728x2368` = 4 MP in `15.1 s`, `2432x3328` = 8.09 MP in `33.6 s`, `3456x4672` = 16.15 MP in `61.6 s` with Spark auto-ON on RTX 4090):
+Image extensions (`.png`, `.jpg`, `.webp`) auto-set `--frames 1 --audio none` and automatically use `MiniMaxH3ImageVAE` FP16 if present in `$H3_MODELS/vae/`. Omit `--ref` for pure T2I, or pass `--ref face.png:640x768` for zero-shot identity lock (`1728x2368` = 4 MP in `15.1 s`, `2432x3328` = 8.09 MP in `29.6 s` with `0.38 s` decode, `3456x4672` = 16.15 MP in `54.8 s` with `0.73 s` decode & Spark auto-ON on RTX 4090):
 
 ```bash
 tela render \
   --checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
-  --quant dit=int8 --quant vae-dec=int8 --lora none --sampler euler --cfg 1.0 \
+  --quant dit=int8 --image-vae auto --lora none --sampler euler --cfg 1.0 \
   --knots 1.0,0.986,0.972,0.957,0.940,0.923,0.905,0.885,0.864,0.842,0.818,0.792,0.765,0.735,0.702,0.667,0.628,0.585,0.538,0.486,0.429,0.364,0.290,0.207,0.111,0.0 \
   --ref /abs/face.png:640x768 --size 2432x3328 --seed -1 \
   --prompt "Candid 35mm direct-flash portrait of the woman from <Picture 1> at a Milanese sidewalk cafe." \
@@ -256,7 +264,7 @@ curl -fsS -X POST http://127.0.0.1:8765/render \
 curl -fsS -X POST http://127.0.0.1:8765/free
 ```
 
-Optional JSON fields: `dwd_adapter`, `steps`, `width`, `height`, `frames`, `ref_mask`, `window_frames`, `window_overlap`, `window_rope` (`"local"` | `"global"`), and `options` (`["quant=dit=int4", "spark=on"]`).
+Optional JSON fields: `image_vae` (`"auto"` | `"off"` | path, stills only), `dwd_adapter`, `steps`, `width`, `height`, `frames`, `ref_mask`, `window_frames`, `window_overlap`, `window_rope` (`"local"` | `"global"`), and `options` (`["quant=dit=int4", "spark=on"]`).
 
 ---
 

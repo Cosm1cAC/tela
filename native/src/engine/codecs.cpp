@@ -7,6 +7,7 @@
 #include "core/os.h"
 #include "models/text/encoder.h"
 #include "models/vae/audio/audio_vae.h"
+#include "models/vae/video/image_vae.h"
 #include "models/vae/video/vae.h"
 
 #include <algorithm>
@@ -142,6 +143,7 @@ struct Codecs::Impl {
   std::unique_ptr<text_encoder::Encoder, text_encoder::Close> text;
   mutable std::unique_ptr<vae::Encoder> video_enc;
   mutable std::unique_ptr<vae::Decoder> video_dec;
+  mutable std::unique_ptr<vae::ImageDecoder> image_dec;
   std::unique_ptr<audio_vae::HostModel> audio;
   mutable std::unique_ptr<audio_vae::DecoderHostModel> audio_dec;  // lazily loaded on first --audio generate render
 
@@ -229,6 +231,11 @@ struct Codecs::Impl {
     return *video_enc;
   }
 
+  bool use_image_vae(int video_t) const {
+    // STRICT RULE: 2D MiniMaxH3ImageVAE is strictly for single-frame stills (frames == 1), never video.
+    return video_t == 1 && !paths.image_vae.empty();
+  }
+
   vae::Decoder& ensure_video_dec() const {
     {
       std::lock_guard<std::mutex> lock(state_mu);
@@ -237,9 +244,26 @@ struct Codecs::Impl {
     auto loaded = std::make_unique<vae::Decoder>(
         paths.video_vae_decode, paths.is_vae_decode_int4 ? vae::DecodePrecision::int4 : vae::DecodePrecision::int8);
     loaded->set_vram_budget(vram_budget);
+    log("video_vae", std::format("loaded ViT3DDecoder file={} prec={}",
+                                 paths.video_vae_decode.filename().string(),
+                                 paths.is_vae_decode_int4 ? "w4a4" : "int8"));
     std::lock_guard<std::mutex> lock(state_mu);
     if (!video_dec) video_dec = std::move(loaded);
     return *video_dec;
+  }
+
+  vae::ImageDecoder& ensure_image_dec() const {
+    {
+      std::lock_guard<std::mutex> lock(state_mu);
+      if (image_dec) return *image_dec;
+    }
+    auto loaded = std::make_unique<vae::ImageDecoder>(paths.image_vae);
+    loaded->set_vram_budget(vram_budget);
+    log("image_vae", std::format("loaded MiniMaxH3ImageVAE file={} layers={} dim={} heads=16",
+                                 paths.image_vae.filename().string(), loaded->num_layers(), loaded->dim()));
+    std::lock_guard<std::mutex> lock(state_mu);
+    if (!image_dec) image_dec = std::move(loaded);
+    return *image_dec;
   }
 
   audio_vae::HostModel& ensure_audio() {
@@ -273,6 +297,7 @@ struct Codecs::Impl {
       if (text) text_encoder::set_vram_budget(*text, vram_budget);
       if (video_enc) video_enc->set_vram_budget(vram_budget);
       if (video_dec) video_dec->set_vram_budget(vram_budget);
+      if (image_dec) image_dec->set_vram_budget(vram_budget);
     }
     if (should_keep_resident()) {
       preload_all();
@@ -280,6 +305,7 @@ struct Codecs::Impl {
       std::lock_guard<std::mutex> lock(state_mu);
       text.reset();
       video_enc.reset();
+      image_dec.reset();
       audio.reset();
     }
   }
@@ -322,6 +348,7 @@ Codecs::Codecs(const CodecPaths& paths) {
   check_codec_file(paths.text_encoder, "text encoder");
   check_codec_file(paths.video_vae, "video VAE encoder");
   check_codec_file(paths.video_vae_decode, "video VAE decoder");
+  if (!paths.image_vae.empty()) check_codec_file(paths.image_vae, "image VAE");
   check_codec_file(paths.audio_vae, "audio VAE");
   impl_ = std::make_unique<Impl>(paths);
   std::lock_guard<std::mutex> lock(g_codecs_mu);
@@ -543,7 +570,9 @@ std::size_t Codecs::guide_scratch_bytes(const Geometry& g) const {
 
 std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode) const {
   if (!impl_->should_keep_resident()) { std::lock_guard<std::mutex> lock(impl_->state_mu); impl_->video_enc.reset(); }
-  std::size_t need = impl_->ensure_video_dec().scratch_bytes(t, h, w);
+  std::size_t need = impl_->use_image_vae(t)
+                         ? impl_->ensure_image_dec().scratch_bytes(h, w)
+                         : impl_->ensure_video_dec().scratch_bytes(t, h, w);
   if (audio_mode == AudioMode::generate && audio_t > 0)
     need = std::max(need, audio_vae::decode_scratch_bytes(impl_->ensure_audio_dec(), audio_t));
   return need;
@@ -558,12 +587,29 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
     out.width = result.dwd_width;
     out.height = result.dwd_height;
     out.frames = result.dwd_frames;
+    out.vae_label = "SolH3DWDHead";
+    log("decode", "dwd_head: SolH3DWDHead");
+  } else if (impl_->use_image_vae(request.video_t)) {
+    vae::ImageDecoder& dec_img = impl_->ensure_image_dec();
+    const std::string fname = impl_->paths.image_vae.filename().string();
+    log("decode", std::format("image_vae: {} (MiniMaxH3ImageVAE {}L {}d 2D)", fname, dec_img.num_layers(), dec_img.dim()));
+    ensure_arena(arena, dec_img.scratch_bytes(request.video_h, request.video_w));
+    out.frame_count = 1;
+    out.width = request.video_w * 16;
+    out.height = request.video_h * 16;
+    out.vae_label = std::format("{} (MiniMaxH3ImageVAE {}L {}d 2D)", fname, dec_img.num_layers(), dec_img.dim());
+    out.frames = dec_img.decode(result.video.data(), request.video_h, request.video_w,
+                                arena.at(0), arena.capacity(), stream);
   } else {
     vae::Decoder& dec_vid = impl_->ensure_video_dec();
+    const std::string fname = impl_->paths.video_vae_decode.filename().string();
+    const char* prec = impl_->paths.is_vae_decode_int4 ? "w4a4" : "int8";
+    log("decode", std::format("video_vae: {} (ViT3DDecoder {})", fname, prec));
     ensure_arena(arena, dec_vid.scratch_bytes(request.video_t, request.video_h, request.video_w));
     out.frame_count = vae::Decoder::output_frames(request.video_t);
     out.width = request.video_w * 16;
     out.height = request.video_h * 16;
+    out.vae_label = std::format("{} (ViT3DDecoder {})", fname, prec);
     out.frames = dec_vid.decode(result.video.data(), request.video_t, request.video_h, request.video_w,
                                 arena.at(0), arena.capacity(), stream);
   }

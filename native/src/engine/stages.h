@@ -106,6 +106,7 @@ struct Decoded {
   int frame_count = 0, width = 0, height = 0;
   std::vector<float> audio;          // PCM stereo
   int audio_rate = 0;
+  std::string vae_label;             // exact VAE file/arch used for pixel decoding
 };
 
 // Resolved weight/asset paths for the standalone encode/decode codecs.
@@ -113,6 +114,7 @@ struct CodecPaths {
   std::filesystem::path text_encoder;
   std::filesystem::path video_vae;
   std::filesystem::path video_vae_decode;
+  std::filesystem::path image_vae;   // optional 2D MiniMaxH3ImageVAE (strictly stills: frames == 1)
   std::filesystem::path audio_vae;
   std::filesystem::path tokenizer;  // empty = auto-discover qwen2-tokenizer
   std::filesystem::path models;     // fallback search root for qwen2-tokenizer

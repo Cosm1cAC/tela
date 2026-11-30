@@ -36,6 +36,7 @@ struct RenderLine {
   std::optional<double> encode_s, decode_s;  // unset when the stage did not run
   std::optional<double> joules;
   int frames = 0;                     // optional frame count (1 => still image formatting)
+  std::string vae;                    // optional decoded VAE label
 };
 
 // Colour only when the stream is a terminal and NO_COLOR is unset.

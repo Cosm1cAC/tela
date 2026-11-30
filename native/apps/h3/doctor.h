@@ -56,6 +56,8 @@ struct DoctorReport {
   bool has_text_encoder = false;
   bool has_video_vae_enc = false;
   bool has_video_vae_dec = false;
+  std::string video_vae_dec_file;
+  std::string image_vae_file;
   bool has_audio_vae = false;
 
   std::filesystem::path preset_path;
@@ -196,6 +198,9 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
     r.has_text_encoder = fs::is_regular_file(r.models_dir / "text_encoders" / def.text_encoder, ec);
     r.has_video_vae_enc = fs::is_regular_file(r.models_dir / "vae" / def.video_vae, ec);
     r.has_video_vae_dec = fs::is_regular_file(r.models_dir / "vae" / def.video_vae_decode, ec);
+    if (r.has_video_vae_dec) r.video_vae_dec_file = def.video_vae_decode.filename().string();
+    if (const fs::path img_vae = engine::find_default_image_vae(r.models_dir); !img_vae.empty())
+      r.image_vae_file = img_vae.filename().string();
     r.has_audio_vae = fs::is_regular_file(r.models_dir / "vae" / def.audio_vae, ec);
   }
 
@@ -251,6 +256,8 @@ inline nlohmann::json doctor_to_json(const DoctorReport& r) {
                   {"text_encoder", r.has_text_encoder},
                   {"video_vae_enc", r.has_video_vae_enc},
                   {"video_vae_dec", r.has_video_vae_dec},
+                  {"video_vae_dec_file", r.video_vae_dec_file},
+                  {"image_vae", r.image_vae_file},
                   {"audio_vae", r.has_audio_vae}}},
       {"cache", {{"dir", r.cache_dir.string()}, {"writable", r.cache_writable}, {"keys", keys}}},
   };
@@ -307,10 +314,12 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
   const std::string models_str =
       r.models_dir.empty()
           ? std::string("not found (set H3_MODELS or pass --models <dir>)")
-          : std::format("{}{}{} H3 checkpoints{}text={} vae_enc={} vae_dec={} audio={}",
+          : std::format("{}{}{} H3 checkpoints{}text={} vae_enc={} vae_dec={} image_vae={} audio={}",
                         r.models_dir.string(), sep, r.checkpoints.size(), sep,
                         r.has_text_encoder ? "ok" : "missing", r.has_video_vae_enc ? "ok" : "missing",
-                        r.has_video_vae_dec ? "ok" : "missing", r.has_audio_vae ? "ok" : "missing");
+                        r.has_video_vae_dec ? (r.video_vae_dec_file.empty() ? "ok" : r.video_vae_dec_file) : "missing",
+                        r.image_vae_file.empty() ? "none" : r.image_vae_file,
+                        r.has_audio_vae ? "ok" : "missing");
   out += row(4, "models", models_str);
 
   if (!r.checkpoints.empty()) {
