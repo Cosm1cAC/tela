@@ -22,8 +22,8 @@
 
 # tela
 
-**One bare-metal C++20/CUDA binary for MiniMax-H3 — +81% faster than ComfyUI with zero Python, zero PyTorch, and zero libtorch.**
-It runs the entire ~54B multimodal stack (20B DiT + Qwen3-VL 32B + 2.4B ViT3D Video VAE + BigVGAN Audio) on consumer GPUs down to **6 GB VRAM** with **+0.0–0.6% streaming overhead** and zero OOMs.
+**ComfyUI and Python/PyTorch leave nearly half your GPU on the table — wasting VRAM on framework overhead, burning 18 s on cold loads, and OOMing below 16 GB.**
+`tela` replaces the entire stack with one bare-metal C++20/CUDA binary for MiniMax-H3: **+81% faster than ComfyUI**, zero Python/PyTorch/libtorch, and zero-OOM streaming of the full ~54B stack down to **6 GB VRAM** (+0.0–0.6% overhead).
 
 - **+81% faster than ComfyUI (apples-to-apples):** 26.7 s vs 48.3 s on RTX 4090 (1.81×), and 67.2 s vs 117.4 s on RTX 3090 (1.75×) on identical 6-step 0.92 MP Ref2VA — zero step-cache tricks.
 - **6 GB VRAM zero-OOM streaming:** Hardware-verified under real driver VRAM caps (5.44–5.56 GiB net peak) via 2 MiB hugepage double-buffered streaming from host RAM (32–64 GB host RAM recommended).
