@@ -25,6 +25,11 @@
 **ComfyUI and Python/PyTorch leave nearly half your GPU on the table — wasting VRAM on framework overhead, burning 18 s on cold loads, and OOMing below 16 GB.**
 `tela` replaces the entire stack with one bare-metal C++20/CUDA binary for MiniMax-H3: **+81% faster than ComfyUI**, zero Python/PyTorch/libtorch, and zero-OOM streaming of the full ~54B stack down to **6 GB VRAM** (+0.0–0.6% overhead).
 
+| Live RTX 4090 CLI HUD · Still (35mm Flash · 411 TOPS) | Live RTX 4090 CLI HUD · Video (`W4A4` 11.9 GB) |
+|:---:|:---:|
+| <img src="docs/assets/cli-hud-live.gif" width="400" alt="RTX 4090 still Kitty HUD"> | <img src="docs/assets/cli-hud-crush-video.gif" width="400" alt="RTX 4090 video mini-GIF Kitty HUD"> |
+| 25-step base Euler (`DiT 6.7 s · dec 0.8 s`) snapping to sharp Kitty photo | 94-frame live mini-GIF during steps `1/6→6/6` snapping to sharp Kitty frame (`dec 1.4 s`) |
+
 - **+81% faster than ComfyUI (apples-to-apples):** 26.7 s vs 48.3 s on RTX 4090 (1.81×), and 67.2 s vs 117.4 s on RTX 3090 (1.75×) on identical 6-step 0.92 MP Ref2VA — zero step-cache tricks.
 - **6 GB VRAM zero-OOM streaming:** Hardware-verified under real driver VRAM caps (5.44–5.56 GiB net peak) via 2 MiB hugepage double-buffered streaming from host RAM (32–64 GB host RAM recommended).
 - **One 11.77 GB INT4 checkpoint, two Tensor Core precisions:** Loads in 1.02 s (0 s calibration) and drives both **W4A4** (1,004 TOPS isolated) and **W4A8** (8-bit activations, −31.6% flicker, closes 73–74% of Step-5/6 detail gap).
@@ -35,11 +40,6 @@
 <p align="center">
   <img src="docs/assets/fig_speedup_vs_comfyui.png" alt="Speedup and Wall-Clock Render Time vs ComfyUI on RTX 4090 and RTX 3090" width="100%">
 </p>
-
-| Live RTX 4090 CLI HUD · Still (35mm Club Flash · 411 TOPS) | Live RTX 4090 CLI HUD · Video (`W4A4` 11.9 GB · Live Mini-GIF) |
-|:---:|:---:|
-| <img src="docs/assets/cli-hud-live.gif" width="430" alt="RTX 4090 still Kitty HUD"> | <img src="docs/assets/cli-hud-crush-video.gif" width="430" alt="RTX 4090 video mini-GIF Kitty HUD"> |
-| 25-step base Euler (`DiT 6.7 s · dec 0.8 s`) snapping to sharp `189×256` Kitty photo | 94-frame live looping mini-GIF during steps `1/6→6/6` snapping to sharp `144×256` Kitty frame (`dec 1.4 s`) |
 
 ---
 
