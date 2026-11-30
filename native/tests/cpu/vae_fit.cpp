@@ -35,7 +35,7 @@ bool same(const char* what, const std::vector<std::uint8_t>& ours, const std::ve
 
 int main() {
   if (!std::filesystem::exists(data() / "guide_fit.u8")) {
-    std::printf("missing %s\n", data().c_str());
+    std::printf("missing %s\n", data().string().c_str());
     return 77;
   }
   const auto guide = load("guide_in.u8"), sheet = load("sheet_in.u8");

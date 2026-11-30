@@ -11,6 +11,11 @@
 #include "engine/stages.h"
 
 
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -88,16 +93,27 @@ engine::Encoders stand_ins(Counts& counts) {
 // What a call writes to stderr, line by line.
 std::string logged(const std::function<void()>& call) {
   const fs::path file = check::scratch("cache.log");
-  const int saved = dup(2);
-  std::FILE* out = std::fopen(file.c_str(), "w");
-  dup2(fileno(out), 2);
+#ifdef _WIN32
+  auto fd_dup = _dup;
+  auto fd_dup2 = _dup2;
+  auto fd_close = _close;
+  auto fd_fileno = _fileno;
+#else
+  auto fd_dup = ::dup;
+  auto fd_dup2 = ::dup2;
+  auto fd_close = ::close;
+  auto fd_fileno = ::fileno;
+#endif
+  const int saved = fd_dup(2);
+  std::FILE* out = std::fopen(file.string().c_str(), "w");
+  fd_dup2(fd_fileno(out), 2);
   try {
     call();
   } catch (...) {
-    dup2(saved, 2), close(saved), std::fclose(out);
+    fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
     throw;
   }
-  dup2(saved, 2), close(saved), std::fclose(out);
+  fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
   std::ifstream in(file);
   std::string text((std::istreambuf_iterator<char>(in)), {});
   fs::remove(file);

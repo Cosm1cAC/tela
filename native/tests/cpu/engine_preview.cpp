@@ -5,8 +5,8 @@
 // Single-file test target links h3_engine only; include preview.cpp directly to test real HUD code.
 #include "preview.cpp"
 
-#include <sys/wait.h>
 #ifndef _WIN32
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
