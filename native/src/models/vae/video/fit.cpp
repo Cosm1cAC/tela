@@ -40,7 +40,7 @@ void run_rows(int n, bool parallel, F&& body) {
 double sinc(double x) { return x == 0.0 ? 1.0 : std::sin(x * std::numbers::pi) / (x * std::numbers::pi); }
 double lanczos(double x) { return -3.0 <= x && x < 3.0 ? sinc(x) * sinc(x / 3) : 0.0; }
 
-// [Agent] Pillow's precompute_coeffs + normalize_coeffs_8bpc (Resample.c) for one axis: output pixel i reads `count[i]`
+// Pillow's precompute_coeffs + normalize_coeffs_8bpc (Resample.c) for one axis: output pixel i reads `count[i]`
 // inputs from `first[i]` with integer weights in 2^22ths. The window's ends are truncated toward zero as C's (int) cast
 // does, and the weights are normalised in doubles before the rounding to fixed point, so every weight is Pillow's.
 struct Taps {
@@ -101,7 +101,7 @@ void resample_columns(const std::uint8_t* in, int w, const Taps& t, int out_h, s
   });
 }
 
-// [Agent] Image.resize(..., LANCZOS) on an RGB image: two passes, each rounding to 8 bit; an axis already at its size is
+// Image.resize(..., LANCZOS) on an RGB image: two passes, each rounding to 8 bit; an axis already at its size is
 // skipped. Pillow (Resample.c, ImagingResampleInner) runs the columns first only when the height shrinks by more pixels
 // than twice the width does; the order matters: the other one moves the guide's pixels by up to 9 levels.
 struct LanczosPlan {
@@ -135,7 +135,7 @@ void lanczos_into(const std::uint8_t* rgb, const LanczosPlan& p, std::uint8_t* o
   }
 }
 
-// [Agent] torch.nn.functional.interpolate(mode="area") is adaptive average pooling: output i averages inputs
+// torch.nn.functional.interpolate(mode="area") is adaptive average pooling: output i averages inputs
 // [floor(i * in / out), ceil((i + 1) * in / out)). PyTorch's CPU kernel sums the window in FP32 row by row and divides by
 // its height, then by its width; the frames are FP32 u / 255 and go back to 8 bit as numpy's clip(255 * x).astype(uint8),
 // which truncates. Doing the same operations in the same order gives the same bytes.

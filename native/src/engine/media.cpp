@@ -1,19 +1,15 @@
 // ffmpeg and ffprobe subprocesses, started without a shell so a path never needs quoting.
 #include "engine/media.h"
 
-#include <spawn.h>
-#include <fcntl.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#include <mutex>
+#include "core/os.h"
 
-#include <cerrno>
-#include <future>
-#include <sstream>
-#include <csignal>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <future>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -28,102 +24,11 @@ using Args = std::vector<std::string>;
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error("media: " + what); }
 
-// A child process with a pipe on its stdin and/or stdout; the other end belongs to this process.
-class Process {
- public:
-  Process(const Args& args, bool is_input_piped, bool is_output_piped) : name_(args.at(0)) {
-    int in[2] = {-1, -1}, out[2] = {-1, -1};
-    const auto close_pipes = [&] {
-      for (int fd : {in[0], in[1], out[0], out[1]})
-        if (fd >= 0) close(fd);
-    };
-    if ((is_input_piped && pipe2(in, O_CLOEXEC)) || (is_output_piped && pipe2(out, O_CLOEXEC))) {
-      close_pipes();
-      fail("pipe failed");
-    }
-    std::vector<char*> argv;
-    for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-    argv.push_back(nullptr);
-    // [Agent] Use posix_spawnp (CLONE_VFORK | CLONE_VM on glibc) instead of fork(): once the engine holds ~29 GB of
-    // pinned CUDA host memory, fork() copies its page tables and stalls ~8 s per ffmpeg/ffprobe call.
-    posix_spawn_file_actions_t actions;
-    if (posix_spawn_file_actions_init(&actions) != 0) {
-      close_pipes();
-      fail("posix_spawn_file_actions_init failed");
-    }
-    if (is_input_piped) {
-      posix_spawn_file_actions_adddup2(&actions, in[0], 0);
-      posix_spawn_file_actions_addclose(&actions, in[0]);
-      posix_spawn_file_actions_addclose(&actions, in[1]);
-    }
-    if (is_output_piped) {
-      posix_spawn_file_actions_adddup2(&actions, out[1], 1);
-      posix_spawn_file_actions_addclose(&actions, out[0]);
-      posix_spawn_file_actions_addclose(&actions, out[1]);
-    }
-    const int rc = posix_spawnp(&pid_, argv[0], &actions, nullptr, argv.data(), environ);
-    posix_spawn_file_actions_destroy(&actions);
-    if (rc != 0) {
-      close_pipes();
-      pid_ = 0;
-      fail(name_ + ": posix_spawnp failed (" + std::strerror(rc) + ")");
-    }
-    if (is_input_piped) close(in[0]), in_ = in[1];
-    if (is_output_piped) close(out[1]), out_ = out[0];
-  }
-  Process(const Process&) = delete;
-  ~Process() {
-    if (in_ >= 0) close(in_);
-    if (out_ >= 0) close(out_);
-    while (pid_ > 0 && waitpid(pid_, nullptr, 0) < 0 && errno == EINTR) {}
-  }
-
-  void write_all(const void* data, std::size_t bytes) const {
-    const auto* p = static_cast<const char*>(data);
-    while (bytes) {
-      const ssize_t n = write(in_, p, bytes);
-      if (n < 0 && errno == EINTR) continue;
-      if (n <= 0) fail(name_ + " stopped reading its input");
-      p += n, bytes -= std::size_t(n);
-    }
-  }
-  std::vector<std::uint8_t> read_all() const {
-    std::vector<std::uint8_t> out;
-    std::uint8_t chunk[1 << 16];
-    for (;;) {
-      const ssize_t n = read(out_, chunk, sizeof chunk);
-      if (n == 0) break;
-      if (n < 0) {
-        if (errno == EINTR) continue;
-        fail("reading " + name_ + " failed");
-      }
-      out.insert(out.end(), chunk, chunk + n);
-    }
-    return out;
-  }
-  // Waits for the exit and throws when it was not 0; its own message went to our stderr.
-  void finish() {
-    if (in_ >= 0) close(in_), in_ = -1;
-    int status = 0;
-    pid_t rc = -1;
-    do {
-      rc = waitpid(pid_, &status, 0);
-    } while (rc < 0 && errno == EINTR);
-    pid_ = 0;
-    if (rc < 0 || !WIFEXITED(status) || WEXITSTATUS(status))
-      fail(name_ + " failed (status " + std::to_string(status) + ")");
-  }
-
- private:
-  std::string name_;
-  pid_t pid_ = 0;
-  int in_ = -1, out_ = -1;
-};
-
 std::vector<std::uint8_t> capture(const Args& args) {
-  Process process(args, false, true);
+  os::Process process(args, false, true);
   std::vector<std::uint8_t> out = process.read_all();
-  process.finish();
+  const int rc = process.finish();
+  if (rc != 0) fail(args.at(0) + " failed (status " + std::to_string(rc) + ")");
   return out;
 }
 
@@ -166,7 +71,7 @@ std::vector<float> read_stereo(const fs::path& file, int* rate) {
   return read_stereo_pcm(file);
 }
 
-// [Agent] The reference loads the guide with OpenCV and picks the 24 fps frames itself: it keeps a clock, grabs a source
+// The reference loads the guide with OpenCV and picks the 24 fps frames itself: it keeps a clock, grabs a source
 // frame whenever the clock is behind, and emits the current frame each time a 1/24 s step fits. On a 30 fps clip that
 // repeats and skips source frames in a pattern (0, 2, 3, 4, 5, 7, ...), which ffmpeg's fps filter orders differently on 19
 // of 74 frames. So ffmpeg decodes every source frame (its RGB conversion is OpenCV's, byte for byte) and this picks them by
@@ -207,8 +112,7 @@ struct ClipProbe {
   int audio_rate = 0;
 };
 
-// [Agent] Single ffprobe invocation for video dimensions, frame rate, and optional audio sample rate (replaces 4 separate
-// ffprobe subprocess spawns per clip). Uses default key=value output so stream fields are unambiguous.
+// Single ffprobe invocation for video dimensions, frame rate, and optional audio sample rate.
 ClipProbe probe_clip(const fs::path& file) {
   if (!fs::exists(file)) fail("no such file " + file.string());
   const auto raw = capture({"ffprobe", "-v", "error", "-show_entries",
@@ -255,7 +159,7 @@ Clip read_clip(const fs::path& video) {
   clip.width = info.width;
   clip.height = info.height;
 
-  // [Agent] Overlap audio ffmpeg decode with video ffmpeg decode on a worker thread.
+  // Overlap audio ffmpeg decode with video ffmpeg decode on a worker thread.
   std::future<std::vector<float>> audio_fut;
   if (info.has_audio) {
     audio_fut = std::async(std::launch::async, [&] { return read_stereo_pcm(video); });
@@ -306,18 +210,16 @@ Pcm read_pcm(const fs::path& file) {
 
 void write_clip(const h3_outputs& out, const fs::path& mp4) {
   if (out.frame_count <= 0 || out.width % 2 || out.height % 2) fail("the frames must be a positive, even size to encode as h264");
-  // [Agent] ffmpeg reads the frames from its stdin and the sound from a file next to the output: two pipes into one ffmpeg
+  // ffmpeg reads the frames from its stdin and the sound from a file next to the output: two pipes into one ffmpeg
   // can deadlock when it waits on one while this process blocks writing the other. The file goes when the encode ends.
   const fs::path sound = fs::path(mp4).concat(".f32");
   const bool is_sound = out.audio_samples > 0;
   Args args = {"ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", std::to_string(out.width) + "x" + std::to_string(out.height), "-r", "24", "-i", "-"};
   if (is_sound) {
-    std::FILE* file = std::fopen(sound.c_str(), "wb");
-    if (!file) fail("cannot write " + sound.string());
-    const std::size_t floats = std::size_t(out.audio_samples) * 2;
-    const bool is_written = std::fwrite(out.audio, sizeof(float), floats, file) == floats;
-    std::fclose(file);
-    if (!is_written) {
+    const std::size_t audio_bytes = std::size_t(out.audio_samples) * 2 * sizeof(float);
+    std::ofstream file(sound, std::ios::binary);
+    if (!file || !file.write(reinterpret_cast<const char*>(out.audio), static_cast<std::streamsize>(audio_bytes))) {
+      file.close();
       fs::remove(sound);
       fail("cannot write " + sound.string());
     }
@@ -325,13 +227,9 @@ void write_clip(const h3_outputs& out, const fs::path& mp4) {
   }
   args.insert(args.end(), {"-c:v", "libx264", "-crf", "19", "-pix_fmt", "yuv420p", "-movflags", "+faststart", mp4.string()});
 
-  // Ignore SIGPIPE once process-wide (thread-safe vs concurrent save/restore): a dead ffmpeg is a write() error.
-  static std::once_flag sigpipe_once;
-  std::call_once(sigpipe_once, [] { std::signal(SIGPIPE, SIG_IGN); });
   try {
-    Process process(args, true, false);
-    process.write_all(out.frames, std::size_t(out.frame_count) * out.width * out.height * 3);
-    process.finish();
+    const int rc = os::run_subprocess_stdin(args, out.frames, std::size_t(out.frame_count) * out.width * out.height * 3);
+    if (rc != 0) fail("ffmpeg failed (status " + std::to_string(rc) + ")");
   } catch (...) {
     if (is_sound) fs::remove(sound);
     throw;
@@ -358,11 +256,8 @@ void write_image(const h3_outputs& out, const fs::path& image) {
   }
   args.push_back(image.string());
 
-  static std::once_flag sigpipe_once;
-  std::call_once(sigpipe_once, [] { std::signal(SIGPIPE, SIG_IGN); });
-  Process process(args, true, false);
-  process.write_all(out.frames, std::size_t(out.width) * out.height * 3);
-  process.finish();
+  const int rc = os::run_subprocess_stdin(args, out.frames, std::size_t(out.width) * out.height * 3);
+  if (rc != 0) fail("ffmpeg failed (status " + std::to_string(rc) + ")");
 }
 
 }  // namespace h3::engine

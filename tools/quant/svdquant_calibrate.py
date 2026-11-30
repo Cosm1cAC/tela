@@ -42,7 +42,7 @@ def all_layer_names() -> List[str]:
 def build_walsh_hadamard(size: int, device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     """Normalized symmetric Sylvester Walsh-Hadamard matrix H_size (H @ H = I).
 
-    [Agent] Uses H_2^{⊗k} / sqrt(size) so both G=64 and G=128 are supported with identical
+    Uses H_2^{⊗k} / sqrt(size) so both G=64 and G=128 are supported with identical
     XOR-butterfly register structure in CUDA (6 or 7 __shfl_xor_sync stages).
     """
     key = (size, str(device), dtype)
@@ -80,7 +80,7 @@ def quantize_int4_group(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Quantize [..., K] per-(row, group_size) to signed INT4 codes (stored in int8) + FP16 scales.
 
-    [Agent] Scale is rounded to FP16 BEFORE dividing (clamped <= 65504 to prevent Inf on extreme
+    Scale is rounded to FP16 BEFORE dividing (clamped <= 65504 to prevent Inf on extreme
     post-SwiGLU outliers) so offline and online quantization match CUTLASS s4xs4 group scales.
     """
     orig_shape = x.shape
@@ -167,7 +167,7 @@ class FoldedWeightLoader:
             lb = lf.get_tensor(kb).to(device)
             alpha_key = f"diffusion_model.{layer_name}.alpha"
             scale = strength * (float(lf.get_tensor(alpha_key).item()) / la.shape[0] if alpha_key in keys else 1.0)
-            # [Agent] Exact ComfyUI / native fold.cu BF16 patch rounding:
+            # Exact ComfyUI / native fold.cu BF16 patch rounding:
             # round_bf16(round_bf16(W) + round_bf16(scale * round_bf16(B @ A)))
             delta = torch.mm(lb.float(), la.float()).to(torch.bfloat16)
             scaled = (delta.float() * scale).to(torch.bfloat16)
@@ -214,7 +214,7 @@ def svdquant_calibrate_layer(
         sqrt_sv = sv_r.sqrt()
         lora_up = (u_r * sqrt_sv.unsqueeze(0)).to(torch.bfloat16)     # [N, r]
         lora_down = (v_r.T * sqrt_sv.unsqueeze(1)).to(torch.bfloat16) # [r, K]
-        # [Agent] Subtract actual BF16 low-rank product so BF16 rounding residual goes into R.
+        # Subtract actual BF16 low-rank product so BF16 rounding residual goes into R.
         residual = w_smooth - torch.mm(lora_up.float(), lora_down.float())
     else:
         lora_up = torch.empty((n, 0), dtype=torch.bfloat16, device=device)
@@ -251,7 +251,7 @@ def fake_quant_w4a4_linear(
 ) -> torch.Tensor:
     """Hardware-faithful fake-quant W4A4 + BF16 SVDQuant linear: Y = q4(X~)@q4(R)^T + (X~@L_down^T)@L_up^T.
 
-    [Agent] Chunks along M (4096 rows) and computes dequantized GEMM in FP32 (TF32 on Ampere/Ada)
+    Chunks along M (4096 rows) and computes dequantized GEMM in FP32 (TF32 on Ampere/Ada)
     so peak scratch stays < 0.7 GB even at 0.92 MP and FP16 scales never overflow/underflow.
     """
     orig_shape = x.shape

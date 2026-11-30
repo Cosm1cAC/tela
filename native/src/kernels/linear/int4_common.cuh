@@ -74,7 +74,7 @@ __device__ __forceinline__ unsigned subgroup_mask() {
 template <int GroupSize>
 __device__ __forceinline__ void walsh_hadamard(float (&v)[8], int lane_in_grp) {
   static_assert(GroupSize == 64 || GroupSize == 128 || GroupSize == 256);
-  // [Agent] Bits 0..2 run in registers (0 shuffles); bits 3..5 (H_64) or 3..6 (H_128) via __shfl_xor_sync.
+  // Bits 0..2 run in registers (0 shuffles); bits 3..5 (H_64) or 3..6 (H_128) via __shfl_xor_sync.
   hadamard_local8(v);
   const unsigned grp_mask = subgroup_mask<GroupSize>();
   constexpr int kMaxMask = (GroupSize == 256) ? 16 : ((GroupSize == 128) ? 8 : 4);
@@ -114,7 +114,7 @@ __device__ __forceinline__ std::uint32_t quantize_group_pack(const float (&v)[8]
   scale_out = s_h;
   const float inv_s = 1.f / __half2float(s_h);
 
-  // [Agent] Bit-exact CVT-free IEEE-754 round-to-nearest-even via 1.5 * 2^23 (0x4B400000): low 4 bits of
+  // Bit-exact CVT-free IEEE-754 round-to-nearest-even via 1.5 * 2^23 (0x4B400000): low 4 bits of
   // float(x + 12582912.0f) equal two's-complement s4(rint(x)) for x in [-8, 7], avoiding XU F2I stalls.
   std::uint32_t packed = 0;
 #pragma unroll
@@ -235,7 +235,7 @@ __device__ __forceinline__ int swz_bf16_64(int row, int col_bf16) {
 __device__ __forceinline__ void map_cta_swizzle(int linear_cta, int m_tiles, int n_tiles, bool n_serpentine,
                                                        int& tile_m, int& tile_n) {
   if (n_serpentine) {
-    // [Agent] Small-L2 GPUs (6 MiB) prefer N-grouped serpentine order to keep B weights hot across M-tiles.
+    // Small-L2 GPUs (6 MiB) prefer N-grouped serpentine order to keep B weights hot across M-tiles.
     const int group_ctas = kSwizzleGroup * m_tiles;
     const int group_id = linear_cta / group_ctas;
     const int first_n = group_id * kSwizzleGroup;

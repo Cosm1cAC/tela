@@ -78,7 +78,7 @@ struct Error {
 std::vector<bf16> bf16_values(Random& random, std::size_t count, float scale, bool is_outlier) {
   std::vector<bf16> out(count);
   for (std::size_t i = 0; i < count; ++i) {
-    // [Agent] Every 97th channel is 40x larger, like the few huge channels of the real hidden state, so the sum of
+    // Every 97th channel is 40x larger, like the few huge channels of the real hidden state, so the sum of
     // squares is dominated by them and a kernel that loses small values next to big ones shows.
     const float big = is_outlier && (i % width) % 97 == 0 ? 40.f : 1.f;
     out[i] = __float2bfloat16_rn(random.uniform() * scale * big);

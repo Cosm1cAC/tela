@@ -38,6 +38,31 @@ class MappedFile {
 #endif
 };
 
+// Direct argv child process without a shell, with optional stdin/stdout pipes.
+class Process {
+ public:
+  Process(const std::vector<std::string>& args, bool pipe_stdin, bool pipe_stdout, bool merge_stderr = false);
+  ~Process();
+  Process(const Process&) = delete;
+  Process& operator=(const Process&) = delete;
+
+  void write_all(const void* data, std::size_t bytes) const;
+  std::vector<std::uint8_t> read_all() const;
+  int finish();
+
+ private:
+  std::string name_;
+#ifdef _WIN32
+  void* process_ = nullptr;
+  void* in_ = nullptr;
+  void* out_ = nullptr;
+#else
+  std::int64_t pid_ = 0;
+  int in_ = -1;
+  int out_ = -1;
+#endif
+};
+
 // 2 MiB-aligned anonymous host RAM (MADV_HUGEPAGE on Linux, VirtualAlloc on Windows).
 void* alloc_hugepage(std::size_t bytes);
 void free_hugepage(void* ptr, std::size_t bytes) noexcept;
@@ -49,6 +74,8 @@ int terminal_cols(int fd) noexcept;
 std::filesystem::path executable_dir();
 std::filesystem::path home_dir();
 std::string env_var(const char* name);
+void set_env(const char* name, const char* value);
+void unset_env(const char* name);
 std::uint64_t process_id() noexcept;
 bool is_executable(const std::filesystem::path& path) noexcept;
 

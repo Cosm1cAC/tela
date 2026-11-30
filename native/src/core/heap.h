@@ -14,7 +14,7 @@
 
 namespace h3 {
 
-// [Agent] One reserved range backed by physical memory 2 MiB at a time (CUDA virtual memory management), as ingine's
+// One reserved range backed by physical memory 2 MiB at a time (CUDA virtual memory management), as ingine's
 // DeviceHeap: no per-tensor cudaMalloc rounding, nothing freed one by one. Because everything lives in this one range,
 // park() is one copy of the used bytes to the host plus releasing the physical pages, and restore() maps new pages at the
 // same addresses, so every pointer handed out stays valid and nothing is rebuilt. A second Heap is a second, separately

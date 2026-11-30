@@ -10,7 +10,7 @@ namespace h3::model {
 
 namespace {
 
-// [Agent] The timestep a fully preserved row is clamped at, as MiniMaxH3Model (VISUAL_COND_TIMESTEP, AUDIO_COND_TIMESTEP). The
+// The timestep a fully preserved row is clamped at, as MiniMaxH3Model (VISUAL_COND_TIMESTEP, AUDIO_COND_TIMESTEP). The
 // condition rows themselves sit at the request's own values.
 constexpr float visual_pin = 0.999f, audio_pin = 1.f;
 
@@ -28,7 +28,7 @@ int tag_of(layout::Kind kind) {
   throw std::runtime_error("modulation: unknown segment kind");
 }
 
-// [Agent] A denoise mask value m puts a row at sigma m * stream sigma, labelled 1 - that, clamped at the pin. The rows
+// A denoise mask value m puts a row at sigma m * stream sigma, labelled 1 - that, clamped at the pin. The rows
 // of one stream share a modulation row only if they share the label, so every value must give the same one (forced
 // audio: all zero, the label is the pin). A mask that makes the labels differ per row would need per-row modulation,
 // which the engine does not have. No mask, or one that generates everything, leaves the stream on its own timestep.
@@ -80,7 +80,7 @@ Modulation assign_modulation(const Request& request, float sigma) {
   mod.video_t = row_of(video);
   mod.audio_t = row_of(audio);
 
-  // [Agent] One range per segment, in engine rows; the text splits wherever its tag changes (vision pads carry the
+  // One range per segment, in engine rows; the text splits wherever its tag changes (vision pads carry the
   // video tag). Modulation row = timestep row * 3 + tag. Sorting by begin puts the ranges in row order.
   for (const layout::Segment& segment : layout.segments) {
     const int first = layout.engine_row[segment.begin], base = row_of(timestep_of(segment.kind)) * modalities;

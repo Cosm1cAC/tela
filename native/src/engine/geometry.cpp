@@ -17,7 +17,7 @@ constexpr int canvas_multiple = 32, feed_multiple = 16;
 constexpr int canvas_short_edge = 768, canvas_max_pixels = 768 * 1344;  // the reference node's canvas for a video
 constexpr int audio_vae_rate = 32000, samples_per_step = audio_vae_rate / int(audio_hz);
 
-// [Agent] The workflow rounds with Python's round(), which sends a half to the even neighbour (11.5 → 12, 20.5 → 20);
+// The workflow rounds with Python's round(), which sends a half to the even neighbour (11.5 → 12, 20.5 → 20);
 // std::nearbyint does the same in the default rounding mode, so a size that lands on a half comes out equal.
 int round_to(double value, int multiple) { return int(std::nearbyint(value / multiple)) * multiple; }
 
@@ -27,7 +27,7 @@ std::pair<int, int> fit(int width, int height, double megapixels, int multiple) 
   return {round_to(width * scale, multiple), round_to(height * scale, multiple)};
 }
 
-// [Agent] The reference node's canvas for a video: a 768 short edge capped at 768 x 1344 pixels, both sides rounded to 32. A feed
+// The reference node's canvas for a video: a 768 short edge capped at 768 x 1344 pixels, both sides rounded to 32. A feed
 // smaller than the canvas keeps its own size, rounded; a larger one is scaled to the canvas.
 std::pair<int, int> reference_canvas(int width, int height) {
   const double ratio = double(width) / height;
@@ -126,7 +126,7 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings) {
   g.sheet_width = g.sheets.empty() ? 0 : g.sheets[0].width;
   g.sheet_height = g.sheets.empty() ? 0 : g.sheets[0].height;
 
-  // [Agent] The H3 node cuts the clip's sound to the video's duration at its own rate (48 kHz: 146,000 samples for 73 frames),
+  // The H3 node cuts the clip's sound to the video's duration at its own rate (48 kHz: 146,000 samples for 73 frames),
   // resamples it to the audio VAE's 32 kHz (the length rounds up: 97,334), and the VAE wrapper then keeps whole steps of it
   // from the middle: 121 x 800 samples starting at (97,334 mod 800) / 2 = 267. The target is a different read of the same
   // sound: audio_t steps from sample 0, so the encoders get both windows from this one answer.

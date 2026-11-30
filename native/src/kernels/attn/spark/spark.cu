@@ -29,7 +29,7 @@ Dims dims_of(int rows, int heads) {
   return dims;
 }
 
-// [Agent] Spark keeps topk * n of the n non-sink key tiles (n is the video's whole tiles), at least one and not all, with
+// Spark keeps topk * n of the n non-sink key tiles (n is the video's whole tiles), at least one and not all, with
 // Python's round (half to even), which is what std::nearbyint does in the default rounding mode.
 int count_topk(float topk, int video_tiles) {
   return std::max(0, std::min(video_tiles - 1, std::max(1, int(std::nearbyint(double(topk) * video_tiles)))));

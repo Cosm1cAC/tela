@@ -32,7 +32,7 @@ struct SwiGLUQuantArgs {
   bool n_serpentine;
 };
 
-// [Agent] 2 * StageBuf128 (33,792 B) + sX0[128*64] BF16 (16,384 B) = 50,176 B -> 2 CTAs/SM on sm_86 & sm_89 with
+// 2 * StageBuf128 (33,792 B) + sX0[128*64] BF16 (16,384 B) = 50,176 B -> 2 CTAs/SM on sm_86 & sm_89 with
 // 0 spills. Sub-tile 0 writes SwiGLU into sX0; sub-tile 1 writes sX1 at offset 0, then quantizes + runs fc2.lora_down.
 constexpr std::size_t kSwiGLUQuantSmem = 2 * sizeof(StageBuf128) + kBM * 64 * sizeof(__nv_bfloat16);
 static_assert(kSwiGLUQuantSmem == 50176);

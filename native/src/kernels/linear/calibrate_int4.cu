@@ -470,14 +470,15 @@ std::string compute_cache_key(const CacheKeyInputs& in) {
   }
   hash_file_head_tail(sha, in.checkpoint);
 
-  std::vector<std::string> loras;
-  loras.reserve(in.fold_loras.size());
-  for (const auto& e : in.fold_loras)
-    loras.push_back(std::format("{}:{:.6f}:{}", e.name, e.strength, e.size));
-  std::sort(loras.begin(), loras.end());
-  for (const auto& s : loras) {
+  // Preserve exact fold order (BF16 LoRA folding is non-commutative) and hash file content when path is readable.
+  for (const auto& e : in.fold_loras) {
     sha.update_str("|lora=");
-    sha.update_str(s);
+    if (!e.path.empty() && std::filesystem::exists(e.path)) {
+      hash_file_head_tail(sha, e.path);
+      sha.update_str(std::format(":{:.6f}", e.strength));
+    } else {
+      sha.update_str(std::format("{}:{:.6f}:{}", e.name, e.strength, e.size));
+    }
   }
   if (!in.adapter_overlay.empty()) {
     sha.update_str("|overlay=");
@@ -719,7 +720,7 @@ Calibrator::RawDeviceOut Calibrator::calibrate_layer(float* w_fp32, const __nv_b
   if (cfg.iters <= 0) {
     quantize_residual_weight(w_fp32, n, k, cfg.clip_w, qw_dev, d_wscale_nk_, stream, cfg.grp);
   } else {
-    // [Agent] Coupled alternating HSVDQuant: quantize R = W_sm - L^(t) in H_128 domain, form exact total residual
+    // Coupled alternating HSVDQuant: quantize R = W_sm - L^(t) in H_128 domain, form exact total residual
     // W_sm - W_q^(t) in-place (zero extra VRAM), then refit rank-r Hessian-weighted BF16 factors L^(t+1).
     for (int t = 0; t < cfg.iters; ++t) {
       quantize_residual_weight_err(w_fp32, n, k, cfg.clip_w, qw_dev, d_wscale_nk_, stream, cfg.grp);
@@ -840,7 +841,7 @@ void W4A4StreamWriter::init_stream(const std::vector<RawTensorSpec>& prefix_tens
     if (std::fwrite(&hdr_len, 8, 1, fp_) != 1 || std::fwrite(hdr.data(), 1, hdr.size(), fp_) != hdr.size())
       throw std::runtime_error("w4a4 writer: failed writing header to " + tmp_path_.string());
 
-    // [Agent] Stage size remembered here; pinned host memory is allocated lazily in write_dev() so CPU-only
+    // Stage size remembered here; pinned host memory is allocated lazily in write_dev() so CPU-only
     // callers using write_host() never touch the CUDA runtime.
     host_stage_bytes_ = max_tensor;
   } catch (...) {

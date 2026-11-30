@@ -13,7 +13,7 @@
 namespace h3::attn {
 namespace {
 
-// [Agent] Routed Spark reads raw qkv directly through plan.order and runs inside [args.workspace, args.workspace + spark_bytes),
+// Routed Spark reads raw qkv directly through plan.order and runs inside [args.workspace, args.workspace + spark_bytes),
 // disjoint from qkv and args.out (written directly by exact_kernel's epilogue).
 
 void attend_routed(const Args& args, const Plan& plan, const Source& src, cudaStream_t stream) {
@@ -51,7 +51,7 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
     throw std::runtime_error("attend: active_rows " + std::to_string(plan.rows.active_rows) + " outside [1, " +
                              std::to_string(args.rows) + "]");
   Source src = source(args, plan.rows.active_rows);
-  if (plan.rows.reuse == Reuse::load) src.input = Input::normed;  // [Agent] reuse: plan::make filled post-RoPE qkv
+  if (plan.rows.reuse == Reuse::load) src.input = Input::normed;  // reuse: plan::make filled post-RoPE qkv
   switch (plan.keys) {
     case Keys::routed: return attend_routed(args, plan, src, stream);
     case Keys::listed: throw std::runtime_error("attend: listed key tiles are not implemented yet");

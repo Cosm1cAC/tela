@@ -81,22 +81,20 @@ class RefBranch {
     std::array<SlotMeta, 6> slots{};  // 0:q, 1:k, 2:v, 3:out, 4:fc1, 5:fc2
   };
 
-  void start_prefetch(int first_block, std::byte* ring_base, cudaStream_t compute);
-  void issue_copy(int block, int slot_idx, std::byte* ring_base);
-
   std::filesystem::path path_;
   float strength_ = 1.f;
   std::unique_ptr<Pinned> pinned_;
   std::array<BlockMeta, model::block_count> blocks_{};
+  std::array<int, model::block_count> piece_index_{};
+  Pieces pieces_;
+  Pieces sub_pieces_;
   std::size_t slot_bytes_ = 0;
   int max_rank_ = 0;
 
-  cudaStream_t copy_stream_ = nullptr;
-  cudaEvent_t copied_[2] = {nullptr, nullptr};
-  cudaEvent_t freed_[2] = {nullptr, nullptr};
-  cudaEvent_t start_ev_ = nullptr;
+  mutable std::unique_ptr<Ring> ring_;
   std::byte* ring_base_ = nullptr;
-  int prefetched_[2] = {-1, -1};
+  int ring_start_ = 0;
+  mutable int ring_next_ = -1;
 };
 
 }  // namespace h3::lora

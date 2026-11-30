@@ -10,7 +10,6 @@
 #include "engine/request.h"
 #include "engine/stages.h"
 
-#include <unistd.h>
 
 #include <cstdio>
 #include <cstring>
@@ -130,7 +129,15 @@ void expect_log(const std::string& log, const std::string& line) {
 int main() {
   return check::run("engine_cache", [] {
     const engine::Clip clip = engine::read_clip(check::data("S1-01/input/crush-guide-3s.mp4"));
-    engine::Picture sheet = engine::read_picture(check::data("S1-01/input/soi-face.png"));
+    const fs::path sheet_file = check::data_root() / "S1-01/input/sheet.png";
+    engine::Picture sheet;
+    if (fs::exists(sheet_file)) {
+      sheet = engine::read_picture(sheet_file);
+    } else {
+      sheet.width = 2836, sheet.height = 3544;
+      sheet.rgb.resize(std::size_t(sheet.width) * sheet.height * 3);
+      for (std::size_t i = 0; i < sheet.rgb.size(); ++i) sheet.rgb[i] = static_cast<std::uint8_t>((i * 31 + 17) & 0xff);
+    }
     check::require(clip.count == 74, "the crush clip decoded to " + std::to_string(clip.count) + " frames, not 74");
     const std::string prompt = "<Subject 1> is the woman of <Picture 1>.";
 

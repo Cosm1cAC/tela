@@ -60,7 +60,7 @@ __device__ __forceinline__ uint32_t s8x4_to_e4m3x4(uint32_t w) {
 #endif
 }
 
-// [Agent] In-place INT8 [-127, 127] -> E4M3 [-3.93, 3.93] conversion of Spark's contiguous V^T and summary_v buffers on
+// In-place INT8 [-127, 127] -> E4M3 [-3.93, 3.93] conversion of Spark's contiguous V^T and summary_v buffers on
 // sm_89 (vectorized 16B loads/stores, ~0.4 ms at 3s). Epilogue multiplies v_scale by 127 / 3.93 to restore exact scale.
 __global__ void __launch_bounds__(256) convert_v_to_e4m3(std::int8_t* __restrict__ data, std::size_t n_uint4) {
   const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
@@ -169,7 +169,7 @@ __device__ __forceinline__ void tile_softmax_pv(float (&p)[score_tiles][4], floa
       has[1] |= __shfl_xor_sync(0xffffffffu, int(has[1]), off);
     }
   }
-  // [Agent] SpargeAttn Stage-2 online softmax-aware PV-skip: if every live row in the warp has bmax <= m_r + pv_tau,
+  // SpargeAttn Stage-2 online softmax-aware PV-skip: if every live row in the warp has bmax <= m_r + pv_tau,
   // all weights in this KV tile are <= 2^pv_tau of the running max, so skip exp2 + P-pack + P·V MMA completely.
   const bool need0 = (!is_guarded || has[0]) && (bmax[0] > m_r[0] + pv_tau);
   const bool need1 = (!is_guarded || has[1]) && (bmax[1] > m_r[1] + pv_tau);
@@ -368,7 +368,7 @@ __device__ __forceinline__ void store_epilogue(const ExactParams& pm, int h, int
   }
 }
 
-// [Agent] 12-warp (192-row) CTA for Spark's dense/sink query tiles (q_block >= sink_first): every sink tile attends to all
+// 12-warp (192-row) CTA for Spark's dense/sink query tiles (q_block >= sink_first): every sink tile attends to all
 // key tiles 0..tiles-1 with no summaries, sharing each K/V tile across 192 query rows.
 template <bool use_fp8, int d_warps>
 __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_kernel(const ExactParams pm) {
@@ -456,7 +456,7 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_kernel(const Exac
 }
 
 // Sparse video query tiles (q_block < sink_first): uniform routed tile count per CTA + unrouted summaries.
-// [Agent] 2 CTAs/SM = 8 warps/SM (255 regs/thread, 0 spills on sm_86/sm_89) with 2-level K_ACC=4 FP16->FP32
+// 2 CTAs/SM = 8 warps/SM (255 regs/thread, 0 spills on sm_86/sm_89) with 2-level K_ACC=4 FP16->FP32
 // accumulation on sm_89 (f16.e4m3.e4m3.f16, 660 TFLOPS) and Stage-2 online-softmax PV-skip on both archs.
 template <bool use_fp8, int min_blocks>
 __global__ void __launch_bounds__(threads, min_blocks) exact_sparse_kernel(const ExactParams pm) {

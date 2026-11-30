@@ -5,7 +5,7 @@
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/linear.h"
 
-// [Agent] Not alphabetical on purpose: the epilogue visitor header only compiles after the gemm headers.
+// Not alphabetical on purpose: the epilogue visitor header only compiles after the gemm headers.
 #include <cutlass/cutlass.h>
 #include <cutlass/gemm/device/gemm_universal_adapter.h>
 #include <cutlass/gemm/kernel/default_gemm_universal_with_visitor.h>
@@ -29,7 +29,7 @@ constexpr int max_norm_groups_per_warp = 8; // fused norm stages its row in shar
 constexpr int smem_group_stride = 16 * 17;  // 272 floats per half-warp: gcd(17,32)=1 and 272%32=16 -> 0 bank conflicts across warp
 constexpr unsigned all_lanes = 0xffffffffu;
 
-// [Agent] The regular Hadamard H = (H4 / 2)^⊗4 rotates each 256-wide group; symmetric and self-inverse. In base 4 an
+// The regular Hadamard H = (H4 / 2)^⊗4 rotates each 256-wide group; symmetric and self-inverse. In base 4 an
 // element is e = d0 + 4 d1 + 16 d2 + 64 d3, and H4 = (all ones) - 2 (anti-identity), so one stage over a digit turns x
 // into S - 2 x[d ^ 3]. Both variants below run the exact stage order (d3, d2, d1, d0) and exact pair grouping (d2 over
 // bit 5 first; d3, d1, d0 over their low bit), so their outputs are bit-identical.
@@ -75,7 +75,7 @@ __device__ void rotate_group16(float (&v)[16], float* sm, int t, unsigned half_m
   }
 }
 
-// [Agent] Warp-wide 8-elem/lane variant for quantize_norm_rows: at hidden=5376 (21 groups), 7 warps divide 21 evenly
+// Warp-wide 8-elem/lane variant for quantize_norm_rows: at hidden=5376 (21 groups), 7 warps divide 21 evenly
 // (3 groups/warp) instead of leaving half of the second pass idle under 14 half-warps.
 __device__ void rotate_group8(float (&x)[8]) {
 #pragma unroll
@@ -135,7 +135,7 @@ __device__ float noise(std::uint64_t i, std::uint64_t seed) {
   return float(((word >> 22u) ^ word) >> 8) * 0x1.0p-24f;
 }
 
-// [Agent] One block per row; each half-warp owns groups hw, hw + 14, ... and keeps 16 consecutive rotated elements per lane
+// One block per row; each half-warp owns groups hw, hw + 14, ... and keeps 16 consecutive rotated elements per lane
 // per pass in registers, writing one 16-byte uint4 store of INT8 codes per group.
 template <int Passes, class Load>
 __global__ void __launch_bounds__(warps * 32)
@@ -223,7 +223,7 @@ __global__ void __launch_bounds__(warps * 32) dequantize_rows(const std::int8_t*
   }
 }
 
-// [Agent] The block's AdaLN norm and the next linear's quantizer in one pass over the row: 7 warps x 3 groups/warp at
+// The block's AdaLN norm and the next linear's quantizer in one pass over the row: 7 warps x 3 groups/warp at
 // hidden=5376 (exact fit, low register count), matching gate -> modulate -> quantize(plain) bit for bit.
 struct NormArgs {
   const __nv_bfloat16* weight;
@@ -343,7 +343,7 @@ void launch_quantize_norm(int groups_per_warp, const NormArgs& a, bool has_resid
   }
 }
 
-// [Agent] CUTLASS EVT leaf visitor that gathers FP32 gate[mod(begin + m), n .. n + VecLength) per epilogue vector,
+// CUTLASS EVT leaf visitor that gathers FP32 gate[mod(begin + m), n .. n + VecLength) per epilogue vector,
 // modeled on VisitorAuxLoad. Selected at runtime on large-L2 GPUs (>= 32 MiB) where the residual load stays in L2.
 template <class ThreadMap>
 struct VisitorGateGather {
@@ -473,7 +473,7 @@ struct GemmGate : GemmBase {
   using Adapter = AdapterFor<Epilogue, 8>;
 };
 
-// [Agent] Cached per-device L2 cache size in bytes so runtime swizzle dispatch follows hardware facts without #ifs.
+// Cached per-device L2 cache size in bytes so runtime swizzle dispatch follows hardware facts without #ifs.
 std::size_t device_l2_bytes() {
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
@@ -489,7 +489,7 @@ std::size_t device_l2_bytes() {
   return bytes;
 }
 
-// [Agent] Single-GEMM fused FC1 + SwiGLU: each 128x256x64 CTA pairs 128 gate columns (W[0..H)) with the matching 128 up
+// Single-GEMM fused FC1 + SwiGLU: each 128x256x64 CTA pairs 128 gate columns (W[0..H)) with the matching 128 up
 // columns (W[H..2H)) using unmodified CUTLASS MmaMultistage. Because PitchLinearWarpRakedThreadMap assigns warps 0..3
 // exclusively to cols [0..127] and warps 4..7 exclusively to cols [128..255], a single init pointer shift on B feeds both
 // halves with zero mainloop overhead and no weight reordering. After the mainloop, all 8 warps dequantize gate and up in
@@ -579,7 +579,7 @@ dual_swiglu_kernel(int m, int h, int k,
     }
   }
 
-  // [Agent] Four FP32 micro-passes (32 rows/pass: 16 from wm=0, 16 from wm=1) keep gate and up in exact FP32 inside
+  // Four FP32 micro-passes (32 rows/pass: 16 from wm=0, 16 from wm=1) keep gate and up in exact FP32 inside
   // 34 KiB of mainloop shared memory, avoiding intermediate BF16 rounding before silu(gate) * up.
   const std::int32_t* acc = reinterpret_cast<const std::int32_t*>(accum.data());
   const int row_in_step = tid >> 4, col_vec = (tid & 15) * 8;
@@ -694,7 +694,7 @@ void launch_multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (x.rows == 0) return;
-  // [Agent] Smaller-L2 GPUs (< 32 MiB, e.g. 3090 6 MiB) prefer Swizzle<4> on tall/large-M projections to avoid L2 thrash,
+  // Smaller-L2 GPUs (< 32 MiB, e.g. 3090 6 MiB) prefer Swizzle<4> on tall/large-M projections to avoid L2 thrash,
   // while large-L2 GPUs (>= 32 MiB, e.g. 4090 72 MiB) saturate L2 reuse with Swizzle<8>. Numerically bit-identical.
   if (device_l2_bytes() < (32ull << 20) && x.rows >= 8192) launch_multiply<4>(x, w, y, stream);
   else launch_multiply<8>(x, w, y, stream);

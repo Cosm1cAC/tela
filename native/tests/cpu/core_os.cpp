@@ -18,15 +18,6 @@ namespace os = h3::os;
 
 namespace {
 
-void set_test_env(const char* key, const char* value) {
-#ifdef _WIN32
-  _putenv_s(key, value ? value : "");
-#else
-  if (value) ::setenv(key, value, 1);
-  else ::unsetenv(key);
-#endif
-}
-
 struct EnvRestore {
   std::string key;
   std::string prev;
@@ -38,7 +29,10 @@ struct EnvRestore {
       had = true;
     }
   }
-  ~EnvRestore() { set_test_env(key.c_str(), had ? prev.c_str() : nullptr); }
+  ~EnvRestore() {
+    if (had) os::set_env(key.c_str(), prev.c_str());
+    else os::unset_env(key.c_str());
+  }
 };
 
 void test_mapped_file() {
@@ -101,13 +95,13 @@ void test_hugepage() {
 
 void test_host_memory() {
   EnvRestore guard("H3_HOST_RAM_MB");
-  set_test_env("H3_HOST_RAM_MB", nullptr);
+  os::unset_env("H3_HOST_RAM_MB");
   const std::size_t total = os::host_mem_total_bytes();
   const std::size_t avail = os::host_mem_available_bytes();
   require(total > (std::size_t(64) << 20), "host_mem_total_bytes > 64 MiB");
   require(avail > 0 && avail <= total, "0 < host_mem_available_bytes <= total");
 
-  set_test_env("H3_HOST_RAM_MB", "4096");
+  os::set_env("H3_HOST_RAM_MB", "4096");
   constexpr std::size_t kOverride = std::size_t(4096) << 20;
   require(os::host_mem_total_bytes() == kOverride, "H3_HOST_RAM_MB overrides total");
   require(os::host_mem_available_bytes() > 0 && os::host_mem_available_bytes() <= kOverride,
@@ -119,8 +113,10 @@ void test_paths_env_tty() {
   require(!exe_dir.empty() && fs::is_directory(exe_dir), "executable_dir is an existing directory");
 
   EnvRestore env_guard("H3_CORE_OS_TEST_VAR");
-  set_test_env("H3_CORE_OS_TEST_VAR", "sfumato-v0.1");
+  os::set_env("H3_CORE_OS_TEST_VAR", "sfumato-v0.1");
   require(os::env_var("H3_CORE_OS_TEST_VAR") == "sfumato-v0.1", "env_var returns set value");
+  os::unset_env("H3_CORE_OS_TEST_VAR");
+  require(os::env_var("H3_CORE_OS_TEST_VAR").empty(), "unset_env clears value");
   require(os::env_var("H3_DEFINITELY_UNSET_VAR_987654").empty(), "env_var returns empty for unset");
   require(os::env_var(nullptr).empty(), "env_var(nullptr) returns empty");
 
@@ -158,6 +154,18 @@ void test_subprocess() {
   const std::string wrong = "wrong-token\n";
   require(os::run_subprocess_stdin(ok_cmd, wrong.data(), wrong.size()) != 0, "run_subprocess_stdin reports non-zero");
   require(!check::error_of([] { (void)os::run_subprocess_stdin({}, nullptr, 0); }).empty(), "empty argv throws");
+
+#ifdef _WIN32
+  const std::vector<std::string> out_cmd = {"cmd.exe", "/c", "echo tela_os_proc_ok && echo tela_os_err_ok 1>&2"};
+#else
+  const std::vector<std::string> out_cmd = {"/bin/sh", "-c", "echo tela_os_proc_ok; echo tela_os_err_ok >&2"};
+#endif
+  os::Process proc(out_cmd, false, true, true);
+  const std::vector<std::uint8_t> raw = proc.read_all();
+  require(proc.finish() == 0, "os::Process exited 0");
+  const std::string text(raw.begin(), raw.end());
+  require(text.find("tela_os_proc_ok") != std::string::npos && text.find("tela_os_err_ok") != std::string::npos,
+          "os::Process captured stdout+stderr: " + text);
 }
 
 }  // namespace

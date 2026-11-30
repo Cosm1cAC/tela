@@ -63,16 +63,14 @@ std::string find_codec_ffmpeg(const fs::path& override_path) {
     if (!usable(env)) throw std::runtime_error("codecopsd: H3_CODEC_FFMPEG not executable: " + env);
     return env;
   }
+  if (const std::string data = os::env_var("H3_DATA"); !data.empty()) {
+    const fs::path cand = fs::path(data) / "tools/ffmpeg-7.0.2";
+    if (usable(cand)) return cand.string();
+  }
   if (const fs::path dir = os::executable_dir(); !dir.empty()) {
-    for (const char* rel : {"tools/ffmpeg-7.0.2", "../tools/ffmpeg-7.0.2", "../../tools/ffmpeg-7.0.2",
-                            "../../../h3-engine-data/tools/ffmpeg-7.0.2", "../../../../h3-engine-data/tools/ffmpeg-7.0.2",
-                            "../../../../../h3-engine-data/tools/ffmpeg-7.0.2"}) {
+    for (const char* rel : {"tools/ffmpeg-7.0.2", "../tools/ffmpeg-7.0.2", "../../tools/ffmpeg-7.0.2"}) {
       if (usable(dir / rel)) return (dir / rel).string();
     }
-  }
-  if (const fs::path home = os::home_dir(); !home.empty()) {
-    const fs::path cand = home / "h3-engine-data/tools/ffmpeg-7.0.2";
-    if (usable(cand)) return cand.string();
   }
   return "ffmpeg";
 }

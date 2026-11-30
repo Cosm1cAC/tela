@@ -20,7 +20,7 @@ constexpr float log2_e = 1.4426950408889634f;
 
 using namespace h3::attn::ptx;
 
-// [Agent] head_dim 72 is padded to 80 in MMA registers and stored at a 176-byte (11-chunk) smem row stride: 176/4 = 44
+// head_dim 72 is padded to 80 in MMA registers and stored at a 176-byte (11-chunk) smem row stride: 176/4 = 44
 // = 12 mod 32 banks, so 8 consecutive rows hit all 8 distinct 4-bank groups with zero bank conflicts and no XOR wrap.
 // Power-of-two head dims (64, 128) use classic XOR swizzle at zero byte overhead.
 template <int D>
@@ -59,7 +59,7 @@ __device__ __forceinline__ void copy_head(__nv_bfloat16* dst, const __nv_bfloat1
   }
 }
 
-// [Agent] 8 warps per CTA; when q_heads == kv_heads and kv_out == nullptr (VAE decoder / vision), adjacent warps pair
+// 8 warps per CTA; when q_heads == kv_heads and kv_out == nullptr (VAE decoder / vision), adjacent warps pair
 // Q[h] and K[h] of the same row and head so interleaved [q|k|v] cache lines are touched once instead of twice.
 template <int D>
 __global__ void prepare_kernel(Args a) {
@@ -300,7 +300,7 @@ __device__ __forceinline__ void accumulate_pv(uint32_t v_smem, const uint32_t (&
   }
 }
 
-// [Agent] Two pipeline modes chosen by shared-memory footprint:
+// Two pipeline modes chosen by shared-memory footprint:
 // - D <= 72: full (K,V) multi-stage ring (3 stages = 48 KB for D=64; 2 stages = 44 KB for D=72), 1 __syncthreads() per
 //   tile, 8 warps (Br=128) x 2 CTAs/SM = 16 warps/SM.
 // - D == 128: 3-slot half-tile ring (48 KB), 4 warps (Br=64) x 2 CTAs/SM = 8 warps/SM, zero register spill.
@@ -618,7 +618,7 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
   }
 
-  // [Agent] Pick warp count from SM shared-memory budget: 8 warps (Br=128) doubles K/V reuse for head_dim <= 72 when
+  // Pick warp count from SM shared-memory budget: 8 warps (Br=128) doubles K/V reuse for head_dim <= 72 when
   // 2 CTAs fit in SMEM; head_dim 128 uses 4 warps (Br=64) so 2 CTAs fit in 100 KB SMEM with zero register spill.
   if constexpr (D <= 72) {
     if (smem_per_sm_for_current_device() >= 2 * smem_bytes_for<D, 8> + 1024) {

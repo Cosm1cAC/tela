@@ -31,7 +31,7 @@ Group group_of(const Segment& segment) {
 bool has_grid(Kind kind) { return kind == Kind::cond || kind == Kind::ref_img || kind == Kind::video; }
 bool is_audio(Kind kind) { return kind == Kind::cond_audio || kind == Kind::ref_audio || kind == Kind::audio; }
 
-// [Agent] PackedLayout builds one shape of sequence: the text, the keyframe rows (cond, cond_audio), the references
+// PackedLayout builds one shape of sequence: the text, the keyframe rows (cond, cond_audio), the references
 // (ref_img, ref_audio) in any order, then the target audio and the target video, so the kinds come in that order of
 // phases. Anything else is a list this model never sees, and the engine would run it wrong, so it is refused here.
 int phase_of(Kind kind) {
@@ -86,7 +86,7 @@ Layout regroup(std::span<const Segment> segments, std::span<const double> positi
   layout.segments.assign(segments.begin(), segments.end());
   layout.tags.assign(tags.begin(), tags.end());
 
-  // [Agent] Each group starts where the groups before it end. Walking the segments in ComfyUI's order and filling its
+  // Each group starts where the groups before it end. Walking the segments in ComfyUI's order and filling its
   // group from the front keeps ComfyUI's order inside every group, so the move is stable.
   std::array<int, group_count> next{};
   for (const Segment& s : segments) next[int(group_of(s))] += s.end - s.begin;
@@ -101,7 +101,7 @@ Layout regroup(std::span<const Segment> segments, std::span<const double> positi
     layout.ref_video_begin = next[int(Group::guide)];
     layout.ref_video_end = layout.ref_video_begin + guide_n + sheet_n;
   } else if (has_sparse_cond && guide_n == 0 && cond_a == 0) {
-    // [Agent] PCRG 3-tier: KEEP guide sits in Group::cond immediately before Group::sheet (CACHE-KV + sheet).
+    // PCRG 3-tier: KEEP guide sits in Group::cond immediately before Group::sheet (CACHE-KV + sheet).
     layout.ref_video_begin = next[int(Group::cond)];
     layout.ref_video_end = layout.ref_video_begin + cond_v + sheet_n;
   } else if (guide_n == 0) {

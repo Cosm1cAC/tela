@@ -173,7 +173,7 @@ void check_project(const Golden& g, const Safetensors& checkpoint, const std::ve
       std::printf("  %-34s to golden %.3e (bar %.3e)  to FP64: ours %.3e, golden %.3e\n", what.c_str(), std::sqrt(diff / norm), g.bar,
                   std::sqrt(ours_diff / norm), std::sqrt(golden_diff / norm));
       require(std::sqrt(diff / norm) <= g.bar, what + ": over the spread");
-      // [Agent] With the reference's own bias the golden is near FP32 rounding and ours must be no farther from the oracle;
+      // With the reference's own bias the golden is near FP32 rounding and ours must be no farther from the oracle;
       // with the exact FP16 bias the golden is the one off the oracle, so only the spread bar applies.
       if (is_reference_bias) require(std::sqrt(ours_diff / norm) <= std::sqrt(golden_diff / norm), what + ": farther from the oracle than the golden");
     }
@@ -187,10 +187,7 @@ void check_project(const Golden& g, const Safetensors& checkpoint, const std::ve
 int main() {
   return check::run("kernels_norm_golden", [] {
     const std::filesystem::path golden_dir = check::data("p01/crush-05mp");
-    const char* models = std::getenv("H3_MODELS");
-    const std::filesystem::path checkpoint_path = std::filesystem::path(models ? models : "/media/zuppif/Cancro/ComfyUI/models") /
-                                                  "diffusion_models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors";
-    if (!std::filesystem::exists(checkpoint_path)) throw check::Skip{"missing " + checkpoint_path.string()};
+    const std::filesystem::path checkpoint_path = check::checkpoint();
     std::ifstream spread_file(check::data("S1-01/published/spread-3090.json"));
     const nlohmann::json spread = nlohmann::json::parse(spread_file)["kernel_only"]["data"]["L1_blocks"];
     const Safetensors checkpoint(checkpoint_path), steps(golden_dir / "steps.safetensors");

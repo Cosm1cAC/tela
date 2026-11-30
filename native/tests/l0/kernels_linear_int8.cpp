@@ -271,7 +271,7 @@ void fill_random(Buffer<T>& buffer, Random& random) {
     CUDA_CHECK(cudaMemcpy(buffer.pointer + at, host.data(), std::min(pool, buffer.count - at) * sizeof(T), cudaMemcpyHostToDevice));
 }
 
-// [Agent] The 3090 is power-bound: a few calls run at boost clock and look faster than the minutes of GEMMs of a render do. So
+// The 3090 is power-bound: a few calls run at boost clock and look faster than the minutes of GEMMs of a render do. So
 // the call runs back to back for `seconds`, in samples of about 5 ms each, and the median of the second half is kept, once the
 // clocks have settled. Returns milliseconds per call.
 template <class Call>

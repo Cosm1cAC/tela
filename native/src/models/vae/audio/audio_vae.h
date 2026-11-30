@@ -87,7 +87,7 @@ struct Model : Layout {
   Model& operator=(const Model&) = delete;
 };
 
-// [Agent] Pinned-host packed weights (0 MiB persistent VRAM): loaded and repacked once from disk, then copied H2D into
+// Pinned-host packed weights (0 MiB persistent VRAM): loaded and repacked once from disk, then copied H2D into
 // the front of the caller's borrowed scratch arena at encode time.
 struct HostModel : Layout {
   std::unique_ptr<Pinned> pinned;
@@ -98,7 +98,7 @@ struct HostModel : Layout {
   HostModel& operator=(const HostModel&) = delete;
 };
 
-// [Agent] BigVGAN decoder layout (32 kHz stereo vocoder: dec_in_proj -> conv_pre -> 7 upsample stages x 3 AMPBlock1 ->
+// BigVGAN decoder layout (32 kHz stereo vocoder: dec_in_proj -> conv_pre -> 7 upsample stages x 3 AMPBlock1 ->
 // activation_post -> conv_post). Packed in pinned host memory (0 MiB persistent VRAM) and loaded lazily on first
 // --audio generate render.
 struct AntiAliasAct {

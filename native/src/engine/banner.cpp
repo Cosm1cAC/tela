@@ -3,7 +3,6 @@
 #include "core/os.h"
 
 #include <array>
-#include <cstdlib>
 #include <format>
 #include <string_view>
 
@@ -12,15 +11,6 @@ namespace {
 
 constexpr int label_width = 9;  // "attention"
 constexpr int mark_rows = 5;
-
-// Official Sfumato warm monochrome tokens (tokens.css): ZERO cinnabar on the brand mark.
-constexpr std::string_view c_smoke600 = "\x1b[38;2;89;84;80m";     // #595450
-constexpr std::string_view c_smoke500 = "\x1b[38;2;132;127;122m";  // #847f7a
-constexpr std::string_view c_smoke400 = "\x1b[38;2;163;157;152m";  // #a39d98
-constexpr std::string_view c_smoke300 = "\x1b[38;2;200;195;189m";  // #c8c3bd
-constexpr std::string_view c_bone100 = "\x1b[38;2;244;239;231m";   // #f4efe7
-constexpr std::string_view c_bone_bold = "\x1b[1;38;2;244;239;231m";
-constexpr std::string_view c_reset = "\x1b[0m";
 
 std::string scale_text(double scale) {
   std::string text = std::format("{:g}", scale);
@@ -40,14 +30,14 @@ std::string join(const std::vector<Item>& items, std::string_view sep, auto&& te
 std::string gb(std::size_t bytes) { return std::format("{:.1f} GB", double(bytes) / 1e9); }
 
 // 5-row x 10-col pure-monochrome Bayer dither-to-solid square matching sfumato-mark-dark.svg (1:1 visual aspect).
-// Even rows (0,2,4): `· ░ ▒ ▓███`  |  Odd rows (1,3): ` ░ ▒ ▓████`
 std::string bayer_row_colour(int row) {
   if ((row & 1) == 0) {
     return std::format("  {}\xc2\xb7 {}\xe2\x96\x91 {}\xe2\x96\x92 {}\xe2\x96\x93{}\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88{}   ",
-                       c_smoke600, c_smoke500, c_smoke400, c_smoke300, c_bone100, c_reset);
+                       palette::smoke600, palette::smoke500, palette::smoke400, palette::smoke300, palette::bone100,
+                       palette::reset);
   }
   return std::format("   {}\xe2\x96\x91 {}\xe2\x96\x92 {}\xe2\x96\x93{}\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88{}   ",
-                     c_smoke500, c_smoke400, c_smoke300, c_bone100, c_reset);
+                     palette::smoke500, palette::smoke400, palette::smoke300, palette::bone100, palette::reset);
 }
 
 std::string_view bayer_row_ascii(int row) {
@@ -96,8 +86,6 @@ std::string banner(const Banner& b) {
       {"memory", memory},
   }};
 
-  // [Agent] 5-row x 10-col pure-monochrome Bayer dither-to-solid square on rows 0..4 (15-col gutter including margins),
-  // plain 7-bit ASCII fallback when not a TTY or NO_COLOR is set; ZERO cinnabar red anywhere on the mark.
   constexpr std::string_view blank = "               ";  // 15 spaces
   auto gutter = [&](int row) -> std::string {
     if (row >= mark_rows) return std::string(blank);
@@ -107,7 +95,7 @@ std::string banner(const Banner& b) {
   std::string text;
   if (b.is_colour) {
     text += std::format("{}{}sfumato \xc2\xb7 tela v0.1{}  {}ready in {:.1f} s{}\n",
-                        gutter(0), c_bone_bold, c_reset, c_smoke400, b.ready_s, c_reset);
+                        gutter(0), palette::bone_bold, palette::reset, palette::smoke400, b.ready_s, palette::reset);
   } else {
     text += std::format("{}sfumato - tela v0.1  ready in {:.1f} s\n", gutter(0), b.ready_s);
   }
@@ -116,8 +104,8 @@ std::string banner(const Banner& b) {
     const std::string g = gutter(int(i + 1));
     const auto& [label, value] = fields[i];
     if (b.is_colour) {
-      text += std::format("{}{}{:<{}}{}  {}{}{}", g, c_smoke500, label, label_width, c_reset,
-                          c_bone100, value, c_reset);
+      text += std::format("{}{}{:<{}}{}  {}{}{}", g, palette::smoke500, label, label_width, palette::reset,
+                          palette::bone100, value, palette::reset);
     } else {
       text += std::format("{}{:<{}}  {}", g, label, label_width, value);
     }

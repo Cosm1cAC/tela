@@ -1,4 +1,4 @@
-# [Agent] The reference's own error for the encoder's prepare pass: comfy-kitchen's group_norm_silu_pad3d (the kernel
+# The reference's own error for the encoder's prepare pass: comfy-kitchen's group_norm_silu_pad3d (the kernel
 # CausalConv3d.forward calls) against an FP64 oracle on the clips tests/l0/kernels_conv_prepare.cpp builds, same shapes
 # and the same generator, so the test can hold our error to the larger of FP16 rounding and this one. Run in the lead's
 # hold with the ComfyUI venv:  .venv/bin/python vae_prepare_reference.py <out.json> [small]

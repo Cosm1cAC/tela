@@ -40,7 +40,7 @@ using check::require;
 using linear::Format;
 using oracle::Buffer;
 
-const std::filesystem::path loras = "/media/zuppif/Cancro/ComfyUI/models/loras";
+const std::filesystem::path loras = check::models_dir() / "loras";
 const std::filesystem::path pika = loras / "pika_h3_flex_ref2va_v1_bf16.safetensors";
 const std::filesystem::path slider = loras / "MMH3-RealismSlider-V1.safetensors";
 constexpr const char* capture = "p01/crush-05mp";
@@ -89,7 +89,7 @@ struct Folded {
   float ms = 0;                           // the fold kernels alone
 };
 
-// [Agent] The load's recipe for one linear, as DESIGN 5.4 states it: a linear no list patches is copied as stored; otherwise
+// The load's recipe for one linear, as DESIGN 5.4 states it: a linear no list patches is copied as stored; otherwise
 // the stored weight is dequantized to FP32, the factors are read into scratch and folded in flag order, and the result is
 // quantized with the key's seed (the salt changes the seed to draw the same merge again with other rounding noise).
 Folded fold_linear(const Held& stored, const lora::Stack& stack, const std::string& key, std::uint64_t salt, cudaStream_t stream) {

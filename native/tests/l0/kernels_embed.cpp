@@ -34,7 +34,7 @@ struct Run {
   int failures = 0;
 };
 
-// [Agent] Our error must not exceed the reference's error on the same inputs. A kernel that is exact (a permutation, a
+// Our error must not exceed the reference's error on the same inputs. A kernel that is exact (a permutation, a
 // rounding) must also equal the reference's output bit for bit, which a smaller error alone would not show: dropping
 // the reference's BF16 rounding lowers the error against the oracle.
 void judge(Run& run, const char* name, const std::vector<double>& got, const TensorView& ref_view, const TensorView& oracle_view,
@@ -119,7 +119,7 @@ void test_denoise(Run& run, const h3::Safetensors& cases) {
   judge(run, "denoise", out.download(run.raw), cases.at("denoise.ref"), cases.at("denoise.oracle"), true);
 }
 
-// [Agent] With x = 0 and sigma = 1 the update is 1 * bf16(rows) + 0, so a latent that goes through patchify and denoise
+// With x = 0 and sigma = 1 the update is 1 * bf16(rows) + 0, so a latent that goes through patchify and denoise
 // comes back as its own BF16 rounding: this fails if either kernel moves an element to the wrong place.
 void test_round_trip(const h3::Safetensors& cases) {
   const TensorView& in = cases.at("patchify1.in");

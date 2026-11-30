@@ -41,7 +41,7 @@ __device__ Floats8 load_floats(const float* p) {
   return {{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w}};
 }
 
-// [Agent] One thread per output column: the column's 8 weights are one 16-byte load, and every row of the curve (a few
+// One thread per output column: the column's 8 weights are one 16-byte load, and every row of the curve (a few
 // rows, read as broadcasts) reuses them. The products and the sum run in FP64 and round once to FP32, which lands closer to
 // the reference's FP32 matmul than a plain FP32 FMA chain does, and the extra FP64 work is hidden by the memory traffic. The
 // order is fixed (bias, then k ascending), so a rerun is bit-identical.
@@ -59,7 +59,7 @@ __global__ void project_kernel(const float* __restrict__ curve, int n, const uin
   }
 }
 
-// [Agent] A warp takes a row at a time and keeps it in registers (up to 24 16-byte vectors per lane, so rows up to 6144
+// A warp takes a row at a time and keeps it in registers (up to 24 16-byte vectors per lane, so rows up to 6144
 // wide): one read of x from memory, then the sum of squares, then the output. The ranges are on the device, so no host
 // code knows how many rows each holds: the grid is the warps the card keeps resident, and each walks every range with a
 // stride of the whole grid. Everything runs in FP32 and the result is rounded once to BF16, where the reference rounds
@@ -101,7 +101,7 @@ modulate_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weight, f
   }
 }
 
-// [Agent] The same walk as modulate, one thread per 8-value vector: a pure stream, x read once and written once. The gate
+// The same walk as modulate, one thread per 8-value vector: a pure stream, x read once and written once. The gate
 // stays FP32 (the reference rounds it to BF16 first) and the product-sum is rounded once.
 __global__ void __launch_bounds__(block_threads)
 gate_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float* gate, int stride, const Range* ranges,
@@ -120,7 +120,7 @@ gate_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float* gat
   }
 }
 
-// [Agent] The grid is the blocks that fit on the card at once, so every warp gets rows from the first range to the last
+// The grid is the blocks that fit on the card at once, so every warp gets rows from the first range to the last
 // and there is no second wave of blocks to leave the card half empty at the end. Each launcher asks once per process
 // (a static), so no launch pays for the occupancy query.
 int resident_blocks(const void* kernel) {

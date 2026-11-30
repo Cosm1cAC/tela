@@ -41,7 +41,7 @@ __global__ void __launch_bounds__(256)
   reinterpret_cast<uint4*>(out)[idx] = detail::pack8_bf16(v);
 }
 
-// [Agent] Vectorized rank-1 dot product (e.g. RealismSlider): mid[row] = bf16(dot(x[row], a)), 1 warp per row, 0 spills.
+// Vectorized rank-1 dot product (e.g. RealismSlider): mid[row] = bf16(dot(x[row], a)), 1 warp per row, 0 spills.
 __global__ void __launch_bounds__(256)
     rank1_dot_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ a,
                      __nv_bfloat16* __restrict__ mid, int rows, int cols) {
@@ -64,7 +64,7 @@ __global__ void __launch_bounds__(256)
   if (lane == 0) mid[warp] = __float2bfloat16_rn(sum);
 }
 
-// [Agent] Vectorized rank-1 outer product accumulate: y[row, col] += (scale * mid[row]) * b[col] (8 BF16s/thread, 0 spills).
+// Vectorized rank-1 outer product accumulate: y[row, col] += (scale * mid[row]) * b[col] (8 BF16s/thread, 0 spills).
 __global__ void __launch_bounds__(256)
     rank1_outer_add_kernel(const __nv_bfloat16* __restrict__ mid, const __nv_bfloat16* __restrict__ b,
                            __nv_bfloat16* __restrict__ y, int rows, int out_rows, float scale) {

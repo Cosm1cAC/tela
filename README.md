@@ -7,23 +7,20 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/sfumato-ai/tela/releases"><strong>Release v0.1.0 (Beta)</strong></a>
+  <a href="https://github.com/sfumato-ai/tela/releases"><strong>Release v0.1.0</strong></a>
   &nbsp;·&nbsp;
   <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><strong>Weights (11.77 GB INT4)</strong></a>
   &nbsp;·&nbsp;
   <a href="https://huggingface.co/datasets/sfumato-ai/tela-showcase"><strong>Full-HD Showcase &amp; Metrics</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/sfumato-ai/ComfyUI-Tela"><strong>ComfyUI-Tela Node</strong></a>
+  <strong>ComfyUI-Tela (coming soon)</strong>
   &nbsp;·&nbsp;
   <a href="docs/calibration.md"><strong>Calibration</strong></a>
   &nbsp;·&nbsp;
   <a href="skills/tela/SKILL.md"><strong>Agent Skill</strong></a>
 </p>
 
-# tela *(Public Beta · v0.1.0)*
-
-> [!NOTE]
-> **Public Beta (`v0.1.0`):** `tela` is under active development — CLI flags, server JSON fields, and checkpoint recipes may evolve before `v1.0`. Please open an issue with `tela doctor --json` output if you hit any edge case on your GPU.
+# tela
 
 **ComfyUI and Python/PyTorch leave nearly half your GPU on the table — wasting VRAM on framework overhead, burning 18 s on cold loads, and OOMing below 16 GB.**
 `tela` replaces the entire stack with one bare-metal C++20/CUDA binary for MiniMax-H3: **+81% faster than ComfyUI**, zero Python/PyTorch/libtorch, and zero-OOM streaming of the full ~54B stack down to **6 GB VRAM** (+0.0–0.6% overhead).
@@ -85,7 +82,7 @@ Every row uses the exact same `dama_sheet_final.png` (`<Picture 1>`), motion gui
 
 What happens when a shot stretches past 3 seconds? Naive full-sequence attention explodes quadratically in VRAM and OOMs. `tela` implements **per-step MultiDiffusion temporal context windows** (`--window-frames 141 --window-overlap 39 --window-rope local`) on MiniMax-H3's `5k+2` latent grid with pyramid blending — locking peak VRAM strictly flat at **O(1)** from 6 s all the way to **60 s (1,433 frames)** with **zero seam pops** (`ΔY_seam / ΔY_intra = 0.959×`).
 
-| Real 10.1 s Motion Guide (`243 f` · 48 kHz Audio) | ★ `tela` MultiDiffusion 2-Window Output (`W4A8` · `243 f` · 0 Seam Pop) | Flat-VRAM Scaling Verified on RTX 4090 (0.92 MP) |
+| Real 10.1 s Motion Guide (`243 f` · 48 kHz Audio) | ★ `tela` MultiDiffusion 2-Window Output (`W4A8` · `243 f` · 0 Seam Pop) | Flat-VRAM Scaling (W4A4 Folded · 0.92 MP · RTX 4090) |
 |:---:|:---:|:---|
 | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/guide-crush-10s-real.gif" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/guide-crush-10s-real.mp4)<br>Full `crush-source.mp4` (`10.125 s`) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/dama_crush_10s_windowed_w4a8.gif" width="185">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/dama_crush_10s_windowed_w4a8.mp4)<br>**2 windows** · DiT 171.5 s · Dec 9.3 s · 20.4 GB | **5.9 s (1 win):** 17,425 MiB · 61.4 s DiT<br>**10.1 s (2 win):** 17,423 MiB · **123.6 s DiT** *(−18.3 s faster than full-seq!)*<br>**20.0 s (5 win):** 17,423 MiB (**−0.01%**) · 311.5 s DiT<br>**60.0 s (14 win · 1,433 f):** **17,423 MiB (−0.01% O(1))** · **1.001× linear** · seam `0.959×` |
 
@@ -99,11 +96,11 @@ Can one video engine beat dedicated image generators at **4 MP**, scale all the 
 
 The `8.09 MP` and `16.15 MP` renders below use `tela`'s native 2D **`--image-vae ostris_h3_image_vae_fp16.safetensors`** decoder (**0.38 s** decode at 8 MP, **0.73 s** at 16 MP — **8.2–8.7× faster** than 3D Video VAE and **−68% 16 px patch grid**, see discovery below).
 
-| Scene (`--ref dama_sheet_final.png:640x768`) | 1.5 MP INT8 (1088×1472) | 4 MP INT8 (1728×2368) | ★ 4 MP W4A8 (11.9 GB) | ★ Native 8.09 MP (`--image-vae` · 2432×3328) |
-|:---:|:---:|:---:|:---:|:---:|
-| **1 · Milan Sidewalk Café** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_milan_cafe.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_15mp_milan_cafe.png)<br>Warm **10.5 s** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_milan_cafe.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_milan_cafe.png)<br>Warm **19.1 s** (DiT 14.1 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_milan_cafe_w4a8.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_milan_cafe_w4a8.png)<br>Warm **23.3 s** (−5+ GB VRAM) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_8mp_milan_cafe_ivae.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_8mp_milan_cafe_ivae.png)<br>**32.8 s** (DiT 27.4 s · **Dec 0.48 s**) |
-| **2 · Tokyo Shinjuku Neon** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_tokyo_neon.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_15mp_tokyo_neon.png)<br>Warm **10.5 s** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_tokyo_neon.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_tokyo_neon.png)<br>Warm **18.5 s** (DiT 13.6 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_tokyo_neon_w4a8.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_tokyo_neon_w4a8.png)<br>Warm **21.9 s** (DiT 18.2 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_8mp_tokyo_neon_ivae.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_8mp_tokyo_neon_ivae.png)<br>**30.3 s** (DiT 27.0 s · **Dec 0.38 s**) |
-| **3 · Milan Art Gallery Flash** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_gallery_flash.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_15mp_gallery_flash.png)<br>Warm **10.4 s** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_gallery_flash.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_gallery_flash.png)<br>Warm **18.6 s** (DiT 13.6 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_gallery_flash_w4a8.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_gallery_flash_w4a8.png)<br>Warm **22.1 s** (DiT 18.3 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_8mp_gallery_flash_ivae.jpg" width="165">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_8mp_gallery_flash_ivae.png)<br>**29.6 s** (DiT 27.1 s · **Dec 0.38 s**) |
+| Scene (`--ref dama_sheet_final.png:640x768`) | 4 MP INT8 (1728×2368) | ★ 4 MP W4A8 (11.9 GB) | ★ Native 8.09 MP (`--image-vae` · 2432×3328) |
+|:---:|:---:|:---:|:---:|
+| **1 · Milan Sidewalk Café** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_milan_cafe.jpg" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_milan_cafe.png)<br>Warm **19.1 s** (DiT 14.1 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_milan_cafe_w4a8.jpg" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_milan_cafe_w4a8.png)<br>Warm **23.3 s** (−5+ GB VRAM) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_8mp_milan_cafe_ivae.jpg" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_8mp_milan_cafe_ivae.png)<br>**32.8 s** (DiT 27.4 s · **Dec 0.48 s**) |
+| **2 · Tokyo Shinjuku Neon** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_tokyo_neon.jpg" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_tokyo_neon.png)<br>Warm **18.5 s** (DiT 13.6 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_tokyo_neon_w4a8.jpg" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_tokyo_neon_w4a8.png)<br>Warm **21.9 s** (DiT 18.2 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_8mp_tokyo_neon_ivae.jpg" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_8mp_tokyo_neon_ivae.png)<br>**30.3 s** (DiT 27.0 s · **Dec 0.38 s**) |
+| **3 · Milan Art Gallery Flash** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_gallery_flash.jpg" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_gallery_flash.png)<br>Warm **18.6 s** (DiT 13.6 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_4mp_gallery_flash_w4a8.jpg" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_4mp_gallery_flash_w4a8.png)<br>Warm **22.1 s** (DiT 18.3 s) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_8mp_gallery_flash_ivae.jpg" width="210">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_8mp_gallery_flash_ivae.png)<br>**29.6 s** (DiT 27.1 s · **Dec 0.38 s**) |
 
 **Single-Pass Native `16.15 MP` (`3456×4672` · 0 Upscaler · 0 LoRA · Spark Auto-ON + `--image-vae`):** MiniMax-H3 packs `32×32` px per DiT token, so `1.5–8.09 MP` stills (`≤ 8,384` rows) stay lossless dense (`< min_rows 12,288`; forcing `--spark-min-rows 0` at 8 MP saves `−11.2%` DiT at `23.01 dB`). At **`16.15 MP` (`16,248` tokens)**, Spark sparse attention (`top-k 20%`) engages natively — rendering a full **`3456×4672`** single-pass photograph on one RTX 4090 in **49.2 s DiT + 0.73 s Image VAE decode (`54.8 s` total)** with zero `16×16` bokeh grid!
 
@@ -168,13 +165,24 @@ export PATH="$HOME/.local/bin:$PATH"
 tela --version   # sfumato tela 0.1.0 (abi v2)
 ```
 
-**Or build from source** (CUDA 12.8+, CMake 3.28+, Ninja, `g++-13`/`g++-15` or MSVC 2022):
+**Runtime requirements (prebuilt binaries):**
+- **GPU:** NVIDIA Ampere / Ada / Blackwell (`sm_86`, `sm_89`, `sm_120`; 6 GB–24+ GB VRAM) with NVIDIA driver + CUDA 12.x `libcublasLt` (already present if you have CUDA Toolkit 12.x or PyTorch/ComfyUI `cu12*`).
+- **OS:** Linux x86_64 binaries are compiled on Ubuntu 22.04 with static `libstdc++` and bundled `libcudart.so.12` so they run across Ubuntu 22.04/24.04, Debian 12+, Arch, Fedora, Pop!_OS, RunPod, and Vast.ai. Windows x86_64 binaries target Windows 10/11.
+- **Media:** `ffmpeg` and `ffprobe` on `PATH` for MP4 video/audio muxing (`tela doctor` verifies everything in one command).
+
+**Or build from source** (CUDA Toolkit 12.8+, CMake 3.28+, Ninja, `g++-13`/`g++-15` on Linux or MSVC 2022 on Windows):
 
 ```bash
 git clone https://github.com/sfumato-ai/tela.git && cd tela
-cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="86;89;120"
+
+# Fast single-GPU local build (auto-detects your GPU arch; on Ubuntu 22.04 pass -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13)
+cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build build --parallel && cmake --install build --prefix ~/.local
+
+# Optional: verify CPU unit tests (zero GPU required)
+ctest --test-dir build -L cpu --output-on-failure
 ```
+> For portable multi-GPU release fatbins, replace `-DCMAKE_CUDA_ARCHITECTURES=native` with `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`. On Windows, run the same `cmake` commands from an **x64 Native Tools Command Prompt for VS 2022**.
 
 ### 2. Model Directory & Weights
 
@@ -187,29 +195,60 @@ $H3_MODELS/
 │   ├── Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors # optional 21 GB INT8 oracle (Ref2VA & stills)
 │   └── minimax_h3_fl2va_pruned_int8_convrot.safetensors           # optional 21 GB FL2VA base (pure T2V & pi-H3)
 ├── text_encoders/
-│   └── qwen3-vl-32b-instruct-int8/                                # Qwen3-VL 32B multimodal encoder
+│   └── qwen3vl_32b_minimax_h3_int8_convrot.safetensors            # Qwen3-VL 32B multimodal encoder
 ├── vae/
-│   ├── minimax_h3_video_vae_bf16.safetensors                      # 2.4B ViT3D Video VAE (video & fallback)
+│   ├── minimax_h3_video_vae_fp16.safetensors                      # 2.4B ViT3D Video VAE (encode & fallback)
+│   ├── minimax_h3_video_vae_int8_convrot.safetensors              # 2.4B ViT3D Video VAE INT8/INT4 decoder
 │   ├── ostris_h3_image_vae_fp16.safetensors                       # optional 1.11 GB 2D Image VAE (auto for stills: 8× faster, −68% grid)
 │   ├── minimax_h3_image_vae_fp16.safetensors                      # optional 1.11 GB official 2D Image VAE (max sharpness stills)
-│   └── minimax_h3_audio_vae_bf16.safetensors                      # BigVGAN Audio VAE
+│   └── minimax_h3_audio_vae_fp32.safetensors                      # BigVGAN Audio VAE
 └── loras/
     ├── pika_h3_flex_ref2va_v1_bf16.safetensors                    # 6-step Ref2VA LoRA
     ├── minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors
     └── pi_h3_{2,4}step_dwd_adapter_int8_convrot.safetensors       # optional Stanford pi-H3 DWD adapters
 ```
 
-Download the self-contained **11.77 GB** INT4 checkpoint (`0 s` calibration, `1.02 s` load) and verify your setup:
+**Download Weights** (`tela` does **not** auto-download weights — share your existing ComfyUI folder or run these verified Hugging Face commands):
 
 ```bash
 export H3_MODELS=~/ComfyUI/models
-mkdir -p "$H3_MODELS/diffusion_models"
+mkdir -p "$H3_MODELS"/{diffusion_models,text_encoders,vae,loras}
+
+# 1. Required base stack (Qwen3-VL 32B + Video VAE + BigVGAN Audio VAE)
+huggingface-cli download Comfy-Org/MiniMax-H3 \
+  text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors \
+  vae/minimax_h3_video_vae_fp16.safetensors \
+  vae/minimax_h3_video_vae_int8_convrot.safetensors \
+  vae/minimax_h3_audio_vae_fp32.safetensors \
+  --local-dir "$H3_MODELS"
+
+# 2. Flagship 11.77 GB Sfumato INT4 DiT (drives both W4A4 & W4A8; 0 s calib, 1.02 s load)
 huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
   dit/minimax-h3-ref2va-v1.3-int4.safetensors \
-  --local-dir /tmp/h3-dl --local-dir-use-symlinks False
+  --local-dir /tmp/h3-dl
 mv /tmp/h3-dl/dit/minimax-h3-ref2va-v1.3-int4.safetensors "$H3_MODELS/diffusion_models/"
 
-tela doctor   # checks GPU, sm_arch, 6–24 GB residency plan, models, cache, and ffmpeg
+# 3. Optional 1.11 GB 2D Image VAE (auto-used for --frames 1 stills: 8x faster, -68% grid)
+huggingface-cli download ostris/ostris_h3_image_vae \
+  ostris_h3_image_vae_fp16.safetensors \
+  --local-dir "$H3_MODELS/vae"
+# Or official MiniMax 2D Image VAE (max sharpness stills):
+huggingface-cli download Comfy-Org/MiniMax-H3-Image \
+  vae/minimax_h3_image_vae_fp16.safetensors \
+  --local-dir "$H3_MODELS"
+
+# 4. Optional pure T2V (FL2VA + LightX2V 8-step) & decoder-free Stanford pi-H3 DWD adapters
+huggingface-cli download Comfy-Org/MiniMax-H3 \
+  diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  loras/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors \
+  --local-dir "$H3_MODELS"
+huggingface-cli download Lakonik/pi-H3 \
+  pi_h3_4step_dwd_adapter_int8_convrot.safetensors \
+  pi_h3_2step_dwd_adapter_int8_convrot.safetensors \
+  --local-dir "$H3_MODELS/loras"
+
+# 5. Verify GPU, sm_arch, 6-24 GB residency plan, models, cache, and ffmpeg
+tela doctor
 ```
 
 ---
@@ -249,7 +288,7 @@ tela render \
 tela render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors --quant dit=int8 --quant vae-dec=int8 \
   --lora none --lora minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors:1.0 \
-  --sampler euler --cfg 1.0 --option shift=6/3 \
+  --sampler euler --cfg 1.0 --shift 6/3 \
   --knots 1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0 \
   --size 1280x704 --frames 73 --audio generate \
   --prompt @t2v_prompt.txt -o t2v.mp4
@@ -318,16 +357,16 @@ tela serve \
   --listen 127.0.0.1:8765
 
 curl -s http://127.0.0.1:8765/health
-# -> {"ok":true,"device":0,"gpu":"NVIDIA GeForce RTX 4090","vram_used_mib":12185,"vram_total_mib":24564,"resident_blocks":50}
+# -> {"ok":true,"ready":true,"abi_version":2,"gpu":"NVIDIA GeForce RTX 4090","vram_free_mb":12379,"vram_total_mb":24564,"preload_codecs":true,"renders":0}
 
 curl -s -X POST http://127.0.0.1:8765/render -H "Content-Type: application/json" -d '{
   "refs": ["/abs/sheet.png:0.92mp", "/abs/guide.mp4"],
   "prompt": "@/abs/prompt.txt", "size": "0.92mp", "seed": -1, "audio": "forced", "out": "/abs/out.mp4"
 }'
-# -> {"ok":true,"out":"/abs/out.mp4","frames":73,"width":736,"height":1312,"encode_ms":1820,"dit_ms":33560,"decode_ms":2730,"total_ms":38940}
+# -> {"ok":true,"out":"/abs/out.mp4","wall_ms":38940.0,"dit_ms":33560.0,"encode_ms":1820.0,"pack_ms":12.4,"restore_ms":0.0,"sample_ms":33560.0,"decode_ms":2730.0,"io_ms":818.0,"cache_hit":false,"frames":73,"width":736,"height":1312,"audio_samples":144000,"audio_rate":48000}
 
 curl -s -X POST http://127.0.0.1:8765/free
-# -> {"ok":true,"freed_mib":12994}
+# -> {"ok":true,"vram_free_mb":24100,"vram_total_mb":24564}
 ```
 
 ---
@@ -361,9 +400,9 @@ All metrics are real wall-clock measurements on **RTX 4090 (`sm_89`, 400 W)** an
 
 ---
 
-## ComfyUI Drop-In Node (`sfumato-ai/ComfyUI-Tela`)
+## ComfyUI Drop-In Node (`ComfyUI-Tela` · coming soon)
 
-Want **11.77 GB** MiniMax-H3 `W4A4` & `W4A8` inside ComfyUI with **zero `nvcc` and zero `libtorch`**? Install [**`sfumato-ai/ComfyUI-Tela`**](https://github.com/sfumato-ai/ComfyUI-Tela) — ships prebuilt pure-CUDA `libtela_w4a4.so` / `tela_w4a4.dll` (8 C ABI symbols, 0 register spills across 161 kernels) with a drop-in **`Load MiniMax-H3 INT4 (Tela)`** node and full native `LoraLoader` / `rgthree` support (208/208 LoRA keys bit-exact).
+Want **11.77 GB** MiniMax-H3 `W4A4` & `W4A8` inside ComfyUI with **zero `nvcc` and zero `libtorch`**? `ComfyUI-Tela` (coming soon) — ships prebuilt pure-CUDA `libtela_w4a4.so` / `tela_w4a4.dll` (8 C ABI symbols, 0 register spills across 161 kernels) with a drop-in **`Load MiniMax-H3 INT4 (Tela)`** node and full native `LoraLoader` / `rgthree` support (208/208 LoRA keys bit-exact).
 
 | ComfyUI Loader (RTX 4090 · 3 s 73 f 0.50 MP + Pika LoRA) | Model VRAM | Peak VRAM | PSNR vs INT8 | Unload Leak |
 |---|---:|---:|---:|---:|
@@ -407,7 +446,7 @@ Everything engineered from scratch in C++20/CUDA inside `tela`:
 - **Virtual Memory Management (`cudaMallocAsync` / VMM Heap) & `POST /free`:** Zero fragmentation, 0 MiB drift across 10 consecutive renders, and 12.69 GiB instant VRAM eviction with 473 ms restore.
 
 ### 6. Modalities, Samplers, CLI UX & Cross-Platform Engineering
-- **All Modalities in One Binary:** Ref2VA, Multi-Ref (`<Picture 1..N>` + `<Video 1>`), I2V, FL2VA T2V + Audio, 1.5–8.09 MP Zero-Shot Ref-to-Image, T2I, and `pi-H3` DWD; supports `lcm`, `euler` + `--cfg` + `--prompt-neg` + dual-clock `--option shift=V/A`, and `piflow` samplers with arbitrary `--knots`.
+- **All Modalities in One Binary:** Ref2VA, Multi-Ref (`<Picture 1..N>` + `<Video 1>`), I2V, FL2VA T2V + Audio, 1.5–8.09 MP Zero-Shot Ref-to-Image, T2I, and `pi-H3` DWD; supports `lcm`, `euler` + `--cfg` + `--prompt-neg` + dual-clock `--shift V/A`, and `piflow` samplers with arbitrary `--knots`.
 - **Live HUD, Looping Video Mini-GIF & Kitty Graphics Sharp Preview:** Live 24-bit TrueColor half-block terminal denoising preview (animating 5–8 video keyframes at 4.5 fps during video renders!) that snaps instantaneously on decode completion from the in-memory RGB buffer into a **razor-sharp inline photo** (max 256 px long edge, ~145 KB payload, `<3 ms` CPU, 0 disk reads) via zero-dependency **Kitty Graphics Protocol** (`a=T,f=24`, auto-detected in Ghostty / Kitty / WezTerm / Konsole, override via `TELA_PREVIEW_PROTO=kitty|ansi`, `NO_COLOR` 7-bit fallback); optional `-o` auto-naming into `$TELA_OUTPUT_DIR`, `--seed -1` cryptographic RNG, `tela doctor [--json]`, 77 ms clean `SIGINT` exit.
 - **Portable Linux + Windows C++20 & Clean C ABIs:** Zero-dependency `core/os` layer, 14-symbol `libh3` / `libtela` ABI v2 + 8-symbol standalone `libtela_w4a4.so` / `tela_w4a4.dll` (`-fvisibility=hidden`, version-scripted, `$ORIGIN` RPATH), GitHub Actions fatbin CI (`sm_86;89;120`).
 - **Verification Gates:** 29/29 CPU CTests PASS under ASan+UBSan+LSan (0 leaks) + 6/6 GPU `MiniMaxH3ImageVAE` parity tests (`60.05–61.74 dB` vs PyTorch FP16), `compute-sanitizer` (`memcheck` + `racecheck`) 0 errors / 0 hazards, 0 compiler warnings (`g++-13`, `g++-15`, MSVC 2022), 7/7 dual-GPU `h3-validate` PASS.
@@ -436,6 +475,7 @@ Everything engineered from scratch in C++20/CUDA inside `tela`:
 | `--prompt-neg <text\|@file>` | empty | Negative prompt (used when `--cfg > 1.0`) |
 | `-o <path>` | auto in `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |
 | `--size <WxH\|Xmp>` | `0.92mp` | Output resolution (e.g. `1280x704`, `1728x2368`, `2432x3328`, `0.92mp`) |
+| `--width <px>`, `--height <px>` | from `--size` | Explicit output width / height in pixels (multiples of 32; alternative to `--size WxH`) |
 | `--frames <N>` | auto (`1` for image ext, guide len for video) | Frame count (`1` for stills, `17k+5` e.g. `73`, `124`, `209`, `243` for video) |
 | `--seed <N>` | `0` | Deterministic RNG seed (`-1` for cryptographic random seed) |
 | `--sampler <name>` | `lcm` | `lcm`, `euler`, or `piflow` |
@@ -498,4 +538,4 @@ Every paper, algorithm, model, and open-source reference implemented or used in 
 
 ## License
 
-Built by **Sfumato AI** ([`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)). MiniMax-H3 base weights remain subject to the MiniMax-H3 Community License Agreement.
+Licensed under the **Apache License 2.0** — see [`LICENSE`](LICENSE). Built by **Sfumato AI** ([`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)). MiniMax-H3 base weights remain subject to the MiniMax-H3 Community License Agreement.

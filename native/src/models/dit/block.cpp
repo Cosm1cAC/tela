@@ -10,7 +10,7 @@
 namespace h3::model {
 namespace {
 
-// [Agent] Ranges are sorted by begin and a block that skips rows skips the reusable tail, which starts on a segment
+// Ranges are sorted by begin and a block that skips rows skips the reusable tail, which starts on a segment
 // boundary, so the ranges it touches are a prefix and none straddles the cut.
 int count_ranges(const Modulation& mod, int rows) {
   return int(std::count_if(mod.ranges.begin(), mod.ranges.end(), [&](const norm::Range& range) { return range.begin < rows; }));

@@ -34,7 +34,7 @@ void run_head(const __nv_bfloat16* x, int n, const __nv_bfloat16* norm_weight, f
 // calculate_denoised on the model output, which the reference rounds to BF16 (its output dtype) before the sampler.
 void denoise(const float* rows, int t, int h, int w, const float* x, float sigma, float* out,
              cudaStream_t stream);
-// [Agent] The denoised audio latent in carried space from audio_head rows [2 * audio_t, 32]: implements MiniMaxH3Model
+// The denoised audio latent in carried space from audio_head rows [2 * audio_t, 32]: implements MiniMaxH3Model
 // FLOW_AV carried-velocity transform and CONST calculate_denoised (matches video denoise when audio_scale == 1).
 void denoise_audio(const float* rows, int audio_t, const float* x_audio, float sigma_v, float sigma_a,
                    float audio_scale, float* out, cudaStream_t stream);

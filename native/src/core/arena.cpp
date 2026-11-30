@@ -32,7 +32,7 @@ Placement place(std::span<const Slot> slots, std::size_t align) {
   result.offsets.assign(slots.size(), 0);
   std::vector<std::size_t> placed;
   for (std::size_t i : order) {
-    // [Agent] Walk the byte ranges of the placed slots that are alive at the same time, lowest first, and take the first
+    // Walk the byte ranges of the placed slots that are alive at the same time, lowest first, and take the first
     // gap that holds this slot: the lowest aligned offset that overlaps none of them.
     std::vector<std::size_t> rivals;
     for (std::size_t j : placed)

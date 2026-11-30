@@ -17,6 +17,7 @@
 namespace h3 {
 
 enum class Dtype : std::uint8_t { f32, f16, bf16, i8, u8, i32, i64, f64 };
+const char* dtype_name(Dtype dtype);
 
 struct TensorView {
   Dtype dtype;
@@ -36,6 +37,7 @@ class Safetensors {
   bool has(std::string_view name) const;
   const TensorView& at(std::string_view name) const;  // throws "<file>: no tensor <name>"
   const std::vector<std::string>& names() const { return names_; }
+  const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }
 
  private:
   std::filesystem::path file_;
@@ -43,6 +45,7 @@ class Safetensors {
   std::size_t map_bytes_ = 0;
   std::vector<std::string> names_;
   std::unordered_map<std::string, TensorView> tensors_;
+  std::unordered_map<std::string, std::string> metadata_;
 };
 
 // Reads `name` into `dst` (exact `count` elements), converting across F32 / F16 / BF16 (or copying I8).

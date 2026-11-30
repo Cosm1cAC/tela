@@ -64,16 +64,11 @@ Err compare_half_f32(const __half* a, const float* b, std::size_t n) {
 }
 
 std::filesystem::path find_vae_checkpoint() {
-  if (const char* env = std::getenv("H3_VAE")) return env;
-  const char* home = std::getenv("HOME");
-  for (const std::filesystem::path& p : {
-           std::filesystem::path("/media/zuppif/Cancro/ComfyUI/models/vae/minimax_h3_video_vae_fp16.safetensors"),
-           home ? std::filesystem::path(home) / "ComfyUI/models/vae/minimax_h3_video_vae_fp16.safetensors"
-                : std::filesystem::path{},
-       }) {
-    if (!p.empty() && std::filesystem::exists(p)) return p;
+  if (const std::string env = h3::os::env_var("H3_VAE"); !env.empty()) {
+    if (std::filesystem::exists(env)) return env;
+    throw check::Skip{"missing " + env};
   }
-  throw check::Skip{"no video VAE checkpoint (set H3_VAE)"};
+  return check::model("vae/minimax_h3_video_vae_fp16.safetensors");
 }
 
 std::vector<std::uint8_t> pixels_f32_to_u8(const std::vector<float>& px) {
@@ -102,8 +97,7 @@ int main() {
     const Safetensors sheet92(check::data("r3cap/crush-092mp/sheet.safetensors"));
     const Safetensors sheet05(check::data("r3cap/crush-05mp/sheet.safetensors"));
     const Safetensors guide_cap(check::data("r3cap/crush-092mp/guide.safetensors"));
-    const char* root_env = std::getenv("H3_DATA");
-    const std::filesystem::path guide_ref_path = std::filesystem::path(root_env ? root_env : "/media/zuppif/Cancro/h3-engine-data") / "R3-VAE/references/encode-guide.safetensors";
+    const std::filesystem::path guide_ref_path = check::data_root() / "R3-VAE/references/encode-guide.safetensors";
     std::unique_ptr<Safetensors> guide_ref = std::filesystem::exists(guide_ref_path) ? std::make_unique<Safetensors>(guide_ref_path) : nullptr;
     const Safetensors oracle_mom(check::data("R3-VAE/references/oracle-encode-moments.safetensors"));
 
@@ -189,7 +183,7 @@ int main() {
 
       CUDA_CHECK(cudaFree(scratch));
 
-      // [Agent] Low-VRAM budget (< 2,000 MiB) drops guide tile batch B=2 -> B=1 (<= 1,250 MiB, O(1) at 60s, bit-identical).
+      // Low-VRAM budget (< 2,000 MiB) drops guide tile batch B=2 -> B=1 (<= 1,250 MiB, O(1) at 60s, bit-identical).
       enc.set_vram_budget(std::size_t(1500) << 20);
       const std::size_t low_sb = enc.scratch_bytes(73, 640, 384);
       const std::size_t low_sb_60s = enc.scratch_bytes(1433, 640, 384);

@@ -9,7 +9,7 @@
 namespace h3::vae {
 namespace {
 
-// [Agent] Same 256-wide ConvRot Hadamard H = (H4/2)^{x4} as kernels/linear/int8.cu, allowing RMSNorm and INT8
+// Same 256-wide ConvRot Hadamard H = (H4/2)^{x4} as kernels/linear/int8.cu, allowing RMSNorm and INT8
 // activation quantization to fuse into one register-resident pass over the 2048-wide hidden state (8 warps x 256).
 __device__ __forceinline__ void rotate_group_256(float (&x)[8]) {
 #pragma unroll
@@ -370,7 +370,7 @@ __global__ void denorm_pack_tiles_kernel(const float* __restrict__ latent, const
 }
 
 
-// [Agent] Unified TileShare transition after layer k-1: lock-free weighted FP32 accumulation across tile groups
+// Unified TileShare transition after layer k-1: lock-free weighted FP32 accumulation across tile groups
 // [tg, tg+B). Single-pass (tg==0 && is_last) skips x_accum_f32; multi-pass low-VRAM accumulates exact FP32 in the same
 // ascending tile order so 1 GiB low-VRAM matches 24 GB bit-for-bit, fusing RMSNorm + H_128 + INT4 quant on is_last.
 __global__ void __launch_bounds__(256)

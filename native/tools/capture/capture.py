@@ -49,7 +49,7 @@ except ImportError:
     torch = None
 
 REPO = Path(__file__).resolve().parents[3]
-DATA = Path(os.environ.get("H3_DATA", "/media/zuppif/Cancro/h3-engine-data"))
+DATA = Path(os.environ.get("H3_DATA", "."))
 SIZE_TAGS = {"0.5": "05", "0.92": "092"}
 STEPS, OPS_STEPS, OPS_BLOCKS = 6, (0, 2), (0, 1, 49)
 KINDS = ["text", "cond", "cond_audio", "ref_img", "ref_audio", "audio", "video"]
@@ -62,7 +62,7 @@ WEIGHT_BLOCKS = (0, 49)
 
 # ---------------------------------------------------------------- the files' contract (standard library only)
 
-# [Agent] A shape is a tuple of ints and symbols. Symbols (rows, text, ...) must take one value across the whole request, so the
+# A shape is a tuple of ints and symbols. Symbols (rows, text, ...) must take one value across the whole request, so the
 # check catches a tensor from another render as well as a wrong rank.
 REQUEST = {
     "segments": ("I32", ("n", 6)), "positions": ("F64", ("rows", 3)), "tags": ("U8", ("text",)), "text": ("BF16", ("text", TEXT_DIM)),
@@ -83,7 +83,7 @@ def block_spec():
             (("x_in", HIDDEN), ("norm1_out", HIDDEN), ("h1", HIDDEN), ("attn_out", LINEARS["attn.out_proj"][1]), ("attn_proj", HIDDEN),
              ("x1", HIDDEN), ("norm2_out", HIDDEN), ("h2", HIDDEN), ("mlp_out", HIDDEN), ("x_out", HIDDEN),
              ("qkv_out", LINEARS["attn.qkv_proj"][0]), ("fc1_out", LINEARS["mlp.fc1"][0]))}
-    # [Agent] AdaLN makes three modulation rows (video, text, audio tag) per distinct timestep, so its tables have 3M rows where t_emb has M.
+    # AdaLN makes three modulation rows (video, text, audio tag) per distinct timestep, so its tables have 3M rows where t_emb has M.
     spec.update({f"{k}_{t}": ("F32", ("M3", HIDDEN)) for k in ("shift", "scale", "gate") for t in ("msa", "mlp")})
     return spec
 
@@ -343,7 +343,7 @@ class BlockCapture:
             tag = "msa" if self.gates == 1 else "mlp"
             t[f"gate_{tag}"] = grab(g)
             if tag == "msa" and not self.chunks["qkv_out"]:
-                # [Agent] Lean attention multiplies the qkv weight in head groups and never calls the qkv layer, so the golden is the stock
+                # Lean attention multiplies the qkv weight in head groups and never calls the qkv layer, so the golden is the stock
                 # layer run on the same h1 (it makes the same integer sums); the hook below records its output.
                 self.block.attn.qkv_proj(self.h1)
             self.h1 = None
@@ -361,7 +361,7 @@ class BlockCapture:
 
         model._mod_scale_shift, model._mod_gate = scale_shift, gate
         block = self.block
-        # [Agent] Hooks return None so they only read. The norm output is copied before the next op modulates it in place; the qkv output
+        # Hooks return None so they only read. The norm output is copied before the next op modulates it in place; the qkv output
         # before RoPE rewrites it in place. The MLP may run in row chunks, so fc1's output is collected per call.
         self.handles = [block.norm1.register_forward_hook(lambda m, a, o: t.__setitem__("norm1_out", grab(o))),
                         block.norm2.register_forward_hook(lambda m, a, o: t.__setitem__("norm2_out", grab(o))),
@@ -566,7 +566,7 @@ class Run:
         seen = {"x": [], "denoised": [], "x_in": [], "model": [], "noise": []}
         self.once["sampler"] = (pre, seen)
 
-        # [Agent] The callback is handed the flat packed latents; CFGGuider.sample made it the one that nests them for previews.
+        # The callback is handed the flat packed latents; CFGGuider.sample made it the one that nests them for previews.
         def watch(step, x0, x, total):
             self.guard("callback", lambda: (seen["x"].append(unpack(x)), seen["denoised"].append(unpack(x0))))
             return callback(step, x0, x, total)
@@ -681,7 +681,7 @@ class LabCaptureModel:
         patches = m.model_options.get("transformer_options", {}).get("patches_replace", {}).get("dit", {})
         for i in OPS_BLOCKS:
             m.set_model_patch_replace(run.tap(i, blocks, patches.get(("double_block", i))), "dit", "double_block", i)
-        # [Agent] The shapes of the packed latents are only known once the guider has set them, so the predict wrapper reads them lazily.
+        # The shapes of the packed latents are only known once the guider has set them, so the predict wrapper reads them lazily.
         m.add_wrapper_with_key(pe.WrappersMP.SAMPLER_SAMPLE, "lab_capture",
                                lambda executor, model_wrap, *a: (run.once.__setitem__("shapes", model_wrap.inner_model.latent_shapes),
                                                                  run.sampler_wrapper(executor, model_wrap, *a))[1])
@@ -710,7 +710,7 @@ class LabCaptureWeights:
         import comfy.model_management as mm
         import comfy.ops
         import nodes
-        # [Agent] The same loader call the graph's two LoRA nodes make (the slider's node has no CLIP, so no CLIP strength), in list order,
+        # The same loader call the graph's two LoRA nodes make (the slider's node has no CLIP, so no CLIP strength), in list order,
         # because every patch is rounded to BF16 and the order changes the bytes.
         m = model
         for lora, strength in SETS[set_name]:
@@ -721,7 +721,7 @@ class LabCaptureWeights:
         tensors = {}
 
         def fetch(prefix, module):
-            # [Agent] The call the render itself makes for a linear: patches applied, requantized with the layer's own seed.
+            # The call the render itself makes for a linear: patches applied, requantized with the layer's own seed.
             with comfy.ops.CastBiasWeightContext(module, None, dtype=module.weight.dtype, device=device, bias_dtype=torch.bfloat16,
                                                  offloadable=True, compute_dtype=torch.bfloat16, want_requant=True) as (weight, bias):
                 if hasattr(weight, "_qdata"):
@@ -760,7 +760,7 @@ def run_hold(out, graph):
     comfy = Path(os.environ.get("H3_COMFY", hold.COMFY))
     inputs = Path(os.environ.get("H3_INPUT", DATA / "S1-01" / "input"))
     out.mkdir(parents=True, exist_ok=True)
-    # [Agent] The shared reference server must be idle; its models are freed so our own server has the whole card.
+    # The shared reference server must be idle; its models are freed so our own server has the whole card.
     try:
         queue = json.load(urllib.request.urlopen("http://127.0.0.1:8188/queue", timeout=3))
         if queue["queue_running"] or queue["queue_pending"]:
@@ -772,7 +772,7 @@ def run_hold(out, graph):
     apps = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,name,used_memory", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip()
     if apps:
         raise SystemExit(f"card is in use: {apps}")
-    # [Agent] ComfyUI imports every .py in a custom-nodes folder, and this file's folder holds other tools, so it gets a folder of its own.
+    # ComfyUI imports every .py in a custom-nodes folder, and this file's folder holds other tools, so it gets a folder of its own.
     node_dir = DATA / "p01" / "nodes"
     node_dir.mkdir(parents=True, exist_ok=True)
     (node_dir / "capture.py").unlink(missing_ok=True)
@@ -799,7 +799,7 @@ def run_hold(out, graph):
         res = asyncio.run(rr.render(server, api, events, "capture"))
         json.dump(res, open(out / "render.json", "w"), indent=1)
         print(f"render: wall {res['wall_s']:.1f} s", flush=True)
-        # [Agent] One prompt per LoRA set: a set that fails is reported and the others still land, and the render above is already safe on disk.
+        # One prompt per LoRA set: a set that fails is reported and the others still land, and the render above is already safe on disk.
         for name in SETS:
             graph = {"1": {"class_type": "UNETLoader", "_meta": {"title": "m"}, "inputs": api["2"]["inputs"]},
                      "2": {"class_type": "MiniMaxChunkFeedForward", "_meta": {"title": "m"}, "inputs": {**api["3"]["inputs"], "model": ["1", 0]}},

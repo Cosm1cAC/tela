@@ -47,7 +47,7 @@ int main() {
 
     // --lora none clears preset LoRAs cleanly
     const engine::Options with_preset = parse_opts({"preset=" + preset.string()});
-    check::require(with_preset.loras.size() == 2, "preset has 2 loras");
+    check::require(with_preset.loras.size() == 1, "preset has 1 lora");
     const engine::Options cleared = parse_opts({"preset=" + preset.string(), "lora=none"});
     check::require(cleared.loras.empty(), "--lora none must clear preset loras");
     const engine::Options cleared_then_added = parse_opts({"preset=" + preset.string(), "lora=none", "lora=custom.safetensors:0.8"});
@@ -166,6 +166,25 @@ int main() {
       expect_err([] { (void)cli::parse_render_json(R"({"refs":["/a.png"],"prompt":"x","out":""})"); }, "out", "empty out");
       expect_err([] { (void)cli::parse_render_json(R"({"refs":["/a.png"],"prompt":"x","out":"/o.mp4","audio":"bogus"})"); }, "audio", "bad audio in JSON");
       expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","sampler":"bogus"})"); }, "sampler", "unknown sampler in JSON");
+
+      // Round 11 HTTP hardening: duplicate Content-Length, seed=-1, steps, rejected reset/device, int range, @file safety
+      expect_err([] { (void)cli::parse_http_request("POST /render HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"); },
+                 "duplicate Content-Length", "reject duplicate Content-Length");
+      {
+        const cli::RenderJob rs = cli::parse_render_json(R"({"prompt":"x","out":"/o.png","seed":-1,"steps":4})");
+        check::require(rs.options.size() == 1 && rs.options[0] == "steps=4", "top-level steps forwarded");
+        const cli::RenderJob rs2 = cli::parse_render_json(R"({"prompt":"x","out":"/o.png","seed":-1})");
+        check::require(rs.seed != 0 || rs2.seed != 0, "seed=-1 draws random seed");
+      }
+      expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","seed":-2})"); }, "seed", "seed < -1 rejected");
+      expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","steps":0})"); }, "steps", "steps=0 rejected");
+      expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","steps":-3})"); }, "steps", "negative steps rejected");
+      expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","window_frames":-5})"); }, "window_frames", "negative window_frames rejected");
+      expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","window_overlap":-1})"); }, "window_overlap", "negative window_overlap rejected");
+      expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","width":3000000000})"); }, "width", "width > INT_MAX rejected");
+      expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","options":["reset=on"]})"); }, "reset", "options reset rejected");
+      expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","options":["device=1"]})"); }, "device", "options device rejected");
+      expect_err([] { (void)cli::resolve_prompt_text("@/dev/zero"); }, "regular file", "resolve_prompt_text rejects /dev/zero");
     }
   });
 }

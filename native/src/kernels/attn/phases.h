@@ -52,7 +52,7 @@ struct DenseOperands {
   float* v_scale = nullptr;  // 8-bit P·V paths: [heads, 128], max |v| / (448 or 127) per channel
 };
 
-// [Agent] The key slot of logical key `key` inside its 64-key tile on the 8-bit P·V paths: the score layout gives a
+// The key slot of logical key `key` inside its 64-key tile on the 8-bit P·V paths: the score layout gives a
 // lane keys 2t, 2t + 1 of two n-tiles, and the 8-bit A operand wants 4 consecutive keys, so K's rows are stored so that
 // those two n-tiles hold them (Spark's key relabelling). key_of is the inverse.
 __host__ __device__ constexpr int key_of(int slot) {

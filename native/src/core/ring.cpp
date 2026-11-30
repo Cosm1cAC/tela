@@ -33,23 +33,35 @@ Pinned::~Pinned() {
 }
 
 Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute)
-    : pieces_(pieces), slots_(slots), device_(device), compute_(compute) {
+    : pieces_(pieces), slots_(slots), device_(device), compute_(compute), copy_(nullptr) {
   if (slots < 1 || pieces.copies.empty() || pieces.slot_bytes == 0) throw std::invalid_argument("Ring: needs slots, pieces and a slot size");
   for (const auto& copies : pieces.copies)
     for (const Copy& copy : copies)
-      if (copy.offset + copy.bytes > pieces.slot_bytes) throw std::invalid_argument("Ring: a copy does not fit its slot");
-  CUDA_CHECK(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
-  copied_.resize(pieces.copies.size());
-  freed_.resize(pieces.copies.size());
-  for (auto* events : {&copied_, &freed_})
-    for (cudaEvent_t& event : *events) CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-  // [Agent] The caller may have used this device memory on the compute stream just before (an arena reused between
-  // passes), so the first copy waits for everything already queued there.
-  cudaEvent_t start;
-  CUDA_CHECK(cudaEventCreateWithFlags(&start, cudaEventDisableTiming));
-  CUDA_CHECK(cudaEventRecord(start, compute_));
-  CUDA_CHECK(cudaStreamWaitEvent(copy_, start));
-  CUDA_CHECK(cudaEventDestroy(start));
+      if (copy.offset > pieces.slot_bytes || copy.bytes > pieces.slot_bytes - copy.offset)
+        throw std::invalid_argument("Ring: a copy does not fit its slot");
+  cudaEvent_t start = nullptr;
+  try {
+    CUDA_CHECK(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
+    copied_.assign(pieces.copies.size(), nullptr);
+    freed_.assign(pieces.copies.size(), nullptr);
+    for (auto* events : {&copied_, &freed_})
+      for (cudaEvent_t& event : *events) CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+    // The caller may have used this device memory on the compute stream just before (an arena reused between
+    // passes), so the first copy waits for everything already queued there.
+    CUDA_CHECK(cudaEventCreateWithFlags(&start, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventRecord(start, compute_));
+    CUDA_CHECK(cudaStreamWaitEvent(copy_, start));
+    const cudaError_t err = cudaEventDestroy(start);
+    start = nullptr;
+    CUDA_CHECK(err);
+  } catch (...) {
+    if (start) cudaEventDestroy(start);
+    for (auto* events : {&copied_, &freed_})
+      for (cudaEvent_t event : *events)
+        if (event) cudaEventDestroy(event);
+    if (copy_) cudaStreamDestroy(copy_);
+    throw;
+  }
 }
 
 Ring::~Ring() {
@@ -59,7 +71,7 @@ Ring::~Ring() {
   cudaStreamDestroy(copy_);
 }
 
-// [Agent] Enqueue every next piece whose slot is free: the first `slots` pieces at once, piece q after the compute
+// Enqueue every next piece whose slot is free: the first `slots` pieces at once, piece q after the compute
 // stream's release of q - slots. A piece whose release has not been called yet is left for the release call, because
 // waiting on an event that was never recorded waits for nothing and the copy would overwrite a slot still in use.
 void Ring::issue() {

@@ -26,7 +26,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 HOME = Path.home()
-DATA = Path(os.environ.get("H3_DATA", HOME / "h3-engine-data"))
+DATA = Path(os.environ.get("H3_DATA", HOME / "tela-data"))
 COMFY = Path(os.environ.get("H3_COMFY", HOME / "ComfyUI"))
 CHECKPOINT = COMFY / "models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
 REPO = Path(__file__).resolve().parents[3]
@@ -48,7 +48,7 @@ def rel_l2(a, b):
 
 
 def errors(ref, oracle, vision_rows):
-    # [Agent] The reference's rel L2 to the oracle over all rows and over each row group (vision rows, text rows), plus the median and 99th percentile of the per-row distance so one outlier row cannot hide behind the total.
+    # The reference's rel L2 to the oracle over all rows and over each row group (vision rows, text rows), plus the median and 99th percentile of the per-row distance so one outlier row cannot hide behind the total.
     out = {}
     for name, rows in (("all", slice(None)), ("vision", vision_rows), ("text", ~vision_rows)):
         a, b = ref[rows].double(), oracle[rows].double()
@@ -69,7 +69,7 @@ def sha256_file(path):
 
 
 def hadamard(device):
-    # [Agent] ConvRot's rotation of one 256-wide group: the 4th Kronecker power of H4, normalized, regular, orthogonal and symmetric (comfy-kitchen's _build_hadamard).
+    # ConvRot's rotation of one 256-wide group: the 4th Kronecker power of H4, normalized, regular, orthogonal and symmetric (comfy-kitchen's _build_hadamard).
     h4 = torch.tensor([[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]], dtype=torch.float64)
     h = h4
     for _ in range(3):
@@ -78,7 +78,7 @@ def hadamard(device):
 
 
 def dequantize(ckpt, name, device, rotate_back=True):
-    # [Agent] The INT8 rows store W rotated per 256-wide group of K (W_stored = W H^T), and the run-time activations are rotated the same way. The oracle feeds unrotated activations, so it rotates the dequantized rows back: W = W_stored H, in FP64 so the rotation adds no error of its own.
+    # The INT8 rows store W rotated per 256-wide group of K (W_stored = W H^T), and the run-time activations are rotated the same way. The oracle feeds unrotated activations, so it rotates the dequantized rows back: W = W_stored H, in FP64 so the rotation adds no error of its own.
     w = ckpt.get_tensor(name + ".weight").to(device).double() * ckpt.get_tensor(name + ".weight_scale").to(device).double()
     if rotate_back:
         n, k = w.shape
@@ -102,7 +102,7 @@ def rms(x, weight):
 
 
 def mrope_tables(positions):
-    # [Agent] Interleaved MRoPE (Qwen3-VL): every frequency takes the T position, except dims 1, 4, 7 ... below 60 that take H and dims 2, 5, 8 ... below 60 that take W. The two halves repeat, so [rows, 128] cos and sin. Angles in FP64: positions reach thousands and an FP32 argument loses 1e-4 rad.
+    # Interleaved MRoPE (Qwen3-VL): every frequency takes the T position, except dims 1, 4, 7 ... below 60 that take H and dims 2, 5, 8 ... below 60 that take W. The two halves repeat, so [rows, 128] cos and sin. Angles in FP64: positions reach thousands and an FP32 argument loses 1e-4 rad.
     inv = 1.0 / THETA ** (torch.arange(0, HEAD_DIM, 2, dtype=torch.float64, device=positions.device) / HEAD_DIM)
     freqs = positions.double()[:, :, None] * inv
     mixed = freqs[0].clone()
@@ -113,7 +113,7 @@ def mrope_tables(positions):
 
 
 def rope(x, cos, sin):
-    # [Agent] x [rows, heads, d]; split-half rotation: (a, b) -> (a cos - b sin, b cos + a sin), the same as comfy-kitchen's apply_rope_split_half.
+    # x [rows, heads, d]; split-half rotation: (a, b) -> (a cos - b sin, b cos + a sin), the same as comfy-kitchen's apply_rope_split_half.
     half = x.shape[-1] // 2
     a, b = x[..., :half], x[..., half:]
     c, s = cos[:, None, :half], sin[:, None, :half]
@@ -121,7 +121,7 @@ def rope(x, cos, sin):
 
 
 def attend(q, k, v, causal, chunk=256):
-    # [Agent] Exact attention: scores, softmax and the weighted sum all in FP64, one block of query rows at a time so the score block stays a few hundred MB. GQA: q head h reads kv head h // (heads / kv heads). Causal blocks only read the keys up to their own last row.
+    # Exact attention: scores, softmax and the weighted sum all in FP64, one block of query rows at a time so the score block stays a few hundred MB. GQA: q head h reads kv head h // (heads / kv heads). Causal blocks only read the keys up to their own last row.
     rows, q_heads, d = q.shape
     kv_heads = k.shape[1]
     q = q.double().view(rows, kv_heads, q_heads // kv_heads, d)
@@ -160,7 +160,7 @@ def layer(x, w, cos, sin):
 
 
 def picture_runs(input_ids):
-    # [Agent] The dump marks every picture row with input id -1; each run of -1 is one picture span (first row, rows).
+    # The dump marks every picture row with input id -1; each run of -1 is one picture span (first row, rows).
     runs, begin = [], None
     for i, value in enumerate(input_ids.tolist() + [0]):
         if value == -1 and begin is None:
@@ -172,7 +172,7 @@ def picture_runs(input_ids):
 
 
 def mrope_positions(rows, runs, grids):
-    # [Agent] Text rows count up one by one. A picture span starts at the running count p: its T position is p, its H and W positions are p + merged row and p + merged column; the text after it resumes at p + max(merged rows, merged columns).
+    # Text rows count up one by one. A picture span starts at the running count p: its T position is p, its H and W positions are p + merged row and p + merged column; the text after it resumes at p + max(merged rows, merged columns).
     positions = torch.zeros(3, rows, dtype=torch.int64)
     cursor, row = 0, 0
     for (begin, count), grid in zip(runs, grids):
@@ -191,8 +191,8 @@ def mrope_positions(rows, runs, grids):
 
 
 def reference_positions(rows, runs, grids):
-    # [Agent] ComfyUI's own function on embeds_info rebuilt from the dump; the only place the oracle imports ComfyUI.
-    # [Agent] ComfyUI parses sys.argv when imported; --cpu keeps its model manager off the GPU.
+    # ComfyUI's own function on embeds_info rebuilt from the dump; the only place the oracle imports ComfyUI.
+    # ComfyUI parses sys.argv when imported; --cpu keeps its model manager off the GPU.
     sys.path.insert(0, str(COMFY))
     import comfy.options
     comfy.options.enable_args_parsing()
@@ -211,7 +211,7 @@ def layer_norm(x, name, weights, eps=V_EPS):
 
 
 def vision_position_embedding(table, grid_h, grid_w):
-    # [Agent] The bilinear interpolation of the 48 x 48 table onto the picture's patch grid, in FP64 (the reference builds it from FP32 indices and weights), then permuted into the patches' merge order (2 x 2 blocks).
+    # The bilinear interpolation of the 48 x 48 table onto the picture's patch grid, in FP64 (the reference builds it from FP32 indices and weights), then permuted into the patches' merge order (2 x 2 blocks).
     def axis(count):
         idx = torch.linspace(0, V_GRID - 1, count, dtype=torch.float64, device=table.device)
         low = idx.floor().long()
@@ -224,7 +224,7 @@ def vision_position_embedding(table, grid_h, grid_w):
 
 
 def vision_rope_tables(grid_h, grid_w, device):
-    # [Agent] 2D RoPE: the first half of the 72 dims rotates by the patch's row, the second half by its column (18 frequencies each, theta 1e4), rows and columns listed in the 2 x 2 merge order.
+    # 2D RoPE: the first half of the 72 dims rotates by the patch's row, the second half by its column (18 frequencies each, theta 1e4), rows and columns listed in the 2 x 2 merge order.
     inv = 1.0 / V_THETA ** (torch.arange(0, V_DIM // V_HEADS // 2, 2, dtype=torch.float64, device=device) / (V_DIM // V_HEADS // 2))
     rows = (torch.arange(grid_h // 2, device=device)[:, None, None, None] * 2 + torch.arange(2, device=device)[None, None, :, None]).expand(grid_h // 2, grid_w // 2, 2, 2).reshape(-1)
     cols = (torch.arange(grid_w // 2, device=device)[None, :, None, None] * 2 + torch.arange(2, device=device)[None, None, None, :]).expand(grid_h // 2, grid_w // 2, 2, 2).reshape(-1)
@@ -333,7 +333,7 @@ def run_final(cases, state, results, tensors, device):
         results["breaks"][c]["final_without_deepstack"] = {
             "reference_vs_broken_oracle": errors(states, state[c]["nods"], vis),
             "broken_oracle_vs_oracle": errors(state[c]["nods"], state[c]["oracle"], vis)}
-        # [Agent] The dump's Prompt.states are the layer-49 output rounded to BF16: a check that the dump's own files agree, not part of the bars.
+        # The dump's Prompt.states are the layer-49 output rounded to BF16: a check that the dump's own files agree, not part of the bars.
         results[c]["states_vs_layer49_out"] = rel_l2(states.cpu(), case["dump"]["lm.layer49.out"])
 
 
@@ -354,7 +354,7 @@ def run_vision(ckpt, cases, device, results, tensors):
             results[c]["vision"][f"vision{k}"] = entry
             print(f"{c} vision{k}: " + " ".join(f"{n} {v:.2e}" for n, v in entry.items()), flush=True)
         results[c]["vision_total"] = rel_l2(torch.cat(ref_all), torch.cat(orc_all))
-        # [Agent] The LM input check: the dump's lm.embeds vision rows and lm.deepstack are the towers' merged and DeepStack outputs concatenated in picture order.
+        # The LM input check: the dump's lm.embeds vision rows and lm.deepstack are the towers' merged and DeepStack outputs concatenated in picture order.
         vis = case["mask"]
         merged_all = torch.cat([read_vision(c, k)["merged"] for k in range(len(case["runs"]))])
         assert torch.equal(case["dump"]["lm.embeds"][vis], merged_all), "lm.embeds vision rows are not the towers' merged rows"
@@ -376,7 +376,7 @@ def write(cases, results, tensors, device, checkpoint_sha):
                        "tf32": False, "attention": "fp64 scores/softmax/accumulate", "hadamard": "fp64", "date": time.strftime("%Y-%m-%d %H:%M"),
                        "definition": "rel_l2 = ||reference - oracle|| / ||oracle||, per row group; row_median and row_p99 are over per-row distances"}
     (RESULTS / "reference-errors-detail.json").write_text(json.dumps(results, indent=1))
-    # [Agent] The bar file R3-TE reads: per case, per test, the reference's rel L2 to the oracle over all rows, the vision rows and the text rows. The vision tower has no text rows: its number is over every picture's merged and DeepStack features.
+    # The bar file R3-TE reads: per case, per test, the reference's rel L2 to the oracle over all rows, the vision rows and the text rows. The vision tower has no text rows: its number is over every picture's merged and DeepStack features.
     flat = {}
     for c in cases:
         r = results[c]
@@ -388,7 +388,7 @@ def write(cases, results, tensors, device, checkpoint_sha):
 
 
 def check():
-    # [Agent] Re-reads what the run wrote: every file's hash, the shape of every tensor against the dump, finite values, and the reference's errors recomputed from the saved oracles against the JSON.
+    # Re-reads what the run wrote: every file's hash, the shape of every tensor against the dump, finite values, and the reference's errors recomputed from the saved oracles against the JSON.
     manifest = json.loads((RESULTS / "oracle-manifest.json").read_text())
     results = json.loads((RESULTS / "reference-errors-detail.json").read_text())
     problems = []

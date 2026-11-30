@@ -39,7 +39,7 @@ __device__ void patch_yx(int local_r, int grid_w, int& py, int& px) {
 
 __device__ float sample_rgb(const std::uint8_t* rgb, int sh, int sw, int dh, int dw, int y, int x, int c) {
   if (sh == dh && sw == dw) return float(rgb[(std::size_t(y) * sw + x) * 3 + c]) * (1.0f / 255.0f);
-  // [Agent] Matches PyTorch F.interpolate(mode="bilinear", align_corners=False) when a picture is not pre-resized.
+  // Matches PyTorch F.interpolate(mode="bilinear", align_corners=False) when a picture is not pre-resized.
   float sy = (float(y) + 0.5f) * float(sh) / float(dh) - 0.5f;
   float sx = (float(x) + 0.5f) * float(sw) / float(dw) - 0.5f;
   sy = fminf(fmaxf(sy, 0.0f), float(sh - 1));
@@ -56,7 +56,7 @@ __device__ float sample_rgb(const std::uint8_t* rgb, int sh, int sw, int dh, int
   return (top + (bot - top) * wy) * (1.0f / 255.0f);
 }
 
-// [Agent] One block per patch in 2x2 merge order (bh, bw, mh, mw); columns are (c, t, dy, dx) matching qwen2vl_patchify.
+// One block per patch in 2x2 merge order (bh, bw, mh, mw); columns are (c, t, dy, dx) matching qwen2vl_patchify.
 __global__ void patchify_span_kernel(const std::uint8_t* rgb0, int h0, int w0, const std::uint8_t* rgb1, int h1, int w1,
                                      int grid_h, int grid_w, float* out) {
   const int r = blockIdx.x;
@@ -79,7 +79,7 @@ __global__ void patchify_span_kernel(const std::uint8_t* rgb0, int h0, int w0, c
   }
 }
 
-// [Agent] 2D RoPE in merge order: first 18 pairs rotate by patch row, next 18 by patch col, angles computed in FP64.
+// 2D RoPE in merge order: first 18 pairs rotate by patch row, next 18 by patch col, angles computed in FP64.
 __global__ void build_rope_kernel(const std::int32_t* segs, const int2* grids, int span_count, float2* rope) {
   const int r = blockIdx.x;
   const int j = threadIdx.x;
@@ -93,7 +93,7 @@ __global__ void build_rope_kernel(const std::int32_t* segs, const int2* grids, i
   rope[std::size_t(r) * half_dim + j] = make_float2(float(cos(angle)), float(sin(angle)));
 }
 
-// [Agent] Bilinear interpolation of the 48x48 pos_embed table onto each span's (grid_h, grid_w) grid in merge order,
+// Bilinear interpolation of the 48x48 pos_embed table onto each span's (grid_h, grid_w) grid in merge order,
 // added to the FP32 patch projection into the FP32 residual stream (matches fast_pos_embed_interpolate).
 __global__ void add_pos_embed_kernel(const float* patch_out, const __nv_bfloat16* pos_table, const std::int32_t* segs,
                                      const int2* grids, int span_count, float* x) {
@@ -145,7 +145,7 @@ __device__ float block_sum(float v, float* smem) {
   return smem[0];
 }
 
-// [Agent] Single-read FP32->FP32 LayerNorm: caches each thread's float4 chunks in registers so mean and centered
+// Single-read FP32->FP32 LayerNorm: caches each thread's float4 chunks in registers so mean and centered
 // variance run with one DRAM read per row (2 float4s/thread for 1152, 5 for 4608).
 template <int Cols, int PerThread = div_up(Cols / 4, block_threads)>
 __global__ void __launch_bounds__(block_threads)

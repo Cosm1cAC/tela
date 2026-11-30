@@ -98,7 +98,7 @@ std::size_t scratch_bytes(const Settings& settings, const layout::Layout& layout
 // At render start: per-render tables (the base order, Spark's prefix order) into `state`; grows `resources` if needed.
 void begin(const Settings& settings, const layout::Layout& layout, int heads, Resources& resources, void* state,
            cudaStream_t stream);
-// [Agent] Before norm1 of every block: the block's rows. With reuse on, it also keeps the block-boundary hidden state:
+// Before norm1 of every block: the block's rows. With reuse on, it also keeps the block-boundary hidden state:
 // on the anchor step it stores the reusable rows of h entering the boundary block(s), and on a reuse step it writes them
 // back into h at that step's reuse depth, because blocks before it never updated those rows.
 attn::Rows begin_block(const Settings& settings, const Position& at, Resources& resources, void* state,

@@ -13,7 +13,7 @@ std::string_view label(linear::Format format) { return parse::name_of(linear::fo
 std::string_view label(linear::Path path) { return parse::name_of(linear::path_names, path); }
 std::string_view label(attn::Path path) { return parse::name_of(attn::path_names, path); }
 
-// [Agent] An override wins when this GPU supports it and otherwise stops the run naming the choice, so a forced path
+// An override wins when this GPU supports it and otherwise stops the run naming the choice, so a forced path
 // never silently falls back to another one.
 template <class T>
 T choose(const char* key, const std::optional<T>& override_, T fallback, const Facts& facts) {

@@ -1,12 +1,10 @@
 // engine::parse on the real default preset and on every key it owns, plus the h3 CLI parser (--ref, --prompt, --size,
 // usage and backward compatibility). No CUDA call is made.
 #include "check.h"
+#include "core/os.h"
 #include "doctor.h"
 #include "engine/options.h"
-#include "h3/engine.h"
-
-#include <sys/wait.h>
-#include <unistd.h>
+#include "h3/engine.h" 
 
 #include <array>
 #include <cstdint>
@@ -15,7 +13,13 @@
 #include <string>
 #include <vector>
 
-using namespace h3;
+namespace engine = h3::engine;
+namespace cli = h3::cli;
+namespace plan = h3::plan;
+namespace lora = h3::lora;
+namespace linear = h3::linear;
+namespace attn = h3::attn;
+namespace gpu = h3::gpu;
 using check::require;
 namespace fs = std::filesystem;
 
@@ -43,30 +47,14 @@ struct CliResult {
 };
 
 CliResult run_h3(const fs::path& bin, const std::vector<std::string>& args) {
-  int pipe_fd[2];
-  require(::pipe(pipe_fd) == 0, "pipe");
-  const pid_t pid = ::fork();
-  require(pid >= 0, "fork");
-  if (pid == 0) {
-    ::close(pipe_fd[0]);
-    ::dup2(pipe_fd[1], STDERR_FILENO);
-    ::dup2(pipe_fd[1], STDOUT_FILENO);
-    ::close(pipe_fd[1]);
-    std::string exe = bin.string();
-    std::vector<char*> argv = {exe.data()};
-    for (const std::string& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
-    argv.push_back(nullptr);
-    ::execv(exe.c_str(), argv.data());
-    ::_exit(127);
-  }
-  ::close(pipe_fd[1]);
-  std::string output;
-  char buffer[1024];
-  for (ssize_t n; (n = ::read(pipe_fd[0], buffer, sizeof buffer)) > 0;) output.append(buffer, std::size_t(n));
-  ::close(pipe_fd[0]);
-  int status = 0;
-  require(::waitpid(pid, &status, 0) == pid, "waitpid");
-  return {WIFEXITED(status) ? WEXITSTATUS(status) : -1, output};
+  std::vector<std::string> argv;
+  argv.reserve(args.size() + 1);
+  argv.push_back(bin.string());
+  argv.insert(argv.end(), args.begin(), args.end());
+  h3::os::Process proc(argv, false, true, true);
+  const std::vector<std::uint8_t> raw = proc.read_all();
+  const int code = proc.finish();
+  return {code, std::string(raw.begin(), raw.end())};
 }
 
 void expect_cli(const fs::path& bin, const std::vector<std::string>& args, const std::vector<std::string>& needles) {
@@ -93,8 +81,7 @@ int main() {
     const fs::path preset = fs::path(__FILE__).parent_path() / "../../presets/default.txt";
     const engine::Options base{}, loaded = parse({"preset=" + preset.string()});
     require(loaded.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors", "preset checkpoint");
-    require(loaded.loras.size() == 2 && loaded.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" && loaded.loras[0].strength == 1.f &&
-                loaded.loras[1].path == "MMH3-RealismSlider-V1.safetensors" && loaded.loras[1].strength == 1.5f,
+    require(loaded.loras.size() == 1 && loaded.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" && loaded.loras[0].strength == 1.f,
             "preset loras, in order");
     require((loaded.pack.knots == std::vector<float>{1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f}), "preset knots");
     require(loaded.attention.variant == plan::Variant::spark, "preset turns Spark on");
@@ -254,7 +241,7 @@ int main() {
             "lora=a lora=b:0.5:branch gives two entries in order");
     require(parse({"lora=c:2"}, two).loras.size() == 1, "a second call with one lora line leaves one");
     require(parse({"device=1"}, two).loras.size() == 2, "a call with no lora line keeps the list");
-    require(parse({"preset=" + preset.string(), "lora=c"}).loras.size() == 3, "lora lines after a preset add to its list");
+    require(parse({"preset=" + preset.string(), "lora=c"}).loras.size() == 2, "lora lines after a preset add to its list");
 
     // Every key lands in its field.
     const engine::Options set = parse({"checkpoint=m.safetensors", "models=/m", "device=1", "weights=bf16", "linear=base",
@@ -303,7 +290,11 @@ int main() {
     require(preset_error("# only a comment\nlora=a\n").empty(), "comments and blank lines parse");
 
     // Real h3 CLI tests: usage, --ref, --prompt, --size, errors, and backward compatibility.
-    const fs::path h3_bin = fs::read_symlink("/proc/self/exe").parent_path() / "h3";
+#ifdef _WIN32
+    const fs::path h3_bin = h3::os::executable_dir() / "h3.exe";
+#else
+    const fs::path h3_bin = h3::os::executable_dir() / "h3";
+#endif
     require(fs::exists(h3_bin), "missing h3 binary at " + h3_bin.string());
 
     const CliResult help = run_h3(h3_bin, {});
@@ -339,7 +330,7 @@ int main() {
     expect_cli(h3_bin, {"render", "--ref", "a.wav:0.5mp", "-o", "out.mp4"}, {"audio"});
     expect_cli(h3_bin, {"render", "--prompt", "@/no/such/prompt.txt", "-o", "out.mp4"}, {"cannot read"});
 
-    const fs::path scratch = fs::path("engine_options_cli_" + std::to_string(::getpid()));
+    const fs::path scratch = fs::path("engine_options_cli_" + std::to_string(h3::os::process_id()));
     fs::create_directories(scratch);
     const auto cleanup = [&] { fs::remove_all(scratch); };
     try {
@@ -517,6 +508,37 @@ int main() {
                             "--sampler", "euler", "-o", (scratch / "t2i.png").string(), "--unknown-opt", "1"},
                    {"unknown option 'unknown_opt'"});
         expect_cli(h3_bin, {"render", "--prompt", "a sunset", "--cfg", "-1", "-o", "out.png"}, {"--cfg"});
+        // Round 11 CLI & doctor checks: --key=value, parse-time dim/frame checks, usage flags, INT4 tag, is_healthy()
+        require(hlp.output.find("dense=bf16") == std::string::npos &&
+                    hlp.output.find("--steps") != std::string::npos && hlp.output.find("--shift") != std::string::npos &&
+                    hlp.output.find("--width") != std::string::npos && hlp.output.find("--height") != std::string::npos &&
+                    hlp.output.find("--knots") != std::string::npos,
+                "--help updated flags: " + hlp.output);
+        expect_cli(h3_bin, {"render", "--prompt=a sunset", "--cfg=3.5", "--steps=4", "--seed=-1", "--size=0.5mp",
+                            "--output=" + (scratch / "eq.png").string(), "--unknown-opt=1"},
+                   {"unknown option 'unknown_opt'"});
+        expect_cli(h3_bin, {"render", "--prompt=hi", "--width=700", "--height=704", "-o", "out.png"}, {"32"});
+        expect_cli(h3_bin, {"render", "--prompt=hi", "--width=512", "-o", "out.png"}, {"--height"});
+        expect_cli(h3_bin, {"render", "--prompt=hi", "--frames=-1", "-o", "out.png"}, {"--frames"});
+        expect_cli(h3_bin, {"doctor", "--device"}, {"missing value", "--device"});
+        expect_cli(h3_bin, {"doctor", "--models"}, {"missing value", "--models"});
+        require(cli::checkpoint_tag("minimax-h3-ref2va-v1.3-int4.safetensors") == "INT4", "int4 checkpoint tag");
+        {
+          cli::DoctorReport h{};
+          h.cuda_ok = h.ffmpeg_ok = h.ffprobe_ok = true;
+          h.models_dir = "/m";
+          h.checkpoints = {{"minimax-h3.safetensors", "INT4", 1}};
+          h.has_text_encoder = h.has_video_vae_enc = h.has_video_vae_dec = true;
+          require(h.is_healthy(), "complete doctor report is healthy");
+          h.ffprobe_ok = false;
+          require(!h.is_healthy(), "missing ffprobe is unhealthy");
+          h.ffprobe_ok = true; h.has_text_encoder = false;
+          require(!h.is_healthy(), "missing text_encoder is unhealthy");
+          h.has_text_encoder = true; h.has_video_vae_enc = false;
+          require(!h.is_healthy(), "missing video_vae_enc is unhealthy");
+          h.has_video_vae_enc = true; h.has_video_vae_dec = false;
+          require(!h.is_healthy(), "missing video_vae_dec is unhealthy");
+        }
       }
       cleanup();
     } catch (...) {

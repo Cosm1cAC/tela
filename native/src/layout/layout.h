@@ -18,7 +18,7 @@ struct Segment {
   bool is_sparse = false;   // true when pruned (e.g. CodecOPSD): 1 <= end - begin <= t * h * w
 };
 
-// [Agent] The engine stores rows grouped by kind, ComfyUI's order inside each group: text, audio, video, the guide
+// The engine stores rows grouped by kind, ComfyUI's order inside each group: text, audio, video, the guide
 // (ref_img with t > 1, routed by Spark), cond, cond_audio, then the sheet (ref_img with t == 1) and ref_audio. The sheet
 // and the reference audio are the rows the reuse hook may skip, so they form one tail and skipping them is a shorter row
 // count. The guide stays out of the tail because Spark routes it; it joins only if its rows are measured reusable. Rows

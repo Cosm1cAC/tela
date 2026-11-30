@@ -1,8 +1,10 @@
 // Internal load state and helpers shared between weights.cpp and weights_w4a4.cpp.
 #pragma once
 
+#include "core/math.h"
 #include "models/dit/model.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -35,7 +37,7 @@ struct Load {
   float* values = nullptr;   // load scratch: one linear's values in FP32
   void* stage = nullptr;     // load scratch: a stored linear that is folded or converted, before it becomes FP32
   void* factors = nullptr;   // load scratch: the fold LoRA factors of one linear
-  // [Agent] When loading an unmapped tail block i >= R, block_stage points to a single-block GPU staging buffer while
+  // When loading an unmapped tail block i >= R, block_stage points to a single-block GPU staging buffer while
   // heap.alloc_unmapped() reserves virtual addresses + pinned host tail without mapping physical GPU pages.
   std::byte* block_stage = nullptr;
   std::size_t block_base_offset = 0;
@@ -99,6 +101,49 @@ void finish_block(Model& model, Load& l, int i, std::byte* stage_buf);
 int pick_resident_blocks(std::size_t effective_budget, std::size_t non_block_bytes,
                          const std::array<std::size_t, block_count>& aligned_block_bytes,
                          std::size_t max_block_raw, std::size_t scratch_full, std::size_t scratch_stream);
+
+// Shared residency-planning + per-block resident/unmapped-staging loader for BF16/INT8, cached W4A4, and calibrated W4A4.
+template <class LinearBytesFn, class OnPlanFn, class LoadLinearFn, class OnBlockFn>
+int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_budget, std::size_t scratch_full,
+                    LinearBytesFn&& linear_bytes_fn, OnPlanFn&& on_plan_fn, LoadLinearFn&& load_linear_fn,
+                    OnBlockFn&& on_block_fn) {
+  Weights& w = model.weights;
+  const std::size_t gran = model.heap.granularity();
+  const std::size_t hdr_bytes = block_header_bytes();
+  std::array<std::size_t, block_count> aligned_bytes{};
+  std::size_t max_block_raw = 0, total_logical = w.non_block_bytes;
+  for (int i = 0; i < block_count; ++i) {
+    std::size_t raw = hdr_bytes;
+    for (int j = 0; j < 4; ++j) raw = round_up(raw, std::size_t(256)) + linear_bytes_fn(i, j);
+    max_block_raw = std::max(max_block_raw, raw);
+    aligned_bytes[i] = round_up(raw, gran);
+    total_logical += aligned_bytes[i];
+  }
+  const int resident = pick_resident_blocks(effective_budget, w.non_block_bytes, aligned_bytes, max_block_raw,
+                                            scratch_full, scratch_full + round_up(max_block_raw, gran));
+  on_plan_fn(resident);
+  std::byte* stage_buf = nullptr;
+  if (resident < block_count) {
+    model.heap.reserve_host(total_logical);
+    stage_buf = static_cast<std::byte*>(scratch.alloc(max_block_raw, 256));
+  }
+  for (int i = 0; i < block_count; ++i) {
+    model.heap.align_granularity();
+    w.block_offset[i] = model.heap.used();
+    if (i >= resident) {
+      l.block_stage = stage_buf;
+      l.block_base_offset = w.block_offset[i];
+      l.block_stage_bytes = max_block_raw;
+    }
+    Block& block = w.blocks[i];
+    load_block_header(l, i, block);
+    linear::Weight* slots[4] = {&block.qkv, &block.out, &block.fc1, &block.fc2};
+    for (int j = 0; j < 4; ++j) *slots[j] = load_linear_fn(i, j, std::size_t(i) * 4 + j);
+    finish_block(model, l, i, stage_buf);
+    on_block_fn(i);
+  }
+  return resident;
+}
 
 int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
                      bool self_contained, const W4A4LoadOptions& w4a4, const std::vector<lora::Linear>& linears,

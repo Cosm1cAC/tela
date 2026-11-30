@@ -34,7 +34,7 @@ std::string read_file(const std::filesystem::path& path) {
   return out;
 }
 
-// [Agent] SAX parser streams vocab.json's 151K {token: id} pairs directly into vocab_, avoiding 300K DOM node allocations.
+// SAX parser streams vocab.json's 151K {token: id} pairs directly into vocab_, avoiding 300K DOM node allocations.
 struct VocabSax : nlohmann::json::json_sax_t {
   std::unordered_map<std::string, std::int32_t>& vocab;
   int depth = 0;
@@ -300,7 +300,7 @@ inline constexpr ByteUtf8Table byte_table = make_byte_table();
 
 std::uint32_t ascii_lower(std::uint32_t cp) { return (cp >= 'A' && cp <= 'Z') ? cp + 32 : cp; }
 
-// [Agent] Hand state machine over NFC code points matching Qwen2's 7-alternative regex:
+// Hand state machine over NFC code points matching Qwen2's 7-alternative regex:
 //   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 template <class Emit>
 void pretokenize(std::span<const std::uint32_t> cps, Emit&& emit) {

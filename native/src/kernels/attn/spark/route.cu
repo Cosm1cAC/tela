@@ -16,7 +16,7 @@ constexpr int score_threads = 128;  // 4 warps of 16 centroids
 constexpr int select_threads = 256, select_warps = select_threads / 32;
 constexpr int cached_codes_max = 2048;  // 4 KB smem: holds ordered(scores) for up to 131,072 video rows
 
-// [Agent] One CTA scores 64 query tiles of one head against all key tiles, 64 key tiles at a time on the INT8 MMA. The
+// One CTA scores 64 query tiles of one head against all key tiles, 64 key tiles at a time on the INT8 MMA. The
 // scores are written as FP16 over the row of `keys` the list will later occupy: select_keys consumes every score of the
 // row before it writes the list.
 __global__ void __launch_bounds__(score_threads)
@@ -78,14 +78,14 @@ __global__ void __launch_bounds__(score_threads)
   }
 }
 
-// [Agent] FP16 scores as unsigned codes that order like the numbers (finite values only), so two 256-bin histograms find the
+// FP16 scores as unsigned codes that order like the numbers (finite values only), so two 256-bin histograms find the
 // exact k-th score.
 __device__ __forceinline__ std::uint16_t ordered(__half x) {
   const std::uint16_t u = __half_as_ushort(x);
   return (u & 0x8000u) ? std::uint16_t(~u) : std::uint16_t(u ^ 0x8000u);
 }
 
-// [Agent] One CTA per (query tile, head). Finds the exact k-th largest score of non-sink key tiles via two 256-bin
+// One CTA per (query tile, head). Finds the exact k-th largest score of non-sink key tiles via two 256-bin
 // histograms (caching ordered(scores) in smem so global scores are read once), then selects tiles in parallel across all
 // 256 threads in chunks of 256 using warp ballots + prefix sums: strictly ascending exact list, exact lowest-index tie
 // breaking, and one __ballot_sync per 32-bit unrouted bitmap word. Aliasing between `scores` and `out` is safe because
@@ -123,7 +123,7 @@ __global__ void select_keys(std::uint16_t* keys, std::int32_t* key_count, std::u
 
   for (int kb = tid; kb < sink_first; kb += select_threads) atomicAdd(&hist[get_code(kb) >> 8], 1u);
   __syncthreads();
-  // [Agent] Parallel 256-thread descending scan across histogram bins: replaces two 256-step serial thread-0 loops.
+  // Parallel 256-thread descending scan across histogram bins: replaces two 256-step serial thread-0 loops.
   auto find_bin = [&](int base_above, auto on_hit) {
     const int bin = 255 - tid;
     const int n = int(hist[bin]);

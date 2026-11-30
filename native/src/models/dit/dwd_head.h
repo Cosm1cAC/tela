@@ -22,9 +22,6 @@ struct DwdOutput {
 
 class SolH3DWDHead {
  public:
-  // Returns true if `path` is a safetensors file containing LakonLab SolH3DWDHead weights.
-  static bool is_dwd_file(const std::filesystem::path& path);
-
   // Number of output frames produced for `video_t` latent frames (1 + (n_b - 1) * 4 per 5-latent block).
   static int output_frames(int video_t);
 

@@ -15,7 +15,7 @@ using namespace h3::model;
 
 namespace {
 
-// [Agent] Every op is elementwise float32 on the very inputs ComfyUI had, so the only difference left is rounding: a few
+// Every op is elementwise float32 on the very inputs ComfyUI had, so the only difference left is rounding: a few
 // ulps (6e-8 each). The bar sits at 1e-6, far under the same-quality spread (0.37 % at step 1), because a wrong
 // condition strength or audio carry moves a latent by about 1e-3 and the spread's bar would let that through.
 constexpr double bar = 1e-6;
@@ -124,7 +124,7 @@ int main() {
       expect("step_lcm", step, distance(next.get(), at("next")));
     }
 
-    // [Agent] The capture's video mask is all ones, so its video injection never reaches x_in: the condition strength is
+    // The capture's video mask is all ones, so its video injection never reaches x_in: the condition strength is
     // checked against an FP64 oracle of the reference's formula with a mask of 0.25 on the video, on the captured latents of
     // step 0. 0.999 is VISUAL_COND_TIMESTEP, written here on purpose: the request's value must be it.
     {

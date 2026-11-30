@@ -52,7 +52,7 @@ struct Overrides {
   std::optional<Residency> residency;
 };
 
-// [Agent] Every choice is a rule on a hardware fact, never on a GPU name, so a GPU we never ran lands on the paths its
+// Every choice is a rule on a hardware fact, never on a GPU name, so a GPU we never ran lands on the paths its
 // facts call for (the 5090 takes the FP8 dense path through has_fp8) with no code of its own. Kernels never query the
 // device; the model passes them these values. DESIGN.md "Adding a GPU" lists what a new GPU would add.
 struct Profile {

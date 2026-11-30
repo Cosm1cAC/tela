@@ -134,7 +134,7 @@ __global__ void __launch_bounds__(256)
   if (tg == 0) w_scale_nk[std::size_t(row) * groups + g] = s_h;
 }
 
-// [Agent] 32 rows/CTA fills 128-SM GPUs cleanly on 6144-row MLP chunks, stages L_down in 16.4 KB SMEM (0 spills),
+// 32 rows/CTA fills 128-SM GPUs cleanly on 6144-row MLP chunks, stages L_down in 16.4 KB SMEM (0 spills),
 // and fuses the RMS/residual prepass into the same CTA so the 32 rows stay hot in L1/L2 between passes.
 template <bool HasNorm, bool HasResidual>
 __global__ void __launch_bounds__(256, 3)
@@ -313,7 +313,7 @@ __global__ void __launch_bounds__(256, 3)
 }
 
 
-// [Agent] Fused 16-row g=256 (H_256 full-warp) + r=32 lora_down + single-CTA AdaLN/residual prepass.
+// Fused 16-row g=256 (H_256 full-warp) + r=32 lora_down + single-CTA AdaLN/residual prepass.
 // Uses kBMQ=16 (2 rows/warp, 2x CTA count so 6144-row FC1 chunks fill 3.0 exact waves on 128-SM GPUs),
 // loads all 32x256 of L_down in one cp.async batch (2 barriers/group vs 5), and runs split-K (wk x wn) HMMA
 // in 24.6 KB SMEM (4 CTAs/SM, 0 spills on sm_86/sm_89).
@@ -705,15 +705,20 @@ void prepare_weight(const __half* w_scale_nk, const __nv_bfloat16* lora_down_raw
     transpose_scale_kernel<<<grid, block, 0, stream>>>(w_scale_nk, const_cast<__half*>(out.w_scale), out.rows, groups);
     CUDA_CHECK(cudaGetLastError());
   }
-  if (out.smooth_scale != smooth_scale) {
-    CUDA_CHECK(cudaMemcpyAsync(const_cast<__nv_bfloat16*>(out.smooth_scale), smooth_scale,
-                               std::size_t(out.cols) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-  }
-  if (out.rank > 0) {
-    const int total = out.rank * out.cols;
-    fold_smooth_lora_down_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-        lora_down_raw, smooth_scale, const_cast<__nv_bfloat16*>(out.lora_down), out.rank, out.cols);
-    CUDA_CHECK(cudaGetLastError());
+  if (smooth_scale != nullptr) {
+    if (out.smooth_scale != nullptr && out.smooth_scale != smooth_scale) {
+      CUDA_CHECK(cudaMemcpyAsync(const_cast<__nv_bfloat16*>(out.smooth_scale), smooth_scale,
+                                 std::size_t(out.cols) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
+    }
+    if (out.rank > 0 && lora_down_raw != nullptr) {
+      const int total = out.rank * out.cols;
+      fold_smooth_lora_down_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+          lora_down_raw, smooth_scale, const_cast<__nv_bfloat16*>(out.lora_down), out.rank, out.cols);
+      CUDA_CHECK(cudaGetLastError());
+    }
+  } else if (out.rank > 0 && lora_down_raw != nullptr && out.lora_down != lora_down_raw) {
+    CUDA_CHECK(cudaMemcpyAsync(const_cast<__nv_bfloat16*>(out.lora_down), lora_down_raw,
+                               std::size_t(out.rank) * out.cols * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
   }
 }
 
@@ -754,28 +759,15 @@ Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, const We
           const_cast<__nv_bfloat16*>(x), w.smooth_scale, w.lora_down, codes, s_x, lora_t, dummy, 0, rows, cols, stride);
       CUDA_CHECK(cudaGetLastError());
     } else {
-      if (grp == 256) {
+      auto launch_act = [&]<int G>() {
         if (input == Input::swiglu)
-          quantize_act_int4_kernel<true, 256>
-              <<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, swiglu_buf, rows, cols, stride);
+          quantize_act_int4_kernel<true, G><<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, swiglu_buf, rows, cols, stride);
         else
-          quantize_act_int4_kernel<false, 256>
-              <<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, nullptr, rows, cols, stride);
-      } else if (grp == 128) {
-        if (input == Input::swiglu)
-          quantize_act_int4_kernel<true, 128>
-              <<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, swiglu_buf, rows, cols, stride);
-        else
-          quantize_act_int4_kernel<false, 128>
-              <<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, nullptr, rows, cols, stride);
-      } else {
-        if (input == Input::swiglu)
-          quantize_act_int4_kernel<true, 64>
-              <<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, swiglu_buf, rows, cols, stride);
-        else
-          quantize_act_int4_kernel<false, 64>
-              <<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, nullptr, rows, cols, stride);
-      }
+          quantize_act_int4_kernel<false, G><<<rows, kWarpsQuant * 32, 0, stream>>>(x, w.smooth_scale, codes, s_x, nullptr, rows, cols, stride);
+      };
+      if (grp == 256) launch_act.template operator()<256>();
+      else if (grp == 128) launch_act.template operator()<128>();
+      else launch_act.template operator()<64>();
       CUDA_CHECK(cudaGetLastError());
       run_lora_down(input == Input::swiglu ? swiglu_buf : x, w, rows, lora_t, stream);
     }
@@ -840,57 +832,39 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
   return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, w.rank, grp};
 }
 
+namespace {
+template <class Launch>
+void dispatch_residual_groups(int rows, int cols, int group, const char* op, Launch&& launch) {
+  if (group != 64 && group != 128 && group != 256)
+    throw std::runtime_error("int4: unsupported group_size " + std::to_string(group));
+  if (cols % group != 0) throw std::runtime_error(std::string("int4 ") + op + ": cols must be divisible by group");
+  const int total = rows * (cols / group);
+  if (group == 256) launch.template operator()<256>((total + 7) / 8);
+  else if (group == 128) launch.template operator()<128>((total + 15) / 16);
+  else launch.template operator()<64>((total + 31) / 32);
+  CUDA_CHECK(cudaGetLastError());
+}
+}  // namespace
+
 void quantize_residual_weight(const float* residual, int rows, int cols, float clip_ratio, std::uint8_t* q_weight,
                               __half* w_scale_nk, cudaStream_t stream, int group) {
-  if (group != 64 && group != 128 && group != 256) throw std::runtime_error("int4: unsupported group_size " + std::to_string(group));
-  if (cols % group != 0) throw std::runtime_error("int4 quantize_residual_weight: cols must be divisible by group");
-  const int total_groups = rows * (cols / group);
-  if (group == 256) {
-    quantize_residual_weight_kernel<256><<<(total_groups + 7) / 8, 256, 0, stream>>>(residual, rows, cols, clip_ratio, q_weight, w_scale_nk);
-  } else if (group == 128) {
-    const int blocks = (total_groups + 15) / 16;  // 16 half-warps per 256-thread block
-    quantize_residual_weight_kernel<128><<<blocks, 256, 0, stream>>>(residual, rows, cols, clip_ratio, q_weight,
-                                                                     w_scale_nk);
-  } else {
-    const int blocks = (total_groups + 31) / 32;  // 32 quarter-warps per 256-thread block
-    quantize_residual_weight_kernel<64><<<blocks, 256, 0, stream>>>(residual, rows, cols, clip_ratio, q_weight,
-                                                                    w_scale_nk);
-  }
-  CUDA_CHECK(cudaGetLastError());
+  dispatch_residual_groups(rows, cols, group, "quantize_residual_weight", [&]<int G>(int blocks) {
+    quantize_residual_weight_kernel<G><<<blocks, 256, 0, stream>>>(residual, rows, cols, clip_ratio, q_weight, w_scale_nk);
+  });
 }
 
 void quantize_residual_weight_err(float* residual, int rows, int cols, float clip_ratio, std::uint8_t* q_weight,
                                   __half* w_scale_nk, cudaStream_t stream, int group) {
-  if (group != 64 && group != 128 && group != 256) throw std::runtime_error("int4: unsupported group_size " + std::to_string(group));
-  if (cols % group != 0) throw std::runtime_error("int4 quantize_residual_weight_err: cols must be divisible by group");
-  const int total_groups = rows * (cols / group);
-  if (group == 256) {
-    quantize_residual_weight_err_kernel<256><<<(total_groups + 7) / 8, 256, 0, stream>>>(residual, rows, cols, clip_ratio, q_weight, w_scale_nk);
-  } else if (group == 128) {
-    quantize_residual_weight_err_kernel<128><<<(total_groups + 15) / 16, 256, 0, stream>>>(
-        residual, rows, cols, clip_ratio, q_weight, w_scale_nk);
-  } else {
-    quantize_residual_weight_err_kernel<64><<<(total_groups + 31) / 32, 256, 0, stream>>>(
-        residual, rows, cols, clip_ratio, q_weight, w_scale_nk);
-  }
-  CUDA_CHECK(cudaGetLastError());
+  dispatch_residual_groups(rows, cols, group, "quantize_residual_weight_err", [&]<int G>(int blocks) {
+    quantize_residual_weight_err_kernel<G><<<blocks, 256, 0, stream>>>(residual, rows, cols, clip_ratio, q_weight, w_scale_nk);
+  });
 }
 
 void add_dequant_residual_weight(float* residual, int rows, int cols, const std::uint8_t* q_weight,
                                  const __half* w_scale_nk, cudaStream_t stream, int group) {
-  if (group != 64 && group != 128 && group != 256) throw std::runtime_error("int4: unsupported group_size " + std::to_string(group));
-  if (cols % group != 0) throw std::runtime_error("int4 add_dequant_residual_weight: cols must be divisible by group");
-  const int total_groups = rows * (cols / group);
-  if (group == 256) {
-    add_dequant_residual_weight_kernel<256><<<(total_groups + 7) / 8, 256, 0, stream>>>(residual, rows, cols, q_weight, w_scale_nk);
-  } else if (group == 128) {
-    add_dequant_residual_weight_kernel<128><<<(total_groups + 15) / 16, 256, 0, stream>>>(
-        residual, rows, cols, q_weight, w_scale_nk);
-  } else {
-    add_dequant_residual_weight_kernel<64><<<(total_groups + 31) / 32, 256, 0, stream>>>(
-        residual, rows, cols, q_weight, w_scale_nk);
-  }
-  CUDA_CHECK(cudaGetLastError());
+  dispatch_residual_groups(rows, cols, group, "add_dequant_residual_weight", [&]<int G>(int blocks) {
+    add_dequant_residual_weight_kernel<G><<<blocks, 256, 0, stream>>>(residual, rows, cols, q_weight, w_scale_nk);
+  });
 }
 
 }  // namespace h3::linear::int4

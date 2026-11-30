@@ -74,7 +74,7 @@ void check_case(const Case& c, const h3::Safetensors& ops, const h3::Safetensors
   const int rows = int(in.shape[0]), cols = int(stored.shape[1]), n = int(stored.shape[0]);
   require(in.shape[1] == (c.input == Input::swiglu ? 2 * cols : cols) && out.shape[0] == rows && out.shape[1] == n, std::string(c.name) + ": golden shapes do not fit");
 
-  // [Agent] The weight takes the load path: widened to FP32 and rounded back, as a streamed load does. Its bits must come back
+  // The weight takes the load path: widened to FP32 and rounded back, as a streamed load does. Its bits must come back
   // unchanged, so the multiply below runs on the stored weight exactly.
   Device<__nv_bfloat16> w(std::size_t(n) * cols), bias(c.bias ? n : 1), stored_codes(std::size_t(n) * cols), x(in.bytes / 2), y(std::size_t(rows) * n);
   Device<float> scratch(std::size_t(n) * cols);

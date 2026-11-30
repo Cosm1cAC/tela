@@ -47,7 +47,7 @@ int rows_of(const Request& r, Kind a, Kind b) {
   return rows;
 }
 
-// [Agent] The checks that need the whole request, run after a read and before a write so both sides refuse the same
+// The checks that need the whole request, run after a read and before a write so both sides refuse the same
 // requests: the latent grid must be the video and audio segments' grid, and the step noises must be the sampler's.
 void check_request(const Request& r) {
   const auto fail = [](const std::string& what) { throw std::runtime_error("request: " + what); };
@@ -147,7 +147,7 @@ model::Request read_request(const std::filesystem::path& file) {
   const Reader in(file);
   Request r;
 
-  // [Agent] ComfyUI's order comes off the file; regroup moves the positions into the engine's order, and nothing else
+  // ComfyUI's order comes off the file; regroup moves the positions into the engine's order, and nothing else
   // moves: the text, the condition rows and the latents keep the order the file has.
   const auto segments = read_segments(in);
   const auto positions = in.take<double>("positions", Dtype::f64, {any, 3});
@@ -192,7 +192,7 @@ void write_request(const model::Request& r, const std::filesystem::path& file) {
   const std::string_view sampler = parse::name_of(model::sampler_names, r.sampler);
   std::vector<std::int32_t> segments;
   for (const auto& s : r.layout.segments) segments.insert(segments.end(), {s.begin, s.end, int(s.kind), s.t, s.h, s.w});
-  // [Agent] The inverse of regroup for the positions: ComfyUI's row i sits at engine row engine_row[i].
+  // The inverse of regroup for the positions: ComfyUI's row i sits at engine row engine_row[i].
   std::vector<double> positions(r.layout.positions.size());
   for (int row = 0; row < r.layout.rows; ++row)
     std::copy_n(r.layout.positions.begin() + std::size_t(r.layout.engine_row[row]) * 3, 3, positions.begin() + std::size_t(row) * 3);

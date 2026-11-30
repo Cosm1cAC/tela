@@ -2,7 +2,7 @@
 """
 PhD-Grade Full-Hessian Coupled HSVDQuant + Hadamard-Domain GPTQ Calibrator for MiniMax-H3 W4A4.
 
-Produces 100% h3-engine native `h3_svdquant_w4a4_v1` safetensors checkpoints directly loadable by
+Produces 100% tela native `h3_svdquant_w4a4_v1` safetensors checkpoints directly loadable by
 `h3`, `h3-validate`, and `h3-bench` with zero runtime overhead.
 
 Algorithm (per linear layer W [N, K], empirical Hessian H = E[X^T X] [K, K], act RMS x_rms [K]):

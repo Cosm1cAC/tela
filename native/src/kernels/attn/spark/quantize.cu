@@ -156,7 +156,7 @@ __global__ void quantize_pool(const float* pool_mean, const float* k_mean, std::
   pool_k[(std::size_t(h) * padded + n) * head_dim + permute_dim(d)] = is_live ? to_int8(x, 1.f / scale) : std::int8_t(0);
 }
 
-// [Agent] Fused production Input::qkv kernel: combines quantize_q (100% exact) + exact per-head V peak in sequential
+// Fused production Input::qkv kernel: combines quantize_q (100% exact) + exact per-head V peak in sequential
 // engine-row order (permutation-invariant max, zero perm/order lookup!) + 32-tile sampled K center (reusing e_q &
 // L1-hot rope[e_q]). Eliminates the entire reduce_kv K read (435 MB/blk) and rope L2 miss (652 MB/blk on 3090).
 __global__ void __launch_bounds__(gather_threads)

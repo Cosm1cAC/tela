@@ -77,7 +77,7 @@ void append_vision(Tokens& out, const Picture& pic, std::vector<std::pair<int, i
   out.tags.push_back(0);
 }
 
-// [Agent] Mirrors qwen2vl_mrope_position_ids line by line, starting from prefix_position at global row prefix_rows
+// Mirrors qwen2vl_mrope_position_ids line by line, starting from prefix_position at global row prefix_rows
 // (offset = prefix_position - prefix_rows) so a clip's positions match a single concatenated presentation.
 void fill_positions(Tokens& out, const std::vector<std::pair<int, int>>& spans, int prefix_rows, float prefix_position) {
   const int rows = int(out.ids.size());

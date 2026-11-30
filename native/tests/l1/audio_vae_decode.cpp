@@ -32,14 +32,8 @@ int main() {
         oracle_env && *oracle_env ? std::filesystem::path(oracle_env)
                                   : (data_env && *data_env ? std::filesystem::path(data_env) / "tmp/s506-audio-dec-oracle.safetensors"
                                                            : std::filesystem::path{});
-    if (!std::filesystem::exists(weights)) {
-      const std::filesystem::path cancro_w("/media/zuppif/Cancro/ComfyUI/models/vae/minimax_h3_audio_vae_fp32.safetensors");
-      if (!std::filesystem::exists(cancro_w)) throw check::Skip{"no audio VAE at " + weights.string()};
-    }
     const std::filesystem::path resolved_weights =
-        std::filesystem::exists(weights)
-            ? weights
-            : std::filesystem::path("/media/zuppif/Cancro/ComfyUI/models/vae/minimax_h3_audio_vae_fp32.safetensors");
+        std::filesystem::exists(weights) ? weights : check::model("vae/minimax_h3_audio_vae_fp32.safetensors");
 
     audio_vae::DecoderHostModel dec(resolved_weights, audio_vae::Math::fp32);
     cudaStream_t stream = nullptr;
@@ -82,7 +76,7 @@ int main() {
                   oracle_path.string().c_str());
     }
 
-    // [Agent] Chunked BigVGAN checks: flat <= 800 MiB VRAM at 10s/30s/60s, exact chunk seam parity (< 1e-4), and 60s decode.
+    // Chunked BigVGAN checks: flat <= 800 MiB VRAM at 10s/30s/60s, exact chunk seam parity (< 1e-4), and 60s decode.
     const std::size_t sb_10s = audio_vae::decode_scratch_bytes(dec, 400);
     const std::size_t sb_30s = audio_vae::decode_scratch_bytes(dec, 1200);
     const std::size_t sb_60s = audio_vae::decode_scratch_bytes(dec, 2400);

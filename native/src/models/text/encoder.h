@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace h3::text_encoder {
@@ -34,7 +35,7 @@ struct Clip {
   bool capture_saliency = false;          // capture Layer-24 & Layer-40 prompt->ref attention weights for PCRG
 };
 
-// [Agent] The causal prefix every clip of one character shares: "<Picture 1>: " and the sheet's vision span (926 of
+// The causal prefix every clip of one character shares: "<Picture 1>: " and the sheet's vision span (926 of
 // 2,880 rows at crush 0.92 MP). Causal attention means its states and its K/V depend on nothing after it, so the cache
 // keeps one per sheet and each clip runs only its own rows, reading the prefix K/V in every layer.
 struct Prefix {
@@ -45,6 +46,8 @@ struct Prefix {
   std::vector<__nv_bfloat16> kv;      // [layers, 2, 8, rows, 128]: K and V after q/k RMSNorm + RoPE
   float position = 0;                 // the MRoPE position the next row resumes at (all three axes)
   std::vector<std::uint8_t> vision_keep;  // sheet vision_keep mask this prefix was encoded with
+  std::vector<std::pair<int, int>> grids; // per-sheet patch (h, w) grids
+  std::uint64_t pixel_digest = 0;         // FNV-1a 64-bit digest of sheet dimensions & RGB pixels
 };
 
 struct Prompt {
@@ -72,7 +75,7 @@ std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, co
                                      WeightPrecision precision);
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer);
 
-// [Agent] Every clip in one streamed pass over the weights (more passes only when the clips' rows exceed the device's
+// Every clip in one streamed pass over the weights (more passes only when the clips' rows exceed the device's
 // row budget): each layer is copied once and runs on the prefix rows (unless `cached` holds this sheet's prefix) and on
 // every clip's rows. Every op but attention is per row, and attention tiles each clip from its own first row, so a
 // clip's Prompt is bit-identical alone, in any batch, and with a cached or a fresh prefix. A single render is a batch

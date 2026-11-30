@@ -27,7 +27,7 @@ std::vector<std::int32_t> samples(const layout::Layout& layout) { return attn::r
 
 }  // namespace
 
-// [Agent] Spark's landmark midpoints and Hilbert samples are taken by index over the sparse prefix, and its exact rows
+// Spark's landmark midpoints and Hilbert samples are taken by index over the sparse prefix, and its exact rows
 // share 64-row key tiles whose order sets each tile's max: so this order is part of Spark's plan, copied from it.
 SparkOrder spark_order(const layout::Layout& layout) {
   SparkOrder order;
@@ -47,7 +47,7 @@ std::size_t spark_state_bytes(const layout::Layout& layout, int heads) {
   return round_up(std::size_t(heads) * layout.rows * 4, 256) + round_up(samples(layout).size() * 4, 256);
 }
 
-// [Agent] Only the two permutations live from plan::make into attend(); reblock's own temporary workspace borrows
+// Only the two permutations live from plan::make into attend(); reblock's own temporary workspace borrows
 // args.workspace while attend() has not started yet.
 std::size_t spark_scratch_bytes(const layout::Layout& layout, int heads) {
   const int sparse = sparse_rows(layout);
@@ -65,7 +65,7 @@ void begin_spark(const layout::Layout& layout, int heads, void* state, cudaStrea
   CUDA_CHECK(cudaMemcpyAsync(at + round_up(table.size() * 4, 256), q_samples.data(), q_samples.size() * 4, cudaMemcpyHostToDevice, stream));
 }
 
-// [Agent] `state` here is Spark's part of the seam's state (after the dense tables). The planner reads the raw qkv rows
+// `state` here is Spark's part of the seam's state (after the dense tables). The planner reads the raw qkv rows
 // through attend()'s own Source, so it norms and ropes with the same code the kernel does, using args.workspace for its
 // temporary buffers before attend() runs. On Reuse::load, plan::make already filled post-RoPE BF16 qkv (Input::normed),
 // and query_permutation is stably compacted so active video rows precede inactive guide rows.
@@ -90,7 +90,7 @@ attn::Plan make_spark(const Settings& settings, const Position& at, const attn::
   const attn::Domain domain{.rows = order, .samples = q_samples, .video_tokens = sparse, .heads = heads};
   attn::Source src = attn::source(args, rows.active_rows);
   if (rows.reuse == attn::Reuse::load) src.input = attn::Input::normed;
-  // [Agent] Cross-step reblock reuse: even Spark steps compute reblock() and async-D2H cache key_permutation behind
+  // Cross-step reblock reuse: even Spark steps compute reblock() and async-D2H cache key_permutation behind
   // attend(); odd Spark steps restore the cached permutation via H2D, cutting reblock cost in half (4x -> 2x).
   if (reblock_cache) reblock_cache->wait_d2h(stream);
   const int warmup = warmup_steps(settings, at.steps);

@@ -50,8 +50,9 @@ std::size_t bit_diffs(const std::vector<float>& a, const std::vector<float>& b) 
 int main() {
   return check::run("audio_vae_encode", [] {
     const Safetensors oracle(check::data("vae5/audio_oracle.safetensors")), reference(check::data("vae5/audio_reference.safetensors"));
-    const char* env = std::getenv("H3_AUDIO_VAE");
-    const std::filesystem::path weights = env ? env : "/media/zuppif/Cancro/ComfyUI/models/vae/minimax_h3_audio_vae_fp32.safetensors";
+    const std::string env = h3::os::env_var("H3_AUDIO_VAE");
+    const std::filesystem::path weights =
+        !env.empty() ? std::filesystem::path(env) : check::model("vae/minimax_h3_audio_vae_fp32.safetensors");
     if (!std::filesystem::exists(weights)) throw check::Skip{"no audio VAE at " + weights.string()};
 
     const auto pcm = check::read<float>(oracle, "pcm");
@@ -159,7 +160,7 @@ int main() {
     std::printf("both encodes (HostModel, 1x H2D)     : median %.1f ms (min %.1f, max %.1f)\n",
                 host_batch_ms[2], host_batch_ms.front(), host_batch_ms.back());
 
-    // [Agent] Chunked Audio VAE checks: flat <= 800 MiB VRAM at 10s/30s/60s, exact chunk seam parity (< 1e-4), and 60s stress.
+    // Chunked Audio VAE checks: flat <= 800 MiB VRAM at 10s/30s/60s, exact chunk seam parity (< 1e-4), and 60s stress.
     const std::size_t sb_10s = audio_vae::scratch_bytes(host_model, 400);
     const std::size_t sb_30s = audio_vae::scratch_bytes(host_model, 1200);
     const std::size_t sb_60s = audio_vae::scratch_bytes(host_model, 2400);

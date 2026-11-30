@@ -44,7 +44,7 @@ struct Rows {
   Reuse reuse = Reuse::none;
 };
 
-// [Agent] The kernel works in kernel row order, defined only by `order`: kernel row r of head h reads engine row
+// The kernel works in kernel row order, defined only by `order`: kernel row r of head h reads engine row
 // order[h * rows + r], so each plan reproduces the order its reference kernel used. Key tiles per query tile are CSR lists in
 // kernel tile order; a query tile with any computed row runs whole, and rows past active_rows have no q and no stored output.
 struct Plan {

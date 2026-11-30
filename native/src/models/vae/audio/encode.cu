@@ -22,7 +22,7 @@ constexpr int halo = 32;  // zero rows around every sequence; the widest padding
 constexpr int heads = 8, head_dim = 256, width = heads * head_dim;
 constexpr int stage_count = 6;  // activations before block 1..5 and after block 5
 constexpr int stage_divisor[stage_count] = {1, 2, 8, 32, 160, step_samples};  // samples per row at each stage
-// [Agent] Exact DAC conv receptive field is 9,317 samples left / 9,125 samples right (< 12 latent steps = 9,600 samples).
+// Exact DAC conv receptive field is 9,317 samples left / 9,125 samples right (< 12 latent steps = 9,600 samples).
 // Chunking the conv stack in 200-step (5 s) cores with 12-step halos keeps GPU VRAM flat <= 550 MiB even at 60 s while
 // matching unchunked b.enc mathematically; the global causal attention head still runs once over the full clip.
 constexpr int chunk_core_steps = 200;
@@ -54,7 +54,7 @@ std::size_t max_stage_floats(int conv_steps) {
   return best;
 }
 
-// [Agent] Everything one encode touches, carved out of caller scratch: persistent `enc` + cuBLASLt workspace, followed by
+// Everything one encode touches, carved out of caller scratch: persistent `enc` + cuBLASLt workspace, followed by
 // two overlapping forks — `conv` (3 aliased stage buffers + chunk waveform) and `head` (posterior causal attention + MLP).
 struct Buffers {
   Act enc;  // full encoder conv output [2, steps, 2048]
@@ -163,7 +163,7 @@ __global__ void layer_norm_kernel(const float* x, const float* gamma, const floa
     y[std::size_t(blockIdx.x) * cols + c] = (row[c] - mean) * scale * gamma[c] + beta[c];
 }
 
-// [Agent] Causal attention of one query (block) over the keys at or before it, head by head. The reference then takes the
+// Causal attention of one query (block) over the keys at or before it, head by head. The reference then takes the
 // mean over heads and average-pools the 256 head dimensions to 32 groups of 8: both are linear, so each head's output is
 // added into one register per dimension and the pooling is one reduction over 8 neighbouring lanes at the end.
 __global__ void attention_kernel(const float* qkv, float* pooled, int steps) {
@@ -373,7 +373,16 @@ std::vector<float> encode_device(const Layout& model, const float* device, const
   net.norm(model.norm1, b.enc.data, b.n1, rows, width);
   net.norm(model.norm3, b.enc.data, b.n3, rows, width);
   net.linear(model.qkv, b.n1, b.qkv, rows, false);
-  attention_kernel<<<dim3(steps, streams), block, std::size_t(steps) * sizeof(float), stream>>>(b.qkv, b.pooled, steps);
+  const std::size_t attn_smem = std::size_t(steps) * sizeof(float);
+  int dev = 0, max_optin = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  if (attn_smem + 2048 > std::size_t(max_optin))
+    throw std::runtime_error("audio_vae::encode: steps=" + std::to_string(steps) +
+                             " exceeds device shared memory limit for attention_kernel");
+  if (attn_smem > 48u * 1024u)
+    CUDA_CHECK(cudaFuncSetAttribute(attention_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(attn_smem)));
+  attention_kernel<<<dim3(steps, streams), block, attn_smem, stream>>>(b.qkv, b.pooled, steps);
   CUDA_CHECK(cudaGetLastError());
   net.linear(model.proj, b.n3, b.mixed, rows, false);
   net.linear(model.attn_proj, b.pooled, b.mixed, rows, true);
@@ -416,7 +425,7 @@ std::vector<float> encode(const Model& model, const Wave& wave, Crop crop, void*
 
 std::vector<float> encode(const HostModel& model, const Wave& wave, Crop crop, void* scratch, cudaStream_t stream,
                           std::vector<Stage>* stages) {
-  // [Agent] Copy the packed pinned weights into the front of the caller's borrowed scratch arena, then run activations
+  // Copy the packed pinned weights into the front of the caller's borrowed scratch arena, then run activations
   // right behind them so persistent VRAM stays 0 MiB with no disk reload per clip.
   const std::size_t w_stride = round_up(model.weight_bytes, weights_align);
   CUDA_CHECK(cudaMemcpyAsync(scratch, model.pinned->data(), model.weight_bytes, cudaMemcpyHostToDevice, stream));

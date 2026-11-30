@@ -19,7 +19,7 @@
 
 namespace h3::plan {
 
-// [Agent] Pinned host buffers for the two intermediate block-boundary snapshots (blocks 24 and 30) used by adaptive
+// Pinned host buffers for the two intermediate block-boundary snapshots (blocks 24 and 30) used by adaptive
 // per-step reuse (0/24/30/36/36/36). Block 36 uses ReuseCache's built-in boundary buffer; device VRAM stays 1-slot (176 MiB).
 struct AdaptiveBoundary {
   std::unique_ptr<Pinned> h24, h30;
@@ -58,11 +58,11 @@ Resources::~Resources() = default;
 Resources::Resources(Resources&&) noexcept = default;
 Resources& Resources::operator=(Resources&&) noexcept = default;
 
-// [Agent] The product is taken in float, like the float setting itself, so a typed 0.2 on 5 steps is exactly 1 dense step
+// The product is taken in float, like the float setting itself, so a typed 0.2 on 5 steps is exactly 1 dense step
 // (Python's double gives 1 too) and not 1.0000000149 rounded up to 2.
 int warmup_steps(const Settings& settings, int steps) { return int(std::ceil(float(steps) * settings.warmup)); }
 
-// [Agent] Without cond/cond_audio segments (all ref2va renders), layout::regroup places guide immediately before sheet and
+// Without cond/cond_audio segments (all ref2va renders), layout::regroup places guide immediately before sheet and
 // ref_audio at the end of engine row order, so guide + sheet + ref_audio form one contiguous reusable tail. When cond or
 // cond_audio intervenes, only layout.reusable_begin (sheet + ref_audio) is contiguous with the end.
 int reusable_begin(const layout::Layout& layout) {
@@ -83,7 +83,7 @@ int reuse_max_blocks(const Settings& settings) {
   return settings.reuse_adaptive ? std::min(adaptive_max_blocks, model::block_count) : settings.reuse_blocks;
 }
 
-// [Agent] Adaptive per-step ref-row reuse schedule (STEP-CACHE-SPEC.md Section 2 Mode 2):
+// Adaptive per-step ref-row reuse schedule (STEP-CACHE-SPEC.md Section 2 Mode 2):
 // anchor step stores blocks [0, 36); step +1 reuses 24, step +2 reuses 30, steps +3.. reuses 36.
 int reuse_blocks_for_step(const Settings& settings, int step, int) {
   if (settings.reuse_blocks <= 0 || step < settings.reuse_anchor) return 0;
@@ -115,7 +115,7 @@ float rel_l1_distance(const float* curr, const float* prev, std::size_t count) {
 }
 
 void forecast_x0(const float* prev, const float* prev2, float* out, std::size_t count, float alpha) {
-  // [Agent] MMSE damped x0 forecaster for stochastic LCM (STEP-CACHE-SPEC.md Section 2 Mode 4):
+  // MMSE damped x0 forecaster for stochastic LCM (STEP-CACHE-SPEC.md Section 2 Mode 4):
   // x0_pred = (1 + alpha) * x0_{k-1} - alpha * x0_{k-2}. Default alpha = -0.15 yields 0.85 * x0_3 + 0.15 * x0_2,
   // damping negatively-correlated LCM noise (cos(Delta_k, Delta_{k-1}) ~= -0.20) instead of amplifying it.
   const double w1 = 1.0 + double(alpha);
@@ -125,7 +125,7 @@ void forecast_x0(const float* prev, const float* prev2, float* out, std::size_t 
 
 bool should_skip_step(const Settings& settings, int step, int steps, float last_rel_l1, bool have_metric,
                       bool have_prev2, bool skipped_prev) {
-  // [Agent] Hard 6-step LCM safety rails: never skip warmup steps 0..2, never skip the final step (steps - 1) which
+  // Hard 6-step LCM safety rails: never skip warmup steps 0..2, never skip the final step (steps - 1) which
   // performs full 50-block detail cleanup at sigma_5 = 0.333333, and never skip two consecutive steps.
   if (steps < 5 || step < 3 || step >= steps - 1 || skipped_prev) return false;
   if (settings.step_cache == StepCache::tea) return have_metric && last_rel_l1 <= settings.tea_threshold;
@@ -155,7 +155,7 @@ void sync(const Resources& resources) {
   if (resources.reblock_cache) resources.reblock_cache->sync();
 }
 
-// [Agent] state: the dense tables [order | inverse], then Spark's (spark.cu) when Spark is on, then the single-slot
+// state: the dense tables [order | inverse], then Spark's (spark.cu) when Spark is on, then the single-slot
 // reuse K/V staging buffer when reuse is on; scratch: Spark's per-call permutations. Nothing allocated per call.
 std::size_t state_bytes(const Settings& settings, const layout::Layout& layout, int heads) {
   std::size_t bytes = dense_state_bytes(layout, heads) + (settings.variant == Variant::spark ? spark_state_bytes(layout, heads) : 0);
@@ -173,7 +173,7 @@ std::size_t scratch_bytes(const Settings& settings, const layout::Layout& layout
 void begin(const Settings& settings, const layout::Layout& layout, int heads, Resources& resources, void* state,
            cudaStream_t stream) {
   const std::vector<std::int32_t> tables = dense_order(layout, heads);
-  // [Agent] The source is pageable memory: the runtime stages it before this call returns, so the vector may die here.
+  // The source is pageable memory: the runtime stages it before this call returns, so the vector may die here.
   CUDA_CHECK(cudaMemcpyAsync(state, tables.data(), tables.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
   std::size_t used = dense_state_bytes(layout, heads);
   if (settings.variant == Variant::spark) {
@@ -208,7 +208,7 @@ attn::Rows begin_block(const Settings& settings, const Position& at, Resources& 
       const int depth = reuse_blocks_for_step(settings, at.step, at.steps);
       if (at.step == settings.reuse_anchor) {
         if (settings.reuse_adaptive && resources.adaptive_boundaries && h_tail != nullptr) {
-          // [Agent] Copy intermediate boundary snapshots on compute stream so block 24/30 residual writes never race.
+          // Copy intermediate boundary snapshots on compute stream so block 24/30 residual writes never race.
           if (at.block == adaptive_step1_blocks)
             CUDA_CHECK(cudaMemcpyAsync(resources.adaptive_boundaries->h24->data(), h_tail,
                                        resources.adaptive_boundaries->bytes, cudaMemcpyDeviceToHost, stream));
@@ -284,7 +284,7 @@ bool set(Settings& settings, std::string_view key, std::string_view value) {
     if (!(topk > 0.f && topk < 1.f)) fail(key, value, "must be in (0, 1)");
     settings.topk = topk;
   } else if (key == "spark-tau" || key == "spark_tau") {
-    // [Agent] Retained for option/CLI compatibility; Spark's routed kernel uses fixed tau = 1.
+    // Retained for option/CLI compatibility; Spark's routed kernel uses fixed tau = 1.
     const float tau = number<float>(key, value, value);
     if (!(tau > 0.f && tau < std::numeric_limits<float>::infinity())) fail(key, value, "must be positive and finite");
     settings.tau = tau;

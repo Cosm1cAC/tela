@@ -9,7 +9,6 @@
 #include "engine/pack.h"
 
 #include <algorithm>
-#include <unistd.h>
 
 #include <cmath>
 #include <cstdio>
@@ -56,7 +55,7 @@ Moments moments(const std::vector<float>& x) {
   return {mean, std::sqrt(m2), m4 / (m2 * m2) - 3.0};
 }
 
-// [Agent] A row of the patch grid reads (channel, dy, dx) down its 96 columns and (frame, y, x) across rows, the order the
+// A row of the patch grid reads (channel, dy, dx) down its 96 columns and (frame, y, x) across rows, the order the
 // model's own embed kernel patchifies in (kernels/embed). This is that order read backwards, to get from the capture's
 // conditioning rows back to the latents an encoder hands over.
 std::vector<float> unpatchify(const float* rows, int t, int h, int w) {
@@ -423,6 +422,20 @@ int main() {
                                  local_ctx.windows[1].cond_video.data() + sheet_floats,
                                  12 * frame_floats * sizeof(float)) == 0,
                      "overlap augmented guide rows must be bit-identical");
+      // Windowed mode rejects unsupported CFG and non-uniform sparse guide dropping.
+      {
+        h3_inputs cfg_in = lin;
+        cfg_in.cfg_scale = 2.0f;
+        check::require(check::error_of([&] { (void)engine::pack_windows(lenc, cfg_in, settings, lplan, false); })
+                           .find("cfg") != std::string::npos,
+                       "pack_windows rejects cfg_scale > 1");
+        engine::Encoded sparse_enc = lenc;
+        sparse_enc.guide.keep.assign(std::size_t(long_t) * gde_cells, 1);
+        sparse_enc.guide.keep[0] = 0;  // drops 1 token in window 0 only -> non-uniform row count
+        check::require(check::error_of([&] { (void)engine::pack_windows(sparse_enc, lin, settings, lplan, false); })
+                           .find("guide") != std::string::npos,
+                       "pack_windows rejects non-uniform sparse guide dropping");
+      }
       std::printf("context windows: grid snapping, 8/12/24GB presets, pyramid weights, local & global RoPE ok\n");
     }
   });

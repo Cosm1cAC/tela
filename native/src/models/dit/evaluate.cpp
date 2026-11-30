@@ -24,7 +24,7 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
   const Modulation mod = assign_modulation(request, sigma);
   const float* x_audio = x_in + b.latents.video_floats;
 
-  // [Agent] The sampler carries the audio scaled onto the video schedule; the model reads the stream's own latent, so
+  // The sampler carries the audio scaled onto the video schedule; the model reads the stream's own latent, so
   // the audio rows are packed times the carry sigma_a / sigma_v (MiniMaxH3Model.forward).
   const float sigma_v = std::max(sigma, 1e-6f);
   const float carry =
@@ -32,7 +32,7 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
   embed::patchify(x_in, request.video_t, request.video_h, request.video_w, b.video_rows, stream);
   if (request.audio_t > 0) embed::pack_audio(x_audio, request.audio_t, carry, b.audio_rows, stream);
 
-  // [Agent] Every segment's rows go to its engine rows: the refined text, the condition rows (in ComfyUI's order, as the request
+  // Every segment's rows go to its engine rows: the refined text, the condition rows (in ComfyUI's order, as the request
   // holds them), the two targets.
   int cond_video = 0, cond_audio = 0;
   for (const layout::Segment& segment : layout.segments) {
@@ -90,7 +90,7 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
     }
   }
 
-  // [Agent] Always run the video head; run the audio head only when audio is generated (not forced all-0 mask),
+  // Always run the video head; run the audio head only when audio is generated (not forced all-0 mask),
   // preserving 0-diff parity and zero extra work in forced-audio mode.
   const auto video = std::find_if(layout.segments.begin(), layout.segments.end(),
                                   [](const layout::Segment& segment) { return segment.kind == layout::Kind::video; });

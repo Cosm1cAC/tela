@@ -19,16 +19,17 @@ from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-DUMPS = "/media/zuppif/Cancro/h3-engine-data/S1-01/h5-dumps/crush05-dump/dump"
-MANIFEST = "/media/zuppif/Cancro/h3-engine-data/S1-01/published/dumps.json"
-DATA = "/media/zuppif/Cancro/h3-engine-data/pattn1/goldens"
-SPARK = "/media/zuppif/Cancro/ComfyUI/custom_nodes/ComfyUI-Spark-H3"
+H3_DATA = os.environ.get("H3_DATA", ".")
+DUMPS = os.path.join(H3_DATA, "S1-01/h5-dumps/crush05-dump/dump")
+MANIFEST = os.path.join(H3_DATA, "S1-01/published/dumps.json")
+DATA = os.path.join(H3_DATA, "pattn1/goldens")
+SPARK = os.environ.get("H3_SPARK", os.path.expanduser("~/ComfyUI/custom_nodes/ComfyUI-Spark-H3"))
 RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../results/S1-03")
 
 HEADS, DIM, CHUNK = 56, 128, 8
 SCALE = DIM ** -0.5
 BLOCKS = (0, 1, 24, 49)
-# [Agent] The dumps hold q, k, v only at steps 0 (dense, Lean's Sage) and 2, 5 (Spark); steps 1 and 3 are input/output only.
+# The dumps hold q, k, v only at steps 0 (dense, Lean's Sage) and 2, 5 (Spark); steps 1 and 3 are input/output only.
 CASES = [("dense", 0, b) for b in BLOCKS] + [("spark", s, b) for s in (2, 5) for b in BLOCKS]
 QUERIES = 1024
 STRESS_QUERIES = 512
@@ -49,7 +50,7 @@ def dump_path(step, block):
 
 
 def sample_rows(count, queries):
-    # [Agent] One query row per equal bucket, placed inside it by integer arithmetic: every region of the packed rows is
+    # One query row per equal bucket, placed inside it by integer arithmetic: every region of the packed rows is
     # covered in proportion and the choice is the same on every machine and numpy version.
     edges = (np.arange(queries + 1, dtype=np.int64) * count) // queries
     width = edges[1:] - edges[:-1]
@@ -113,7 +114,7 @@ def make_stress(name):
     video = rows - STRESS_CONDITIONING
     g = torch.Generator().manual_seed(1)
     if name == "long_real":
-        # [Agent] Real value statistics at a Sage-FP8-breaking length: one head of block 24 (dense dump, k already
+        # Real value statistics at a Sage-FP8-breaking length: one head of block 24 (dense dump, k already
         # centred) repeated to 172,032 rows.
         x, _ = load_dump("dense", 0, 24, 18)
         index = torch.arange(rows) % x.rows
@@ -121,7 +122,7 @@ def make_stress(name):
     else:
         q, k, v = (torch.randn(rows, DIM, generator=g) for _ in range(3))
         if name == "sink12":
-            # [Agent] Four keys that every query likes: q = noise + 1 and the sink keys are 1.1 in every channel, so their
+            # Four keys that every query likes: q = noise + 1 and the sink keys are 1.1 in every channel, so their
             # logit is about 12 while a typical key sits near 0. Their weight is ~6e-6 of the sinks', below e4m3's smallest
             # value even after the 2^8 scale, and about 8 % of the softmax mass: a kernel that flushes the rest is visibly wrong.
             q = q + 1.0
@@ -135,7 +136,7 @@ def make_stress(name):
 # ------------------------------------------------------------------------------------------------ oracle and errors
 
 def oracle_slice(q, k, v, rows):
-    # [Agent] Textbook FP64 softmax attention for the sampled query rows against every key, one head at a time.
+    # Textbook FP64 softmax attention for the sampled query rows against every key, one head at a time.
     r = torch.from_numpy(rows).long()
     out = torch.empty(q.shape[0], len(rows), DIM, dtype=torch.float64)
     for h in range(q.shape[0]):
@@ -189,7 +190,7 @@ def run_oracle(heads, only):
 # ------------------------------------------------------------------------------------------------ reference kernels
 
 def sage_lean(x):
-    # [Agent] Lean Attention's call: eight heads at a time, q and v as strided views of one [S, 3, 8, 128] buffer, k a
+    # Lean Attention's call: eight heads at a time, q and v as strided views of one [S, 3, 8, 128] buffer, k a
     # separate contiguous tensor with its mean already out (the dumps hold it that way).
     from sageattention import sageattn_qk_int8_pv_fp16_triton as sage
     q, k, v = x.hnd
@@ -215,7 +216,7 @@ def spark_call(x, topk, permutations):
 
 
 def spark(x):
-    # [Agent] The workflow's setting (top 20 % of video key blocks, reblock plan from the render's own dump) driven through spark_attn exactly as comfy_kitchen_spark_attention does.
+    # The workflow's setting (top 20 % of video key blocks, reblock plan from the render's own dump) driven through spark_attn exactly as comfy_kitchen_spark_attention does.
     return spark_call(x, 0.2, x.permutations)
 
 
@@ -229,7 +230,7 @@ def kitchen_int8(x):
 
 
 def torch_float32(x):
-    # [Agent] Only for --dry: tests the file and error plumbing on the CPU, where the real kernels cannot run.
+    # Only for --dry: tests the file and error plumbing on the CPU, where the real kernels cannot run.
     return F.scaled_dot_product_attention(*(t[None].float() for t in x.hnd), scale=SCALE)[0].bfloat16()
 
 
@@ -332,7 +333,7 @@ def run_refs(heads, only, dry, again, smoke, out_json):
 # ------------------------------------------------------------------------------------------------ the C++ oracle test's file
 
 def write_oracle_cases(path):
-    # [Agent] Three shapes for oracle::exact, each with torch's FP64 SDPA (math backend) as the truth. File: int32 magic,
+    # Three shapes for oracle::exact, each with torch's FP64 SDPA (math backend) as the truth. File: int32 magic,
     # int32 cases; per case int32 rows, int32 queries (0 = all rows), float64 scale, int32 query rows, then float64
     # q, k, v [rows, 128] and the expected output [queries or rows, 128]. Inputs are bf16 values held in float64.
     g = torch.Generator().manual_seed(7)

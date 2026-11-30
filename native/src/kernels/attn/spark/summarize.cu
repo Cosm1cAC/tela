@@ -155,7 +155,7 @@ __global__ void __launch_bounds__(threads)
   __syncthreads();
 
   if constexpr (fuse_pool) {
-    // [Agent] Fused pool_k + pool_scale directly from smem-staged K (eliminates pool_mean HBM round-trip & quantize_pool).
+    // Fused pool_k + pool_scale directly from smem-staged K (eliminates pool_mean HBM round-trip & quantize_pool).
     float px = 0.f;
     if (tid < head_dim) {
       px = pm_acc / static_cast<float>(len) - km_d;
@@ -214,7 +214,7 @@ __global__ void __launch_bounds__(threads)
           word |= q << (j * 8);
         }
       }
-      // [Agent] Bit-exact register-level s8 -> E4M3 conversion eliminates convert_v_to_e4m3 (388 MB/blk + 100 launches/step).
+      // Bit-exact register-level s8 -> E4M3 conversion eliminates convert_v_to_e4m3 (388 MB/blk + 100 launches/step).
       if constexpr (is_fp8_v) word = s8x4_to_e4m3x4(word);
       vq[g] = word;
     }
@@ -222,7 +222,15 @@ __global__ void __launch_bounds__(threads)
     const __nv_bfloat16 sv_bf = __float2bfloat16(sv);
     std::int8_t sv_q = to_int8(__bfloat162float(sv_bf), inv_vs_d);
     if constexpr (is_fp8_v) sv_q = s8_to_e4m3(sv_q);
-    b.summary_v[((std::size_t(h) * (padded / tile) + (kb / tile)) * head_dim + tid) * tile + (kb % tile)] = sv_q;
+    std::int8_t* sv_row = b.summary_v + ((std::size_t(h) * (padded / tile) + (kb / tile)) * head_dim + tid) * tile;
+    sv_row[kb % tile] = sv_q;
+    // Zero trailing columns of the final summary group so FP8 E4M3 MMA never multiplies 0.0 by Arena NaN (0x7F/0xFF).
+    if (kb == tiles - 1) {
+      const int rem = tiles % tile;
+      if (rem != 0) {
+        for (int col = rem; col < tile; ++col) sv_row[col] = 0;
+      }
+    }
   }
   __syncthreads();
 

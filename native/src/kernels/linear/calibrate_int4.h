@@ -26,6 +26,7 @@ struct CacheLoraEntry {
   std::string name;      // filename
   float strength = 0.f;
   std::uint64_t size = 0;
+  std::filesystem::path path = {};  // when present and readable, hashed via head/tail content
 };
 
 struct CacheKeyInputs {
@@ -38,7 +39,7 @@ struct CacheKeyInputs {
 int calibration_group_size();
 int calibration_rank_for_block(int block_idx, int total_blocks);
 
-// Computes 16-hex-char (sha256[:16]) cache key from base checkpoint id, sorted(lora_name:strength:size),
+// Computes 16-hex-char (sha256[:16]) cache key from base checkpoint id, ordered fold LoRAs (content-hashed when path exists),
 // act_scales hash, and active calibration contract.
 std::string compute_cache_key(const CacheKeyInputs& in);
 

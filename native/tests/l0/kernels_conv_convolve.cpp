@@ -293,14 +293,8 @@ std::unordered_map<std::string, double> load_reference_errors() {
 }
 
 std::filesystem::path find_checkpoint() {
-  if (const char* env = std::getenv("H3_VAE_CHECKPOINT")) return env;
-  const std::filesystem::path p3090 = "/media/zuppif/Cancro/ComfyUI/models/vae/minimax_h3_video_vae_fp16.safetensors";
-  if (std::filesystem::exists(p3090)) return p3090;
-  if (const char* home = std::getenv("HOME")) {
-    const std::filesystem::path p4090 = std::filesystem::path(home) / "ComfyUI/models/vae/minimax_h3_video_vae_fp16.safetensors";
-    if (std::filesystem::exists(p4090)) return p4090;
-  }
-  return p3090;
+  if (const std::string env = h3::os::env_var("H3_VAE_CHECKPOINT"); !env.empty()) return env;
+  return check::models_dir() / "vae/minimax_h3_video_vae_fp16.safetensors";
 }
 }  // namespace
 

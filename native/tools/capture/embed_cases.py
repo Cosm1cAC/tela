@@ -1,6 +1,6 @@
 """L0 cases for the embed kernels: inputs, an FP64 oracle and the reference's own output, one safetensors file.
 
-  python3 embed_cases.py [--device cpu|cuda] [--out DIR]       (writes DIR/cases.safetensors, default h3-engine-data/p07)
+  python3 embed_cases.py [--device cpu|cuda] [--out DIR]       (writes DIR/cases.safetensors, default tela-data/p07)
 
 The reference outputs come from the functions of comfy/ldm/minimax/model.py (copied below, line numbers in the comments,
 because importing the module starts ComfyUI's device setup) and from torch's own ops on `--device`; the test that reads
@@ -14,7 +14,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-CHECKPOINT = "/media/zuppif/Cancro/ComfyUI/models/diffusion_models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors"
+CHECKPOINT = os.path.join(os.environ.get("H3_MODELS", os.path.expanduser("~/ComfyUI/models")), "diffusion_models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors")
 PREFIX = "model.diffusion_model."
 
 
@@ -57,7 +57,7 @@ def reference_curve(table, t_vals):  # MiniMaxH3Model._time_embedding, curve for
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="cpu")
-    parser.add_argument("--out", default="/media/zuppif/Cancro/h3-engine-data/p07")
+    parser.add_argument("--out", default=os.path.join(os.environ.get("H3_DATA", "."), "p07"))
     args = parser.parse_args()
     device = args.device
     gen = torch.Generator().manual_seed(7)

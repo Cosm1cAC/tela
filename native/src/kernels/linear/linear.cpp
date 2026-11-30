@@ -8,6 +8,14 @@
 namespace h3::linear {
 namespace {
 
+[[noreturn]] inline void unreachable() {
+#if defined(_MSC_VER)
+  __assume(0);
+#else
+  unreachable();
+#endif
+}
+
 enum class Kind : std::uint8_t { bf16, int8, int4, w4a8 };
 
 constexpr Kind kind_of(Format format, Path path) {
@@ -16,7 +24,7 @@ constexpr Kind kind_of(Format format, Path path) {
     case Format::int8: return Kind::int8;
     case Format::int4: return path == Path::w4a8 ? Kind::w4a8 : Kind::int4;
   }
-  __builtin_unreachable();
+  unreachable();
 }
 
 }  // namespace
@@ -29,7 +37,7 @@ std::size_t weight_bytes(Format format, int rows, int cols) {
     case Format::bf16: return codes * sizeof(__nv_bfloat16);
     case Format::int4: return int4::weight_bytes(rows, cols, int4::default_rank, int4::default_group_size);
   }
-  __builtin_unreachable();
+  unreachable();
 }
 
 std::size_t coded_bytes(Format format, Input input, int rows, int cols, Path path) {
@@ -39,7 +47,7 @@ std::size_t coded_bytes(Format format, Input input, int rows, int cols, Path pat
     case Kind::int4: return int4::coded_bytes(input, rows, cols);
     case Kind::w4a8: return w4a8::coded_bytes(input, rows, cols);
   }
-  __builtin_unreachable();
+  unreachable();
 }
 
 Coded quantize(Format format, Path path, Input input, const __nv_bfloat16* x, int rows, int cols, void* memory,
@@ -54,7 +62,7 @@ Coded quantize(Format format, Path path, Input input, const __nv_bfloat16* x, in
       if (!w) throw std::invalid_argument("w4a8 quantize requires Weight (for smooth_scale and lora_down)");
       return w4a8::quantize(input, x, rows, cols, *w, memory, stream);
   }
-  __builtin_unreachable();
+  unreachable();
 }
 
 Coded quantize_norm(Format format, Path path, const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols,
@@ -70,7 +78,7 @@ Coded quantize_norm(Format format, Path path, const Norm& norm, __nv_bfloat16* x
       if (!w || !smooth_out) throw std::invalid_argument("w4a8 quantize_norm requires Weight and smooth_out scratch buffer");
       return w4a8::quantize_norm(norm, x, begin, rows, cols, *w, memory, smooth_out, stream);
   }
-  __builtin_unreachable();
+  unreachable();
 }
 
 void multiply(Format format, Path path, const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {

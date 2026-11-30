@@ -23,7 +23,7 @@ constexpr int k_sample_target = 31;      // evenly spaced tiles sampled for soft
 // The 8-bit P·V paths store V^T per tile with one scale per channel and K's rows in key_slot order.
 __host__ __device__ constexpr bool is_8bit(Path path) { return path != Path::mma_int8_f16; }
 std::size_t v_bytes(Path path) { return is_8bit(path) ? 1 : 2; }
-// [Agent] V codes: E4M3 bounded by 0.98 (with P <= 2^8 = 256, 4 tiles * 64 * 256 * 0.98 = 64,225 < 65,504 FP16 max
+// V codes: E4M3 bounded by 0.98 (with P <= 2^8 = 256, 4 tiles * 64 * 256 * 0.98 = 64,225 < 65,504 FP16 max
 // for 4-tile two-level f16.e4m3 -> f32 accumulation with zero overflow, per arXiv:2606.06521) or INT8 bounded by 127.
 __host__ __device__ constexpr float v_max(Path path) { return path == Path::mma_fp8 ? 0.98f : 127.f; }
 __device__ __forceinline__ std::uint8_t v_code(Path path, float x) {
@@ -37,7 +37,7 @@ __device__ __forceinline__ void load_v(const Source& src, int e, int h, int lane
 
 // ---- Path::mma_int8 (RTX 3090 dense): 31-tile K-center sample + single-pass fused K/V quantize + bank-free V^T ----
 
-// [Agent] Samples <= 31 evenly spaced tiles of K (6.5% DRAM vs full K pass) to compute a constant per-head center
+// Samples <= 31 evenly spaced tiles of K (6.5% DRAM vs full K pass) to compute a constant per-head center
 // (exact 31-tile median/mean; softmax(Q (K - c)^T) is algebraically invariant to any per-head constant c).
 // Grid is dim3(heads, n_samples) so all heads of a tile run together and share rope in L2.
 __global__ void __launch_bounds__(warps * 32)
@@ -121,7 +121,7 @@ __global__ void reduce_tiles_int8(int rows, int tiles, int n_samples, DenseOpera
   ops.k_mean[h * head_dim + d] = center;
 }
 
-// [Agent] Single-pass K+V quantization for mma_int8: reads K once and V once (skipping the entire second K pass),
+// Single-pass K+V quantization for mma_int8: reads K once and V once (skipping the entire second K pass),
 // launches as dim3(heads, tiles) so all heads of tile t share src.rope in 3090's 6 MiB L2, and transposes V^T
 // via bank-conflict-free uint32 smem (18.9 KB total -> 5 CTAs/SM = 40 warps/SM, zero 32-way bank conflicts).
 __global__ void __launch_bounds__(warps * 32)
@@ -218,7 +218,7 @@ __global__ void __launch_bounds__(warps * 32)
 
 // ---- Path::mma_fp8 & Path::mma_int8_f16: head-grouped L2 reuse + sampled K mean + bank-free V^T ----
 
-// [Agent] On mma_fp8, sample K every `k_stride` tiles (~32 tiles = 6.5% DRAM) for shift-invariant k_mean
+// On mma_fp8, sample K every `k_stride` tiles (~32 tiles = 6.5% DRAM) for shift-invariant k_mean
 // while scanning 100% of V for exact per-channel v_scale (zero outlier clipping), launched across all heads.
 template <Path path>
 __global__ void __launch_bounds__(warps * 32, 4)
@@ -333,7 +333,7 @@ __global__ void __launch_bounds__(warps * 32)
     if (lane == 0) ops.k_scale[at] = r < rows ? make_float2(scale, -12582912.f * scale) : make_float2(0.f, -3e38f);
   }
   if constexpr (path == Path::mma_fp8) {
-    // [Agent] Bank-conflict-free V^T transpose: 128 threads pack 4 keys/uint32 from smem.sv into vt[ch * 17 + g],
+    // Bank-conflict-free V^T transpose: 128 threads pack 4 keys/uint32 from smem.sv into vt[ch * 17 + g],
     // then 256 threads blast coalesced uint4 stores (eliminating 32-way STS.8 bank conflicts).
     __syncthreads();
     uint32_t vq[tile / 4];

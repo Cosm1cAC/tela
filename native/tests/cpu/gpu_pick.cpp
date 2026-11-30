@@ -1,4 +1,4 @@
-// pick is pure: the facts of the three GPUs give the DESIGN.md table, and overrides win where supported.
+// pick is pure: the facts of the three GPUs select default precision/residency, and overrides win where supported.
 #include "check.h"
 #include "gpu/profile.h"
 

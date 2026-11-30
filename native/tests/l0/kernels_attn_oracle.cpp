@@ -35,7 +35,11 @@ double rel_l2(const std::vector<double>& got, const std::vector<double>& want) {
 
 int main() {
   const char* root = std::getenv("H3_DATA");
-  const auto path = std::filesystem::path(root ? root : "/media/zuppif/Cancro/h3-engine-data") / "pattn1/goldens/oracle_cases.bin";
+  if (!root || !*root) {
+    std::fprintf(stderr, "skipped: H3_DATA is not set (pattn1/goldens/oracle_cases.bin)\n");
+    return 77;
+  }
+  const auto path = std::filesystem::path(root) / "pattn1/goldens/oracle_cases.bin";
   if (!std::filesystem::exists(path)) {
     std::fprintf(stderr, "skipped: %s is missing (python3 tools/capture/attn_goldens.py cases)\n", path.c_str());
     return 77;
@@ -59,7 +63,7 @@ int main() {
     const std::span<const int> subset(query_rows);
     const double as_double = rel_l2(h3::oracle::exact(q.data(), k.data(), v.data(), rows, scale, subset), want);
 
-    // [Agent] The inputs are bf16 values held in double, so narrowing them loses nothing and the same answer must come out.
+    // The inputs are bf16 values held in double, so narrowing them loses nothing and the same answer must come out.
     std::vector<__nv_bfloat16> qb(n), kb(n), vb(n);
     for (std::size_t i = 0; i < n; ++i) {
       qb[i] = __float2bfloat16(float(q[i]));

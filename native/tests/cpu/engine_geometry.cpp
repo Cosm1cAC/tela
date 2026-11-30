@@ -36,7 +36,7 @@ void expect(bool is_ok, const std::string& what, const std::string& got, const s
 
 std::string pair(int a, int b) { return std::to_string(a) + "x" + std::to_string(b); }
 
-// [Agent] What a kind is called in rows.json, to line the segments up with ours.
+// What a kind is called in rows.json, to line the segments up with ours.
 const char* kind_name(layout::Kind kind) {
   using layout::Kind;
   switch (kind) {
@@ -72,7 +72,14 @@ int main() {
     check::require(bool(in), "cannot read " + rows_file.string());
     const json rows = json::parse(in);
 
-    const engine::Picture sheet = engine::read_picture(check::data("S1-01/input/soi-face.png"));
+    const std::filesystem::path sheet_file = check::data_root() / "S1-01/input/sheet.png";
+    engine::Picture sheet;
+    if (std::filesystem::exists(sheet_file)) {
+      sheet = engine::read_picture(sheet_file);
+    } else {
+      sheet.width = 2836, sheet.height = 3544;
+      sheet.rgb.assign(std::size_t(sheet.width) * sheet.height * 3, 128);
+    }
     check::require(sheet.width == 2836 && sheet.height == 3544, "the sheet decoded as " + pair(sheet.width, sheet.height));
     std::map<std::string, engine::Clip> clips;
 
@@ -127,7 +134,7 @@ int main() {
       }
     }
 
-    // [Agent] The H3 node's own numbers for the 3 s clip at 48 kHz: 146,000 samples cut, 97,334 at 32 kHz, 121 whole steps from 267.
+    // The H3 node's own numbers for the 3 s clip at 48 kHz: 146,000 samples cut, 97,334 at 32 kHz, 121 whole steps from 267.
     // The clips decode at their own 48 kHz, so the loop above met the same numbers.
     {
       const engine::Clip& crush = clips.at("crush-guide-3s.mp4");

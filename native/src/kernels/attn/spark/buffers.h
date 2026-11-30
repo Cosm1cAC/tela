@@ -55,7 +55,7 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
 
 void quantize(const Source& src, const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* key_permutation,
               const std::int32_t* order, const Buffers& buffers, cudaStream_t stream);
-// [Agent] Production Input::qkv fast producer for head slice [h0, h0 + g_heads): fuses quantize_q + exact V peak +
+// Production Input::qkv fast producer for head slice [h0, h0 + g_heads): fuses quantize_q + exact V peak +
 // sampled K-mean in one pass, deferring exact pool_k quantization to quantize_and_summarize_kv.
 void quantize_qkv_fast(const Source& src, const Dims& dims, const std::int32_t* query_permutation,
                        const std::int32_t* order, const Buffers& buffers, int h0, int g_heads, cudaStream_t stream);

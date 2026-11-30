@@ -5,7 +5,7 @@
   oracle [--out DIR] [--what ...]        CPU, FP64 (taskset lane): the decoder tile, the encoder tile-clip, the convs and the audio encoder
   report [--out DIR]                     CPU: PSNR/SSIM, the five summary JSONs in results/R3-VAE and the sha256 manifest
   check  A B                             two output folders hold the same files byte for byte (timing file excluded)
-Data goes to $H3_DATA/R3-VAE/references/ (default ~/h3-engine-data).
+Data goes to $H3_DATA/R3-VAE/references/ (default ~/tela-data).
 """
 import argparse, hashlib, json, math, os, subprocess, sys, time
 from pathlib import Path
@@ -16,11 +16,11 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 REPO = Path(__file__).resolve().parents[3]
-DATA = Path(os.environ.get("H3_DATA", Path.home() / "h3-engine-data"))
+DATA = Path(os.environ.get("H3_DATA", Path.home() / "tela-data"))
 COMFY = Path(os.environ.get("COMFY", Path.home() / "ComfyUI"))
 VAES = COMFY / "models" / "vae"
 INT8, FP16, AUDIO = (VAES / n for n in ("minimax_h3_video_vae_int8_convrot.safetensors", "minimax_h3_video_vae_fp16.safetensors", "minimax_h3_audio_vae_fp32.safetensors"))
-# [Agent] clip tag -> (R3-CAP folder, S2-04 hold-a1 render whose final latent the bars are checked against)
+# clip tag -> (R3-CAP folder, S2-04 hold-a1 render whose final latent the bars are checked against)
 CLIPS = {"c092": ("crush-092mp", "c092-r1"), "c05": ("crush-05mp", "c05-r2")}
 S204, CAP = DATA / "S2-04" / "a1-stages", DATA / "r3cap"
 DEFAULT_OUT = DATA / "R3-VAE" / "references"
@@ -28,7 +28,7 @@ RESULTS = REPO / "results" / "R3-VAE"
 FLAGS = ["--use-sage-attention", "--reserve-vram", "0.5", "--enable-triton-backend"]  # the render server's own flags (comfyui-setup/start.sh)
 TILE_FRAMES = 7 * 4
 
-# [Agent] the table of vae-1: (name, weight key in the FP16 file, input D, H, W after padding, stride_t, stride_hw); n = 1, one tile-clip.
+# the table of vae-1: (name, weight key in the FP16 file, input D, H, W after padding, stride_t, stride_hw); n = 1, one tile-clip.
 ROWS = [("conv_in", "encoder.conv_in", 19, 258, 258, 1, 1), ("level0", "encoder.down.0.block.0.conv1", 19, 258, 258, 1, 1),
         ("down0", "encoder.down.0.downsample.conv", 19, 257, 257, 1, 2), ("level1_first", "encoder.down.1.block.0.conv1", 19, 130, 130, 1, 1),
         ("level1_shortcut", "encoder.down.1.block.0.nin_shortcut", 17, 128, 128, 1, 1), ("level1", "encoder.down.1.block.0.conv2", 19, 130, 130, 1, 1),
@@ -77,7 +77,7 @@ def dump(out, name, obj):
 # ---------------------------------------------------------------- the reference (GPU, ComfyUI's own code)
 
 def boot(cpu):
-    # [Agent] comfy reads its flags from argv once, at import: the render server's flags on the card, --cpu for the smoke.
+    # comfy reads its flags from argv once, at import: the render server's flags on the card, --cpu for the smoke.
     sys.argv = [sys.argv[0]] + (["--cpu"] if cpu else FLAGS)
     sys.path.insert(0, str(COMFY))
     import comfy.options
@@ -168,7 +168,7 @@ def encoder_run(vae, pixels):
 
 
 def conv_input(kind, idx, shape):
-    # [Agent] The CPU generator is deterministic for a seed, so the oracle regenerates the same N(0, 1) numbers; the GPU gets them rounded to FP16.
+    # The CPU generator is deterministic for a seed, so the oracle regenerates the same N(0, 1) numbers; the GPU gets them rounded to FP16.
     g = torch.Generator().manual_seed((7000 if kind == "guide" else 8000) + idx)
     return torch.randn(shape, generator=g, dtype=torch.float64).half()
 
@@ -318,7 +318,7 @@ def run_gpu(a):
 # ---------------------------------------------------------------- the FP64 oracles (CPU)
 
 def hadamard():
-    # [Agent] ConvRot's rotation of one 256-wide group of K: the 4th Kronecker power of H4 / 2, orthogonal and symmetric (checked against the FP16 file: 0.8 % = the INT8 quantization error, the Sylvester matrix gives 140 %).
+    # ConvRot's rotation of one 256-wide group of K: the 4th Kronecker power of H4 / 2, orthogonal and symmetric (checked against the FP16 file: 0.8 % = the INT8 quantization error, the Sylvester matrix gives 140 %).
     h4 = torch.tensor([[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]], dtype=torch.float64) / 2
     h = h4
     for _ in range(3):
@@ -327,7 +327,7 @@ def hadamard():
 
 
 def rope_table(t, h, w):
-    # [Agent] Exact FP64 RoPE: coordinates (i + 0.5) / n * 2 - 1 per axis, angle = 2 pi * coordinate * 100^(-k/8), pair j = axis * 8 + k; the 5 suffix rows (4 registers + zero row) keep angle 0.
+    # Exact FP64 RoPE: coordinates (i + 0.5) / n * 2 - 1 per axis, angle = 2 pi * coordinate * 100^(-k/8), pair j = axis * 8 + k; the 5 suffix rows (4 registers + zero row) keep angle 0.
     axes = [(torch.arange(n, dtype=torch.float64) + 0.5) / n * 2 - 1 for n in (t, h, w)]
     ids = torch.stack(torch.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
     ids = torch.cat([ids, torch.zeros(5, 3, dtype=torch.float64)])
@@ -427,7 +427,7 @@ def oracle_decode(out, tags, only_fp16_free=False):
     return res
 
 
-# [Agent] The encoder in FP64, written from the formulas (not the reference's module): conv3d is a sum over taps of Cout x Cin GEMMs, so no im2col buffer of 30 GB.
+# The encoder in FP64, written from the formulas (not the reference's module): conv3d is a sum over taps of Cout x Cin GEMMs, so no im2col buffer of 30 GB.
 def conv64(x, w, b, st=1, shw=1, pad=(1, 1, 1, 1), front=2):
     if any(pad):
         x = F.pad(x[None], (pad[0], pad[1], pad[2], pad[3], 0, 0), mode="reflect")[0]
@@ -527,7 +527,7 @@ def oracle_audio(out):
     from safetensors.torch import load_file
     model = MiniMaxH3AudioVAE()
     model.load_state_dict(load_file(str(AUDIO)), strict=True)
-    model.double().eval()  # [Agent] the reference's own module in FP64: the math is the reference's, only the precision differs
+    model.double().eval()  # the reference's own module in FP64: the math is the reference's, only the precision differs
     res = {}
     for file in ("sound", "forced"):
         wave, ref = get(out / f"audio-{file}.safetensors", "model_in"), get(out / f"audio-{file}.safetensors", "latent")
@@ -611,7 +611,7 @@ def run_report(a):
                                                  "rows": conv})
     files = {p.name: {"bytes": p.stat().st_size, "sha256": sha256_file(p), **({"tensors": header(p)} if p.suffix == ".safetensors" else {})}
              for p in sorted(out.iterdir()) if p.name != "gpu-timing.json" and p.is_file()}
-    dump(RESULTS, "references.json", {"folder": "~/h3-engine-data/R3-VAE/references", "files": files})
+    dump(RESULTS, "references.json", {"folder": "~/tela-data/R3-VAE/references", "files": files})
 
 
 def strip_timing(path):

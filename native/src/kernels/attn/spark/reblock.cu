@@ -40,7 +40,7 @@ constexpr unsigned char finished = 0x80, set_aside = 0xff;  // route tags: finis
 
 // ---- the tree's shape: the same on the host (launch sizes) and the device (each CTA finds its node) -------------------
 
-// [Agent] A node of `leaves` blocks has the largest power of two <= min(leaves, 16) children; their sizes come from halving
+// A node of `leaves` blocks has the largest power of two <= min(leaves, 16) children; their sizes come from halving
 // the node (b + 1) / 2 left, b / 2 right, once per bit of the child's index, top bit first.
 __host__ __device__ inline int children_of(int leaves) {
   int count = 1;
@@ -104,7 +104,7 @@ std::int64_t hilbert_distance(std::array<std::int64_t, 3> v, int bits) {
 
 // ---- device helpers -------------------------------------------------------------------------------------------------
 
-// [Agent] Triton compiles `/` on FP32 to the approximate div.full, and Spark's planner uses it everywhere but in the proxy
+// Triton compiles `/` on FP32 to the approximate div.full, and Spark's planner uses it everywhere but in the proxy
 // distances; the unit vectors' scores and centres move by an ulp with it, which sets FP16 roundings and near-ties.
 __device__ __forceinline__ float div_full(float a, float b) {
   float r;
@@ -123,7 +123,7 @@ __device__ __forceinline__ void unpack8(uint4 u, float (&x)[8]) {
   for (int i = 0; i < 4; ++i) x[2 * i] = __uint_as_float(w[i] << 16), x[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u);
 }
 
-// [Agent] A tree cutoff is a key: the score and the row id packed so equal scores break by row id and every key is unique.
+// A tree cutoff is a key: the score and the row id packed so equal scores break by row id and every key is unique.
 // Nodes over 1024 rows quantize the score to the bits the id leaves (Spark's compact route); smaller nodes keep all of it.
 struct Quant {
   int id_bits, levels;
@@ -149,7 +149,7 @@ __device__ __forceinline__ void note_margin(float* margin, std::size_t index, Ke
 }
 
 // Block-wide bitonic sort, ascending; `size` is a power of two and every thread of the block calls it.
-// [Agent] Warp-shuffle accelerated block-wide bitonic sort: all intra-warp stages (j <= 16) run in registers via
+// Warp-shuffle accelerated block-wide bitonic sort: all intra-warp stages (j <= 16) run in registers via
 // __shfl_xor_sync without __syncthreads() or shared-memory traffic, cutting barrier count 6x on Level 2 (size <= 256).
 __device__ __forceinline__ Key shfl_xor_key(Key v, int mask) {
   const unsigned lo = __shfl_xor_sync(0xffffffffu, unsigned(v), mask);
@@ -231,7 +231,7 @@ __device__ __forceinline__ void mma_f16(float (&d)[4], const unsigned (&a)[4], u
 
 constexpr int tile_stride = head_dim + 8;  // halves per staged row: 16 bytes of padding put ldmatrix rows in different banks
 
-// [Agent] One warp scores 16 K' rows against up to 16 directions the way Spark's Triton score kernel does: each row is
+// One warp scores 16 K' rows against up to 16 directions the way Spark's Triton score kernel does: each row is
 // divided by its norm in FP32 and rounded to FP16, and the tensor cores multiply FP16 x FP16 into FP32, so the bits of the
 // score follow the same instruction. `row(i)` gives row i's 128 BF16 values (null past the end), `wanted` is [16][tile_stride]
 // FP16 directions in shared memory (the unused rows zero), `tile` the warp's staging area, and `store(i, t, score)` takes
@@ -274,7 +274,7 @@ __device__ void score_tile(const Row& row, __half* tile, const __half* wanted, c
     mma_f16(low, a, b[0], b[1]);
     mma_f16(high, a, b[2], b[3]);
   }
-  // [Agent] Transpose the 16x16 score tile through the dead staging tile (1088 B << 4352 B) so each half-warp writes
+  // Transpose the 16x16 score tile through the dead staging tile (1088 B << 4352 B) so each half-warp writes
   // 16 contiguous rows per direction (coalesced global stores instead of 32 scattered cache lines).
   const int g = lane >> 2, t = lane & 3;
   __syncwarp();
@@ -300,7 +300,7 @@ struct Proxy {
   __nv_bfloat16 centre[landmarks][head_dim];      // the landmarks' K' rows
   __align__(16) float unit[landmarks][head_dim + 4];  // 16B aligned for float4 dot products
   float distance[landmarks - 1][landmarks + 1];  // a < b < 32 so row 31 is never accessed (-132 B -> Level 2 <= 33 KB)
-  short weight[2 * fanout][landmarks];    // per tree record: how many rows each landmark stands for in that record's node
+  int weight[directions][landmarks];      // per tree record (0..fanout-2): rows each landmark stands for in that node
 };
 __device__ __forceinline__ float4 centre_of(const Proxy& p, int j, int lane) {
   const uint2 v = *reinterpret_cast<const uint2*>(&p.centre[j][4 * lane]);
@@ -320,7 +320,7 @@ __device__ __forceinline__ float4 direction_of(float4 left, float4 right) {
   return make_float4(r.x - l.x, r.y - l.y, r.z - l.z, r.w - l.w);
 }
 
-// [Agent] One binary split of the tree on one warp, lane j standing for landmark j. The two seeds are the farthest pair of
+// One binary split of the tree on one warp, lane j standing for landmark j. The two seeds are the farthest pair of
 // landmarks that still carry weight; twice, the landmarks are ordered along the seeds' direction (ties by landmark index),
 // the first `lc` rows' worth go left, and the two sides' weighted means become the new seeds. The last direction scores the
 // node's rows; the last assignment gives the children their landmark weights.
@@ -386,11 +386,13 @@ __device__ void split_record(Proxy& p, WarpScratch& w, int record, int lc, int r
   } else {
     *reinterpret_cast<float4*>(static_cast<float*>(directions_out) + record * head_dim + 4 * lane) = dir;
   }
-  p.weight[2 * record + 1][lane] = short(left_weight);
-  p.weight[2 * record + 2][lane] = short(right_weight);
+  if (2 * record + 2 < directions) {
+    p.weight[2 * record + 1][lane] = left_weight;
+    p.weight[2 * record + 2][lane] = right_weight;
+  }
 }
 
-// [Agent] Every thread of the block calls this with p.centre and p.weight[0] filled; cum[c] is the rows before child c.
+// Every thread of the block calls this with p.centre and p.weight[0] filled; cum[c] is the rows before child c.
 // Writes the node's directions, one row of 128 floats per record, in breadth-first record order.
 template <bool half_out = false>
 __device__ void build_directions(Proxy& p, WarpScratch* scratch, const int* cum, int children, void* directions_out,
@@ -398,14 +400,14 @@ __device__ void build_directions(Proxy& p, WarpScratch* scratch, const int* cum,
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = blockDim.x >> 5;
   for (int j = warp; j < landmarks; j += warps) {
     const float4 v = centre_of(p, j, lane);
-    // [Agent] ATen sums a row's squares four at a time and then across the warp, without fused multiply-adds.
+    // ATen sums a row's squares four at a time and then across the warp, without fused multiply-adds.
     const float partial = __fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(v.x, v.x), __fmul_rn(v.y, v.y)), __fmul_rn(v.z, v.z)), __fmul_rn(v.w, v.w));
     const float norm = fmaxf(sqrtf(warp_sum(partial)), 1e-12f);
     p.unit[j][4 * lane] = __fdiv_rn(v.x, norm), p.unit[j][4 * lane + 1] = __fdiv_rn(v.y, norm);
     p.unit[j][4 * lane + 2] = __fdiv_rn(v.z, norm), p.unit[j][4 * lane + 3] = __fdiv_rn(v.w, norm);
   }
   __syncthreads();
-  // [Agent] Dense upper-triangular pair index (0..495) eliminates 50% divergent skipped threads, and float4 loads cut
+  // Dense upper-triangular pair index (0..495) eliminates 50% divergent skipped threads, and float4 loads cut
   // SMEM instruction count 4x across all 14,336 Level-2 CTAs and 896 Level-1 CTAs.
   constexpr int num_pairs = landmarks * (landmarks - 1) / 2;
   for (int idx = threadIdx.x; idx < num_pairs; idx += blockDim.x) {
@@ -442,7 +444,7 @@ __device__ void build_directions(Proxy& p, WarpScratch* scratch, const int* cum,
 
 // ---- kernel 1: the metric ---------------------------------------------------------------------------------------------
 
-// [Agent] One CTA per head. The second moment of q at the sample is summed in FP32, 32 rows at a time and the blocks
+// One CTA per head. The second moment of q at the sample is summed in FP32, 32 rows at a time and the blocks
 // added (thread (i, j-group) owns 16 entries; one long running sum would lose more bits than a blocked GEMM), divided by
 // the count, ridged by 1e-3 of its mean diagonal, and factored by a left-looking Cholesky in FP32: each column is one dot
 // product per row.
@@ -485,7 +487,7 @@ __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, 
   if (threadIdx.x == 0) {
     float trace = 0.f;
     for (int k = 0; k < head_dim; ++k) trace += m[k * gram_stride + k];
-    ridge = 1e-3f * (trace / float(head_dim));
+    ridge = fmaxf(1e-3f * (trace / float(head_dim)), 1e-6f);
   }
   __syncthreads();
   if (threadIdx.x < head_dim) m[threadIdx.x * gram_stride + threadIdx.x] += ridge;
@@ -496,7 +498,7 @@ __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, 
       float dot = 0.f;
       for (int k = 0; k < j; ++k) dot = fmaf(m[row * gram_stride + k], m[j * gram_stride + k], dot);
       s = m[row * gram_stride + j] - dot;
-      if (row == j) diagonal = sqrtf(s);
+      if (row == j) diagonal = sqrtf(fmaxf(s, 1e-12f));
     }
     __syncthreads();
     if (row > j && row < head_dim) m[row * gram_stride + j] = __fdiv_rn(s, diagonal);
@@ -517,7 +519,7 @@ constexpr int project_rows = project_warps * 16, project_pad = 8;
 constexpr int project_tri_blocks = (head_dim / 16) * (head_dim / 16 + 1) / 2;  // 36 lower-triangular 16x16 blocks
 constexpr int project_chunks = 4;
 
-// [Agent] Packed lower-triangular factor (36 * 512 B = 18.4 KB) + 7 warp staging tiles (30.5 KB) = 48.9 KB (< 48 KiB
+// Packed lower-triangular factor (36 * 512 B = 18.4 KB) + 7 warp staging tiles (30.5 KB) = 48.9 KB (< 48 KiB
 // -> 2 CTAs/SM = 14 warps/SM, up from 1 CTA/SM = 8 warps/SM). Launched as dim3(g_heads, tiles) so all heads of a
 // row chunk run concurrently and share src.rope in L2 (crucial for 3090's 6 MiB L2).
 __global__ void __launch_bounds__(project_threads, 2)
@@ -594,7 +596,7 @@ __global__ void __launch_bounds__(project_threads, 2)
 
 // ---- kernel 3: the rows to set aside and the root's directions ------------------------------------------------------------
 
-// [Agent] One CTA per head. A video size that is not a multiple of 64 leaves `rest` rows over; Spark sets aside the `rest`
+// One CTA per head. A video size that is not a multiple of 64 leaves `rest` rows over; Spark sets aside the `rest`
 // rows of largest K' norm (the lowest row first among equal norms) and puts them at the end. They are found by a radix
 // select of the rest-th largest norm, then one ordered pass keeping everything above it and the first of the ties. The
 // landmarks are midpoints of the rows that remain, in row order, and their K' rows give the root's directions.
@@ -669,7 +671,7 @@ __global__ void __launch_bounds__(root_threads) root_kernel(const __nv_bfloat16*
       else break;
     const uint2 raw_row = *reinterpret_cast<const uint2*>(&kp[(std::size_t(h) * tokens + row) * head_dim + 4 * lane]);
     *reinterpret_cast<uint2*>(&p.centre[warp][4 * lane]) = raw_row;
-    if (lane == 0) p.weight[0][warp] = short(length);
+    if (lane == 0) p.weight[0][warp] = length;
   }
   const int children = children_of(leaves);
   if (threadIdx.x == 0) {
@@ -714,7 +716,7 @@ __device__ __forceinline__ int child_at(const int* cum, int position) {
   return child;
 }
 
-// [Agent] One CTA per head routes every row down the root's binary tree, one depth at a time. At a depth each node needs
+// One CTA per head routes every row down the root's binary tree, one depth at a time. At a depth each node needs
 // the lc-th smallest key among its rows, found by a four-pass radix select over the 32-bit keys; a row goes left when its
 // key is at most that cutoff. Then the rows are dealt into the children in row order (a warp-ballot counting sort) and the
 // set-aside rows go at the end. With a teacher, a row's node at each depth is the one the teacher's permutation puts it in,
@@ -724,7 +726,7 @@ __global__ void __launch_bounds__(root_threads) route_kernel(const float* scores
                                                              std::int32_t* perm, float* margin, int h0) {
   extern __shared__ unsigned char bytes[];
   const int h = h0 + blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  // [Agent] Histogram (depth loop) and tally (final counting sort) never live at once; aliasing them saves 2 KB static smem,
+  // Histogram (depth loop) and tally (final counting sort) never live at once; aliasing them saves 2 KB static smem,
   // and skipping forced when !teacher halves dynamic smem so 10 s 0.92 MP (~86k tokens) fits inside 99 KB smem (and >90k falls back to tags_global).
   unsigned char* tags = tags_global ? (tags_global + std::size_t(h) * tokens) : bytes;
   unsigned char* forced = teacher ? (bytes + (tokens + 15) / 16 * 16) : nullptr;
@@ -825,7 +827,7 @@ __global__ void __launch_bounds__(root_threads) route_kernel(const float* scores
 
 // ---- kernel 6: one level below the root -----------------------------------------------------------------------------
 
-// [Agent] What a level kernel keeps in shared memory for nodes of up to `rows` rows. The proxy tree, the scoring tiles and the sort
+// What a level kernel keeps in shared memory for nodes of up to `rows` rows. The proxy tree, the scoring tiles and the sort
 // keys never live at once, so they share one region.
 struct LevelLayout {
   std::size_t scratch, wanted, dirs, cum, ids, tag, forced, total;
@@ -837,7 +839,7 @@ __host__ __device__ inline LevelLayout level_layout(int rows, int max_children, 
   while (padded < std::size_t(rows)) padded *= 2;
   const bool direct_wanted = (max_children > 2);
   const int score_warps = max_children == 2 ? 4 : tile_warps;
-  // [Agent] Proxy + WarpScratch (4 warps for level 1, 1 for level 2) never live at the same time as score tiles or
+  // Proxy + WarpScratch (4 warps for level 1, 1 for level 2) never live at the same time as score tiles or
   // sort/radix buffers, so aliasing them inside `region` and writing FP16 `wanted` (4.35 KB) directly instead of FP32
   // `dirs` (7.68 KB) shrinks Level 1 SMEM from 61.4 KB -> 47.6 KB (< 48 KB -> 2 CTAs/SM = 2x occupancy!) and Level 2
   // SMEM to 32.9 KB (<= 33 KB -> 3 CTAs/SM!).
@@ -870,7 +872,7 @@ __host__ __device__ inline LevelLayout level_layout(int rows, int max_children, 
   return l;
 }
 
-// [Agent] One CTA per (node, head): the node is the block range [begin, begin + size) of the permutation the level above
+// One CTA per (node, head): the node is the block range [begin, begin + size) of the permutation the level above
 // wrote, found from the CTA's index as a path of 4-bit child numbers (a path that leaves the tree exits at once). The CTA
 // loads the node's rows, takes the 32 midpoint landmarks, builds the directions, scores every row, and routes it down the
 // binary tree by sorting the keys of each depth with their node number on top: a node's lc-th key is the cutoff. A last sort
@@ -930,7 +932,7 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
     const int start = j * n / landmarks, length = (j + 1) * n / landmarks - start;
     const uint2 v = *reinterpret_cast<const uint2*>(&kp[(std::size_t(h) * tokens + ids[start + length / 2]) * head_dim + 4 * lane]);
     *reinterpret_cast<uint2*>(&p.centre[j][4 * lane]) = v;
-    if (lane == 0) p.weight[0][j] = short(length);
+    if (lane == 0) p.weight[0][j] = length;
   }
   __syncthreads();
   if (layout.direct_wanted) {
@@ -944,7 +946,7 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
       wanted[(i / head_dim) * tile_stride + i % head_dim] = __float2half_rn(i / head_dim < children - 1 ? dirs[i] : 0.f);
     __syncthreads();
   }
-  // [Agent] On leaf binary splits (max_children == 2, n <= 256), keep the <= 256 FP32 scores in dead tail of `region`
+  // On leaf binary splits (max_children == 2, n <= 256), keep the <= 256 FP32 scores in dead tail of `region`
   // (offset 28 KB, above 21.8 KB wanted+tiles and 2 KB sort keys) to avoid all global `scores` HBM writes & reads.
   const bool local_scores = (!layout.direct_wanted && children == 2 && n <= 256);
   float* node_scores = local_scores ? reinterpret_cast<float*>(raw + 28672)
@@ -959,7 +961,7 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
                });
   }
   __syncthreads();
-  // [Agent] On large nodes (is_approx, 32-bit key), 4-pass radix select finds every node cutoff in 8 barriers/depth
+  // On large nodes (is_approx, 32-bit key), 4-pass radix select finds every node cutoff in 8 barriers/depth
   // instead of a 2048-key bitonic sort (66 barriers/depth); small nodes use the warp-shuffle bitonic sort.
   if (is_approx) {
     int* histogram = reinterpret_cast<int*>(raw);            // [8][256] = 8 KB (fits inside the shared union region)
@@ -1032,7 +1034,7 @@ __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1
       __syncthreads();
     }
   }
-  // [Agent] Stable deal into children via warp-ballot counting sort (replaces a full bitonic sort at the end).
+  // Stable deal into children via warp-ballot counting sort (replaces a full bitonic sort at the end).
   int* tally = reinterpret_cast<int*>(raw);            // [32][fanout] = 2 KB
   int* child_base = tally + 32 * fanout;               // [fanout]
   if (threadIdx.x < children) child_base[threadIdx.x] = 0;
@@ -1171,7 +1173,7 @@ void reblock_factor(const Source& src, const Domain& domain, __nv_bfloat16* fact
   CUDA_CHECK(cudaGetLastError());
 }
 
-// [Agent] The one implementation. Its two probes are for tests and null in a render; the production reblock() below calls it
+// The one implementation. Its two probes are for tests and null in a render; the production reblock() below calls it
 // with none, and only tests/reblock_probe.h declares it, so the public header carries no test hooks.
 void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
                     std::int32_t* key_permutation, float* margin, const std::int32_t* teacher, cudaStream_t stream) {

@@ -32,7 +32,7 @@ struct Options {
   std::vector<std::string> engine;  // "key=value" pairs for h3_open
 };
 
-// [Agent] The vendored file list is written by CMake at configure time (a glob of native/third_party), so it cannot drift from the tree.
+// The vendored file list is written by CMake at configure time (a glob of native/third_party), so it cannot drift from the tree.
 const std::vector<std::string_view> vendored = {
 #include "vendored.inc"
 };
@@ -56,7 +56,7 @@ struct Trace {
                   // samples undercount short windows and their trapezoid is only a cross-check
 };
 
-// [Agent] Samples the card the CUDA runtime is using. start() takes the first sample and stop() the last on the calling thread, so the trace spans exactly the measured window; the thread only fills in between, on a fixed schedule so a slow read never shifts later samples. A sampler can be started again after stop(), one window per render.
+// Samples the card the CUDA runtime is using. start() takes the first sample and stop() the last on the calling thread, so the trace spans exactly the measured window; the thread only fills in between, on a fixed schedule so a slow read never shifts later samples. A sampler can be started again after stop(), one window per render.
 class Sampler {
  public:
   explicit Sampler(int hz) : period_(std::chrono::duration<double>(1.0 / hz)) {
@@ -114,7 +114,7 @@ class Sampler {
 
   Sample read(Clock::time_point at) const {
     Sample s{std::chrono::duration<double>(at - t0_).count(), 0, 0, 0, 0};
-    // [Agent] nvmlDeviceGetPowerUsage is a 1 s average on Ampere, which smears a load's ramps; the instant field is the card's present draw.
+    // nvmlDeviceGetPowerUsage is a 1 s average on Ampere, which smears a load's ramps; the instant field is the card's present draw.
     nvmlFieldValue_t power{};
     power.fieldId = NVML_FI_DEV_POWER_INSTANT;
     power.scopeId = NVML_POWER_SCOPE_GPU;
@@ -140,7 +140,7 @@ class Sampler {
   std::vector<Sample> samples_;
 };
 
-// [Agent] Trapezoid rule: between two samples the power is taken as the straight line joining them, so a ramp counts half.
+// Trapezoid rule: between two samples the power is taken as the straight line joining them, so a ramp counts half.
 double trapezoid(const std::vector<Sample>& samples) {
   double sum = 0;
   for (size_t i = 1; i < samples.size(); ++i)
@@ -166,7 +166,7 @@ Stats stats_of(const Trace& trace) {
   return stats;
 }
 
-// [Agent] A memory-bound load written with the runtime API alone (memset of a 1 GiB buffer), so the bench needs no kernel of its own to draw power.
+// A memory-bound load written with the runtime API alone (memset of a 1 GiB buffer), so the bench needs no kernel of its own to draw power.
 void run_load(double seconds) {
   void* buffer = nullptr;
   CUDA_CHECK(cudaMalloc(&buffer, size_t{1} << 30));
@@ -191,7 +191,7 @@ void print_load(const Sampler& sampler, const Trace& trace) {
   std::printf("]}\n");
 }
 
-// [Agent] The engine's time per stage comes from h3_outputs; the card's clocks, watts, joules and memory come from the sampler's
+// The engine's time per stage comes from h3_outputs; the card's clocks, watts, joules and memory come from the sampler's
 // window around the same render. A request render has no encode or decode, so its window is the DiT plus the upload.
 void run_renders(const Options& options, Sampler& sampler) {
   std::vector<const char*> pairs;

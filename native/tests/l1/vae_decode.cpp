@@ -200,7 +200,7 @@ Quality compare_frames(const std::uint8_t* a, const std::uint8_t* b, int F, int 
 }
 
 
-// [Agent] Compare mean gradient across tile/Voronoi 16-px boundaries against non-tile 16-px ViT patch boundaries
+// Compare mean gradient across tile/Voronoi 16-px boundaries against non-tile 16-px ViT patch boundaries
 // (normalizing out the native 16-px ViT patch grid so any real tile seam discontinuity shows up as ratio > ref + 0.08).
 double seam_grad_ratio(const std::uint8_t* frames, int F, int H, int W) {
   const auto ty = vae::split_tiles(H, 32);
@@ -246,16 +246,11 @@ double seam_grad_ratio(const std::uint8_t* frames, int F, int H, int W) {
 }
 
 std::filesystem::path find_vae_int8() {
-  if (const char* env = std::getenv("H3_VAE_INT8")) return env;
-  const char* home = std::getenv("HOME");
-  for (const std::filesystem::path& p : {
-           std::filesystem::path("/media/zuppif/Cancro/ComfyUI/models/vae/minimax_h3_video_vae_int8_convrot.safetensors"),
-           home ? std::filesystem::path(home) / "ComfyUI/models/vae/minimax_h3_video_vae_int8_convrot.safetensors"
-                : std::filesystem::path{},
-       }) {
-    if (!p.empty() && std::filesystem::exists(p)) return p;
+  if (const std::string env = h3::os::env_var("H3_VAE_INT8"); !env.empty()) {
+    if (std::filesystem::exists(env)) return env;
+    throw check::Skip{"missing " + env};
   }
-  throw check::Skip{"no INT8 video VAE checkpoint (set H3_VAE_INT8)"};
+  return check::model("vae/minimax_h3_video_vae_int8_convrot.safetensors");
 }
 
 }  // namespace
@@ -380,7 +375,7 @@ int main() {
       check_clip("c092", f92, 1312, 736, med92, min92, max92, ref92_fp16, ref92_int8);
       check_clip("c05", f05, 960, 544, med05, min05, max05, ref05_fp16, ref05_int8);
 
-      // [Agent] Verify low-VRAM budget (1 GiB -> <= 800 MiB scratch) bit-exact quality and O(1) 60s scratch.
+      // Verify low-VRAM budget (1 GiB -> <= 800 MiB scratch) bit-exact quality and O(1) 60s scratch.
       dec.set_vram_budget(std::size_t(1024) << 20);
       const std::size_t low_sb = dec.scratch_bytes(22, 82, 46);
       const std::size_t low_sb_60s = dec.scratch_bytes(360, 82, 46);

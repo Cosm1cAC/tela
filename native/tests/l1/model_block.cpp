@@ -2,7 +2,7 @@
 // curve rows and RoPE table in, our x_out out. Two references: the render as shipped (dense steps on Sage) and the same
 // render with dense attention on SDPA (S1-01's spread run). Weights as the render used them: the linears merged with Pika
 // and the Realism Slider (package 01's capture), norms and AdaLN from the checkpoint (no LoRA touches them).
-// [Agent] The bar is L0's rule lifted to a block: our distance to the FP32 block oracle (tools/capture/block_oracle.py,
+// The bar is L0's rule lifted to a block: our distance to the FP32 block oracle (tools/capture/block_oracle.py,
 // the same block in FP32 from the same input) must not exceed the reference's own. A distance between two
 // implementations is not a bar: two independent errors add, so a third implementation of the same quality sits about
 // sqrt(2) times one error from either. Every case is printed, the distance to the reference included, before the verdict.
@@ -38,7 +38,7 @@ struct Reference {
 const Reference references[] = {{"sage", "S1-01/h5-dumps/crush05-dump/dump", {0, 1, 2, 5}, true},
                                 {"sdpa", "S1-01/h6-spread/B-sdpa/dump", {0}, false}};
 
-// [Agent] The dumps hold rows in ComfyUI's packed order and the engine stores them grouped by kind; engine_row maps one
+// The dumps hold rows in ComfyUI's packed order and the engine stores them grouped by kind; engine_row maps one
 // to the other, so each [rows, width] tensor is moved row by row on the way in and on the way out.
 template <class T>
 std::vector<T> reorder(const layout::Layout& layout, const std::vector<T>& rows, bool is_to_engine) {

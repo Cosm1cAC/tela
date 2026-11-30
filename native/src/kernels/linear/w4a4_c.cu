@@ -13,8 +13,10 @@
 
 #include <cstdint>
 #include <exception>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -44,7 +46,14 @@ void validate_common_dims(const char* tag, int m, int k, int rank, int group_siz
                                 " (must be 0..64, multiple of 8)");
 }
 
-// [Agent] Fallback quantizer when tela_w4a4_quantize_down receives three separate device pointers rather than a
+void check_aligned(const char* fn, std::initializer_list<std::pair<const char*, const void*>> bufs) {
+  for (const auto& [name, ptr] : bufs) {
+    if (ptr && (reinterpret_cast<std::uintptr_t>(ptr) & 15u) != 0)
+      throw std::invalid_argument(std::string(fn) + ": " + name + " must be 16-byte aligned");
+  }
+}
+
+// Fallback quantizer when tela_w4a4_quantize_down receives three separate device pointers rather than a
 // contiguous Bump buffer; shares exact Walsh-Hadamard + CVT-free IEEE-754 s4 packing with int4_quant.cu (0 spills).
 template <int GroupSize>
 __global__ void __launch_bounds__(256)
@@ -93,8 +102,8 @@ size_t scratch_bytes_impl(int m, int k, int rank, int group_size) {
   constexpr const char* kTag = IsW4A8 ? "tela_w4a8" : "tela_w4a4";
   g_last_error.clear();
   try {
-    if (m <= 0) return 0;
     validate_common_dims(kTag, m, k, rank, group_size);
+    if (m == 0) return 0;
     if constexpr (IsW4A8)
       return w4a8::coded_bytes(Input::plain, m, k, rank, group_size);
     else
@@ -130,6 +139,9 @@ int linear_impl(const void* x_bf16, const void* smooth_bf16, const void* lora_do
       throw std::invalid_argument(std::string(kFn) + ": required buffer pointer is null");
     if (rank > 0 && (!lora_down_bf16 || !lora_up_bf16))
       throw std::invalid_argument(std::string(kFn) + ": lora_down_bf16 and lora_up_bf16 must be non-null when rank > 0");
+    check_aligned(kFn, {{"x_bf16", x_bf16}, {"smooth_bf16", smooth_bf16}, {"lora_down_bf16", lora_down_bf16},
+                        {"w_u8", w_u8}, {"w_scale_f16", w_scale_f16}, {"lora_up_bf16", lora_up_bf16},
+                        {"bias_bf16", bias_bf16}, {"out_bf16", out_bf16}, {"scratch", scratch}});
 
     Weight w{};
     w.codes = const_cast<void*>(w_u8);
@@ -187,6 +199,9 @@ int tela_w4a4_quantize_down(const void* x_bf16, const void* smooth_bf16, const v
       throw std::invalid_argument("tela_w4a4_quantize_down: x_bf16, q_u8, and x_scale_f16 must be non-null");
     if (rank > 0 && (!lora_down_bf16 || !lora_t_bf16))
       throw std::invalid_argument("tela_w4a4_quantize_down: lora_down_bf16 and lora_t_bf16 must be non-null when rank > 0");
+    check_aligned("tela_w4a4_quantize_down",
+                  {{"x_bf16", x_bf16}, {"smooth_bf16", smooth_bf16}, {"lora_down_bf16", lora_down_bf16},
+                   {"q_u8", q_u8}, {"x_scale_f16", x_scale_f16}, {"lora_t_bf16", lora_t_bf16}});
 
     auto stream = reinterpret_cast<cudaStream_t>(cuda_stream);
     Weight w{};
@@ -236,6 +251,10 @@ int tela_w4a4_gemm(const void* q_u8, const void* x_scale_f16, const void* lora_t
       throw std::invalid_argument("tela_w4a4_gemm: required buffer pointer is null");
     if (rank > 0 && (!lora_t_bf16 || !lora_up_bf16))
       throw std::invalid_argument("tela_w4a4_gemm: lora_t_bf16 and lora_up_bf16 must be non-null when rank > 0");
+    check_aligned("tela_w4a4_gemm",
+                  {{"q_u8", q_u8}, {"x_scale_f16", x_scale_f16}, {"lora_t_bf16", lora_t_bf16},
+                   {"w_u8", w_u8}, {"w_scale_f16", w_scale_f16}, {"lora_up_bf16", lora_up_bf16},
+                   {"bias_bf16", bias_bf16}, {"out_bf16", out_bf16}});
 
     Coded x{};
     x.codes = q_u8;

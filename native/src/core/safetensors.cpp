@@ -57,12 +57,20 @@ Safetensors::Safetensors(const std::filesystem::path& file) : file_(file) {
     const std::byte* data = bytes + 8 + header_bytes;
     const std::size_t data_bytes = map_bytes_ - 8 - header_bytes;
 
-    // [Agent] ordered_json keeps the header's own key order, which is what names() returns.
+    // ordered_json keeps the header's own key order, which is what names() returns.
     const auto header = nlohmann::ordered_json::parse(reinterpret_cast<const char*>(bytes + 8),
                                                       reinterpret_cast<const char*>(data), nullptr, false);
     if (!header.is_object()) fail(file, "malformed header");
     for (const auto& [name, entry] : header.items()) {
-      if (name == "__metadata__") continue;
+      if (name == "__metadata__") {
+        if (entry.is_object()) {
+          for (const auto& [k, v] : entry.items()) {
+            if (v.is_string()) metadata_.emplace(k, v.get<std::string>());
+            else if (v.is_number() || v.is_boolean()) metadata_.emplace(k, v.dump());
+          }
+        }
+        continue;
+      }
       const std::string who = "tensor " + name + ": ";
       if (!entry.is_object() || !entry.contains("dtype") || !entry.contains("shape") || !entry.contains("data_offsets") ||
           !entry["dtype"].is_string() || !entry["shape"].is_array() || !entry["data_offsets"].is_array() ||
@@ -91,7 +99,7 @@ Safetensors::Safetensors(const std::filesystem::path& file) : file_(file) {
       names_.push_back(name);
       tensors_.emplace(name, std::move(view));
     }
-  // [Agent] Store heap-allocated os::MappedFile in the existing opaque map_ slot to avoid changing safetensors.h.
+  // Store heap-allocated os::MappedFile in the existing opaque map_ slot to avoid changing safetensors.h.
   map_ = mapped.release();
 }
 
@@ -99,9 +107,11 @@ Safetensors::~Safetensors() {
   delete static_cast<os::MappedFile*>(map_);
 }
 
+const char* dtype_name(Dtype dtype) { return info(dtype).name; }
+
 Safetensors::Safetensors(Safetensors&& other) noexcept
     : file_(std::move(other.file_)), map_(other.map_), map_bytes_(other.map_bytes_), names_(std::move(other.names_)),
-      tensors_(std::move(other.tensors_)) {
+      tensors_(std::move(other.tensors_)), metadata_(std::move(other.metadata_)) {
   other.map_ = nullptr;
   other.map_bytes_ = 0;
 }
@@ -117,7 +127,7 @@ const TensorView& Safetensors::at(std::string_view name) const {
 }
 
 void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors) {
-  // [Agent] Wide dtypes go first and the header is padded to a multiple of 8, so every tensor starts aligned for its
+  // Wide dtypes go first and the header is padded to a multiple of 8, so every tensor starts aligned for its
   // own element size while the offsets stay contiguous, as the format demands. Same order rule as the Python writer.
   std::vector<const std::pair<std::string, TensorView>*> order;
   for (const auto& tensor : tensors) order.push_back(&tensor);

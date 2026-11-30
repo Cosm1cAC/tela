@@ -34,8 +34,7 @@ using h3::TensorView;
 namespace embed = h3::embed;
 namespace layout = h3::layout;
 
-constexpr const char* checkpoint =
-    "/media/zuppif/Cancro/ComfyUI/models/diffusion_models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors";
+
 constexpr std::string_view prefix = "model.diffusion_model.";
 constexpr int hidden = 5376, video_in = 96, audio_in = 32;
 constexpr float eps = 1e-5f;
@@ -65,7 +64,7 @@ TensorView rows_of(const TensorView& view, int begin, int n) {
   return out;
 }
 
-// [Agent] The AdaLN projection of the head's modulation row, prepared on the host in FP64: it belongs to the norm
+// The AdaLN projection of the head's modulation row, prepared on the host in FP64: it belongs to the norm
 // package, and this test judges the final layer, so it takes the reference's own curve row (its t_emb) as given.
 std::vector<float> head_modulation(const Safetensors& model, const TensorView& curve, int row) {
   const auto w = values(model.at(std::string(prefix) + "final_layer.adaln_proj.linear.weight"));
@@ -166,7 +165,7 @@ int test_step(const Safetensors& request, const Safetensors& steps, const Safete
 int main() {
   return check::run("kernels_embed_golden", [] {
     const double bar = spread_bar();
-    if (!std::filesystem::exists(checkpoint)) throw check::Skip{std::string("missing ") + checkpoint};
+    const std::filesystem::path checkpoint = check::checkpoint();
     const Safetensors request(check::data("p01/crush-05mp/request.safetensors")), steps(check::data("p01/crush-05mp/steps.safetensors")),
         model(checkpoint);
     int failures = 0;

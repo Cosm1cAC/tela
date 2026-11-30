@@ -4,7 +4,6 @@
 #include "check.h"
 #include "engine/media.h"
 
-#include <unistd.h>
 
 #include <cmath>
 #include <cstdio>
@@ -49,7 +48,7 @@ int main() {
     check::require(clip.audio_rate == 48000 && std::abs(double(clip.audio_samples) / clip.audio_rate - 3.0933) < 0.01, "the crush clip's sound is 3.0933 s at 48 kHz");
     check::require(clip.frames.size() == std::size_t(74) * 720 * 1280 * 3 && clip.audio.size() == std::size_t(clip.audio_samples) * 2, "the buffers do not match the counts");
 
-    // [Agent] The reference loads the guide with OpenCV, which on a 30 fps clip repeats and skips source frames in its own
+    // The reference loads the guide with OpenCV, which on a 30 fps clip repeats and skips source frames in its own
     // pattern. The dumps are OpenCV's frames through VideoHelperSuite's loop (tools/capture/cv2_frames.py); ours must be the
     // same bytes, on both clip shapes, so the guide the VAE sees is the reference's.
     for (const char* name : {"crush", "aqm"}) {

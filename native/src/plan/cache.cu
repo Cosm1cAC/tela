@@ -50,7 +50,7 @@ std::size_t ReuseCache::slot_bytes(int reusable_rows, int heads) {
   return round_up(raw_kv_bytes(reusable_rows, heads), 256);
 }
 
-// [Agent] One device staging slot suffices for full overlap: fill_reuse_qkv consumes the slot before attention starts,
+// One device staging slot suffices for full overlap: fill_reuse_qkv consumes the slot before attention starts,
 // releasing it so H2D(block + 1) hides behind the rest of the block's compute while halving VRAM vs a 2-slot ring.
 
 std::size_t ReuseCache::boundary_bytes(int reusable_rows) {
@@ -114,7 +114,7 @@ void ReuseCache::issue_prefetch(int block) {
 
 void ReuseCache::begin_load_step(cudaStream_t compute) {
   if (blocks_ <= 0) return;
-  // [Agent] Wait for `compute` to finish any prior use of `slot_`; `copy_` is FIFO, so every anchor-step D2H has
+  // Wait for `compute` to finish any prior use of `slot_`; `copy_` is FIFO, so every anchor-step D2H has
   // already landed in host memory before prefetch(0) reads host_slot(0).
   CUDA_CHECK(cudaEventRecord(step_sync_, compute));
   CUDA_CHECK(cudaStreamWaitEvent(copy_, step_sync_));
@@ -220,7 +220,7 @@ void ReblockCache::store_async(int block, int step, const std::int32_t* dev_perm
   prefetched_block_ = -1;
   CUDA_CHECK(cudaEventRecord(d2h_done_, copy_));
   d2h_pending_ = true;
-  // [Agent] On the last block of an even Spark step, immediately prefetch block 0's permutation into dev_stage_
+  // On the last block of an even Spark step, immediately prefetch block 0's permutation into dev_stage_
   // on copy_ (FIFO after D2H) so even block 0 of the next odd Spark step starts with zero H2D bubble.
   if (dev_stage_ && block == blocks_ - 1 && blocks_ > 0 && cached_step_[0] == step) {
     issue_prefetch_unlocked(0);
@@ -229,7 +229,7 @@ void ReblockCache::store_async(int block, int step, const std::int32_t* dev_perm
 
 void ReblockCache::load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute) {
   if (dev_stage_ && prefetched_block_ == block) {
-    // [Agent] H2D into dev_stage_ already overlapped behind the previous block's attend+MLP+QKV; fast D2D copy (~6 us).
+    // H2D into dev_stage_ already overlapped behind the previous block's attend+MLP+QKV; fast D2D copy (~6 us).
     CUDA_CHECK(cudaStreamWaitEvent(compute, done_));
     CUDA_CHECK(cudaMemcpyAsync(dev_perm, dev_stage_, perm_bytes_, cudaMemcpyDeviceToDevice, compute));
     prefetched_block_ = -1;

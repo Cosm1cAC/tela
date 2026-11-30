@@ -24,7 +24,7 @@ enum class Norm : std::uint8_t {
 };
 
 struct Args {
-  // [Agent] Row r of head h starts at q + r * row_stride + h * head_stride (k and v alike, kv heads for k and v), which
+  // Row r of head h starts at q + r * row_stride + h * head_stride (k and v alike, kv heads for k and v), which
   // covers [q heads | k heads | v heads] rows (text, vision) and per-head [q | k | v] rows (video decoder) without a copy.
   __nv_bfloat16* q = nullptr;  // normed and roped in place by the prepare phase
   __nv_bfloat16* k = nullptr;
@@ -38,7 +38,7 @@ struct Args {
   const float2* rope = nullptr;  // [rows, rope_pairs] (cos, sin) at the row's absolute position; null = no RoPE
   int rope_pairs = 0;            // pair j rotates x[j] and x[j + rope_pairs]; dims from 2 * rope_pairs on pass through
   Mask mask = Mask::causal;
-  // [Agent] Query and key tiles start at each segment's first row (a segment's last tile is partial and masked), so a
+  // Query and key tiles start at each segment's first row (a segment's last tile is partial and masked), so a
   // row's result depends only on its segment and the prefix, never on where the segment sits in the call: a clip is
   // bit-identical alone or in a batch, a decoder tile alone or among 24.
   const std::int32_t* segments = nullptr;  // device [segment_count + 1] row offsets, first 0, last rows; null = one segment

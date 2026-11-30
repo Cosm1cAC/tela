@@ -62,10 +62,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          EXTRA_FLAGS=()
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            EXTRA_FLAGS+=(
+              -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+              -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+            )
+          fi
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
-            -DH3_TESTS=ON
+            -DH3_TESTS=ON \
+            "${EXTRA_FLAGS[@]}"
 
       - name: Build binaries, shared libraries, and CPU tests
         shell: bash
@@ -85,11 +93,17 @@ jobs:
         run: |
           set -euo pipefail
           cmake --install build --prefix stage
+          cp -L /usr/local/cuda-12.8/targets/x86_64-linux/lib/libcudart.so.12 stage/lib/
           env -u LD_LIBRARY_PATH ./stage/bin/tela --help 2>&1 | grep -qi "usage:"
           env -u LD_LIBRARY_PATH ./stage/bin/h3 --help 2>&1 | grep -qi "usage:"
+          ldd ./stage/bin/tela
           ldd ./stage/lib/libtela_w4a4.so
-          if ldd ./stage/lib/libtela_w4a4.so | grep -E "libtorch|libcudart\.so"; then
+          if ldd ./stage/lib/libtela_w4a4.so | grep -E "libtorch|libcudart\.so|libcuda\.so"; then
             echo "ERROR: libtela_w4a4.so has forbidden dynamic dependencies" >&2
+            exit 1
+          fi
+          if readelf -V ./stage/bin/tela | grep -q "GLIBCXX_3.4.3[1-9]"; then
+            echo "ERROR: tela binary leaks newer GLIBCXX symbols" >&2
             exit 1
           fi
           mkdir -p dist
@@ -103,13 +117,14 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           cmake --install build --prefix stage
+          Copy-Item "$env:CUDA_PATH\bin\cudart64_12.dll" stage\bin\
           $helpOut = (& .\stage\bin\tela.exe --help 2>&1 | Out-String)
           if ($helpOut -notmatch "usage:") { throw "tela.exe --help did not print usage" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item .\stage\bin\tela_w4a4.dll dist\tela_w4a4-windows-x86_64.dll
           Remove-Item -Force .\stage\bin\tela_w4a4.dll -ErrorAction SilentlyContinue
           Remove-Item -Force .\stage\lib\tela_w4a4.lib -ErrorAction SilentlyContinue
-          Compress-Archive -Path stage\bin, stage\assets, stage\presets, stage\include -DestinationPath dist\tela-windows-x86_64.zip -Force
+          Compress-Archive -Path stage\bin, stage\lib, stage\assets, stage\presets, stage\include -DestinationPath dist\tela-windows-x86_64.zip -Force
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

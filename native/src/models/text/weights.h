@@ -25,7 +25,7 @@ inline constexpr int w4_group = 32;
 
 enum class WeightPrecision : std::uint8_t { int8, int4 };
 
-// [Agent] 2 MiB-aligned anonymous host mapping without cudaHostRegister: used when pinning the full checkpoint would
+// 2 MiB-aligned anonymous host mapping without cudaHostRegister: used when pinning the full checkpoint would
 // exceed 60% of physical RAM (16-32 GB desktops), paired with a small reusable pinned bounce buffer during streaming.
 class Pageable {
  public:
@@ -59,7 +59,7 @@ struct Layer {
   const __nv_bfloat16 *ln1 = nullptr, *ln2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
 };
 
-// [Agent] Group-32 asymmetric uint4 [0..15] view of a ConvRot INT8 linear: 16 nibble bytes + 2 param bytes
+// Group-32 asymmetric uint4 [0..15] view of a ConvRot INT8 linear: 16 nibble bytes + 2 param bytes
 // ({int8 lo, uint8 span}) per 32 weights (4.50 bits/param = 274 MB/layer vs 488 MB INT8), unpacked to INT8 in VRAM.
 struct W4Linear {
   const std::uint8_t* codes = nullptr;    // [rows, cols / 2]

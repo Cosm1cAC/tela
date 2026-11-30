@@ -27,7 +27,7 @@ namespace h3::model {
 
 namespace detail {
 
-// [Agent] Double-buffered 2x64 MiB pinned host uploader with a 4-thread memcpy pool so mmap'd large safetensors
+// Double-buffered 2x64 MiB pinned host uploader with a 4-thread memcpy pool so mmap'd large safetensors
 // tensors stream at PCIe wire speed (CPU memcpy into slot s^1 overlaps with GPU DMA from slot s). Falls back
 // cleanly to direct cudaMemcpyAsync if pinned allocation fails. Always joins workers and drains in-flight events
 // in destructor before freeing host buffers.
@@ -181,20 +181,31 @@ std::string shape_text(const std::vector<std::int64_t>& shape) {
   return text + "]";
 }
 
-linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format target) {
-  const Format stored = check_linear(l, linear);
+void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stored, const linear::Weight& dst) {
   const std::string rel = strip_diffusion_prefix(linear.key);
   const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
+  const TensorView& codes = res.file->at(res.name);
+  if (stored == Format::bf16 && codes.dtype != Dtype::bf16) {
+    const std::size_t count = std::size_t(linear.rows) * linear.cols;
+    std::vector<__nv_bfloat16> converted(count);
+    read_into(*res.file, res.name, converted.data(), count);
+    upload(l, dst.codes, converted.data(), count * sizeof(__nv_bfloat16));
+  } else {
+    upload(l, dst.codes, codes.data, codes.bytes);
+  }
+  if (dst.scale) {
+    const TensorView& scale = res.file->at(res.name + "_scale");
+    upload(l, dst.scale, scale.data, scale.bytes);
+  }
+}
+
+linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format target) {
+  const Format stored = check_linear(l, linear);
   const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, linear.key) > 0;
   const bool is_copy = !is_patched && stored == target;
   const linear::Weight in = place(is_copy ? l.alloc(linear::weight_bytes(stored, linear.rows, linear.cols)) : l.stage,
                                   stored, linear.rows, linear.cols);
-  const TensorView& codes = res.file->at(res.name);
-  upload(l, in.codes, codes.data, codes.bytes);
-  if (in.scale) {
-    const TensorView& scale = res.file->at(res.name + "_scale");
-    upload(l, in.scale, scale.data, scale.bytes);
-  }
+  upload_linear_stored(l, linear, stored, in);
   if (is_copy) return in;
   linear::dequantize_weight(stored, in, l.values, l.stream);
   const std::vector<lora::Factors> factors = lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream);
@@ -257,7 +268,8 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
       if (!is_patched && stored == Format::bf16) {
         const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
         const TensorView& codes = res.file->at(res.name);
-        std::memcpy(dst, codes.data, codes.bytes);
+        if (codes.dtype == Dtype::bf16) std::memcpy(dst, codes.data, codes.bytes);
+        else read_into(*res.file, res.name, reinterpret_cast<bf16*>(dst), std::size_t(lin.rows) * lin.cols);
       } else {
         load_folded_fp32(l, lin);
         const linear::Weight dev_out = place(out_stage, Format::bf16, lin.rows, lin.cols);
@@ -333,7 +345,7 @@ void drain_uploader(const Load& l) {
   if (l.uploader) l.uploader->drain();
 }
 
-// [Agent] The AdaLN biases are FP16 in the checkpoint (or F16/BF16/F32 in overlays) and the reference holds them as BF16,
+// The AdaLN biases are FP16 in the checkpoint (or F16/BF16/F32 in overlays) and the reference holds them as BF16,
 // so each is rounded to BF16 and then widened to FP32, which is what the projection kernel adds.
 const float* put_adaln_bias(const Load& l, const std::string& name, std::int64_t count) {
   const ResolvedTensor res = resolve_tensor(l, name);
@@ -358,8 +370,9 @@ Format check_linear(const Load& l, const lora::Linear& linear) {
   const ResolvedTensor res = resolve_tensor(l, rel + ".weight", /*count_hit=*/false);
   const std::string stem = res.name.substr(0, res.name.size() - std::string_view(".weight").size());
   const std::vector<std::int64_t> shape{linear.rows, linear.cols};
-  if (res.file->at(res.name).dtype == Dtype::bf16) {
-    expect(*res.file, *res.path, res.name, Dtype::bf16, shape);
+  const Dtype dtype = res.file->at(res.name).dtype;
+  if (dtype == Dtype::bf16 || dtype == Dtype::f16 || dtype == Dtype::f32) {
+    expect_float(*res.file, *res.path, res.name, shape);
     return Format::bf16;
   }
   expect(*res.file, *res.path, res.name, Dtype::i8, shape);
@@ -383,15 +396,8 @@ void check_counts(const Load& l) {
 
 void load_folded_fp32(const Load& l, const lora::Linear& linear) {
   const Format stored = check_linear(l, linear);
-  const std::string rel = strip_diffusion_prefix(linear.key);
-  const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
   const linear::Weight in = place(l.stage, stored, linear.rows, linear.cols);
-  const TensorView& codes = res.file->at(res.name);
-  upload(l, in.codes, codes.data, codes.bytes);
-  if (in.scale) {
-    const TensorView& scale = res.file->at(res.name + "_scale");
-    upload(l, in.scale, scale.data, scale.bytes);
-  }
+  upload_linear_stored(l, linear, stored, in);
   linear::dequantize_weight(stored, in, l.values, l.stream);
   const std::vector<lora::Factors> factors = lora::read_factors(l.stack, lora::Apply::fold, linear.key, l.factors, l.stream);
   if (!factors.empty()) lora::fold(l.values, linear.rows, linear.cols, factors, l.stream);
@@ -611,49 +617,23 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
                                         effective_budget, blk_value_bytes, blk_stage_bytes, blk_factor_bytes, t_load_start);
   } else {
     const Format target = model.profile.precision.weights;
-    const std::size_t gran = model.heap.granularity();
-    const std::size_t hdr_bytes = detail::block_header_bytes();
-    std::array<std::size_t, block_count> aligned_bytes{};
-    std::size_t max_block_raw = 0, total_logical = w.non_block_bytes;
-    for (int i = 0; i < block_count; ++i) {
-      std::size_t raw = hdr_bytes;
-      for (int j = 0; j < 4; ++j) {
-        const lora::Linear& lin = linears[std::size_t(i) * 4 + j];
-        raw = round_up(raw, std::size_t(256)) + linear::weight_bytes(target, lin.rows, lin.cols);
-      }
-      max_block_raw = std::max(max_block_raw, raw);
-      aligned_bytes[i] = round_up(raw, gran);
-      total_logical += aligned_bytes[i];
-    }
     const std::size_t fold_scratch =
         blk_needs_fold_or_convert ? (blk_value_bytes + blk_stage_bytes + blk_factor_bytes) : 0;
-    resident = detail::pick_resident_blocks(effective_budget, w.non_block_bytes, aligned_bytes, max_block_raw,
-                                            fold_scratch, fold_scratch + round_up(max_block_raw, gran));
-    if (blk_needs_fold_or_convert) {
-      l.values = static_cast<float*>(scratch.alloc(blk_value_bytes));
-      l.stage = scratch.alloc(blk_stage_bytes);
-      if (blk_factor_bytes > 0) l.factors = scratch.alloc(blk_factor_bytes);
-    }
-    std::byte* stage_buf = nullptr;
-    if (resident < block_count) {
-      model.heap.reserve_host(total_logical);
-      stage_buf = static_cast<std::byte*>(scratch.alloc(max_block_raw, 256));
-    }
-    for (int i = 0; i < block_count; ++i) {
-      model.heap.align_granularity();
-      w.block_offset[i] = model.heap.used();
-      if (i >= resident) {
-        l.block_stage = stage_buf;
-        l.block_base_offset = w.block_offset[i];
-        l.block_stage_bytes = max_block_raw;
-      }
-      Block& block = w.blocks[i];
-      detail::load_block_header(l, i, block);
-      std::size_t lin_idx = std::size_t(i) * 4;
-      for (linear::Weight* weight : {&block.qkv, &block.out, &block.fc1, &block.fc2})
-        *weight = detail::load_linear(l, linears[lin_idx++], target);
-      detail::finish_block(model, l, i, stage_buf);
-    }
+    resident = detail::load_dit_blocks(
+        model, l, scratch, effective_budget, fold_scratch,
+        [&](int i, int j) {
+          const lora::Linear& lin = linears[std::size_t(i) * 4 + j];
+          return linear::weight_bytes(target, lin.rows, lin.cols);
+        },
+        [&](int) {
+          if (blk_needs_fold_or_convert) {
+            l.values = static_cast<float*>(scratch.alloc(blk_value_bytes));
+            l.stage = scratch.alloc(blk_stage_bytes);
+            if (blk_factor_bytes > 0) l.factors = scratch.alloc(blk_factor_bytes);
+          }
+        },
+        [&](int, int, std::size_t idx) { return detail::load_linear(l, linears[idx], target); },
+        [](int) {});
   }
 
   model.resident_blocks = resident;
@@ -706,7 +686,7 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
     total_bytes += bytes;
   }
 
-  // [Agent] Assign spans AFTER w.branch_factors is fully populated so vector reallocation never invalidates spans.
+  // Assign spans AFTER w.branch_factors is fully populated so vector reallocation never invalidates spans.
   std::size_t idx = 0;
   auto span_at = [&](std::size_t k) -> std::span<const lora::Factors> {
     if (slices[k].count == 0) return {};

@@ -8,7 +8,7 @@ namespace h3::model {
 
 namespace {
 
-// [Agent] The token refiner's linears have the blocks' shapes: heads * head_dim wide attention, FC1 writing both SwiGLU halves.
+// The token refiner's linears have the blocks' shapes: heads * head_dim wide attention, FC1 writing both SwiGLU halves.
 void add_block_linears(std::vector<lora::Linear>& out, const std::string& prefix) {
   constexpr int attention = heads * head_dim;
   out.push_back({prefix + "attn.qkv_proj", 3 * attention, hidden});

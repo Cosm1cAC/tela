@@ -13,7 +13,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 TE_CHECKPOINT = Path.home() / "ComfyUI/models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
-R3CAP_TEXT = Path.home() / "h3-engine-data/r3cap/crush-092mp/text.safetensors"
+R3CAP_TEXT = Path.home() / "tela-data/r3cap/crush-092mp/text.safetensors"
 
 
 def gpu_telemetry():
@@ -289,7 +289,7 @@ def time_sdpa_ms(fn, warmup=2, iters=5):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out-dir", type=Path, default=Path.home() / "h3-engine-data/R3-TE/flash")
+    ap.add_argument("--out-dir", type=Path, default=Path.home() / "tela-data/R3-TE/flash")
     ap.add_argument("--errors-json", type=Path, required=True)
     args = ap.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)

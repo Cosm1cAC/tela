@@ -28,7 +28,7 @@ struct VisionOut {
 };
 
 std::size_t vision_bytes(std::span<const Span> spans);  // scratch for the patches, the FP32 residual and the block buffers
-// [Agent] Takes the ring, not a view: it acquires V0, runs the patch embed, blocks 0-8 and DeepStack merger 0, and
+// Takes the ring, not a view: it acquires V0, runs the patch embed, blocks 0-8 and DeepStack merger 0, and
 // releases V0 before acquiring V1, so LM layer 0's copy lands in V0's slot while blocks 9-26 run (same for V1 and V2).
 void patchify(std::span<const Span> spans, void* rgb_scratch, float* out, cudaStream_t stream);
 void run_vision(Ring& ring, std::span<const Span> spans, void* scratch, const VisionOut& out, cudaStream_t stream);

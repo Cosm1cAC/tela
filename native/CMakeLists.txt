@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
-# [Agent] Pick a host compiler new enough for C++20 on Linux when none is given, so `cmake --workflow --preset dev` is
+# Pick a host compiler new enough for C++20 on Linux when none is given, so `cmake --workflow --preset dev` is
 # one command on a machine whose default g++ is older (the 3090's is 11); nvcc is taken from PATH, CUDACXX or /usr/local/cuda.
 if(UNIX AND NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
   find_program(H3_CXX NAMES g++-15 g++-14 g++-13 g++)
@@ -39,14 +39,14 @@ endif()
 
 find_package(CUDAToolkit REQUIRED)
 
-# [Agent] One static library per folder, sources by glob so adding a file never edits the build; each links the folders
-# below it in DESIGN.md's call graph. A source that needs an architecture-specific feature, in any folder, is named
+# One static library per folder, sources by glob so adding a file never edits the build; each links the folders
+# below it in the dependency graph. A source that needs an architecture-specific feature, in any folder, is named
 # *_120a.cu: it builds only when 120 is among the architectures (the dev and sm120 presets: a compile-only gate, as no
 # test runs it without the card), in an object library of its folder's target for that architecture alone.
 list(FIND CMAKE_CUDA_ARCHITECTURES 120 h3_has_120)
 function(h3_library name)
   file(GLOB_RECURSE sources CONFIGURE_DEPENDS ${ARGN})
-  # [Agent] w4a4_c.cu is compiled exclusively into the standalone tela_w4a4 shared library with TELA_W4A4_BUILDING_SHARED.
+  # w4a4_c.cu is compiled exclusively into the standalone tela_w4a4 shared library with TELA_W4A4_BUILDING_SHARED.
   list(FILTER sources EXCLUDE REGEX "(^|/)w4a4_c\\.cu$")
   set(arch_sources ${sources})
   list(FILTER sources EXCLUDE REGEX "_120a\\.cu$")
@@ -63,13 +63,16 @@ endfunction()
 h3_library(h3_core src/core/*.cpp src/core/*.cu)
 target_include_directories(h3_core PUBLIC src include)
 target_include_directories(h3_core SYSTEM PRIVATE third_party)  # nlohmann/json, for safetensors.cpp
-target_link_libraries(h3_core PUBLIC CUDA::cudart CUDA::cuda_driver)
+target_link_libraries(h3_core PUBLIC CUDA::cudart)
+if(UNIX AND NOT APPLE)
+  target_link_libraries(h3_core PRIVATE ${CMAKE_DL_LIBS})
+endif()
 
 h3_library(h3_kernels src/kernels/*.cpp src/kernels/*.cu)
 target_link_libraries(h3_kernels PUBLIC h3_core CUDA::cublasLt)
 target_include_directories(h3_kernels SYSTEM PRIVATE third_party/cutlass/include)  # the INT8 GEMM (CUTLASS, headers only)
 
-# [Agent] Spark's kernels give comfy-kitchen's bits only when built the way it builds them, with --use_fast_math (the
+# Spark's kernels give comfy-kitchen's bits only when built the way it builds them, with --use_fast_math (the
 # division, exp2, log2 and reciprocal it lowers differ without it); the rest of the engine keeps the default flags.
 file(GLOB h3_spark_sources CONFIGURE_DEPENDS src/kernels/attn/spark/*.cu)
 list(FILTER h3_spark_sources EXCLUDE REGEX "reblock\\.cu$")  # the planner is ours, not Spark's kernel: default flags
@@ -93,15 +96,15 @@ target_link_libraries(h3_model PUBLIC h3_gpu h3_plan h3_lora)
 
 h3_library(h3_engine src/engine/*.cpp)
 target_link_libraries(h3_engine PUBLIC h3_model)
-# [Agent] PUBLIC on static h3_engine so c_api.cpp exports H3_API for h3.dll while static CLI/test targets resolve
+# PUBLIC on static h3_engine so c_api.cpp exports H3_API for h3.dll while static CLI/test targets resolve
 # h3_* directly without dllimport; external consumers linking shared `h3` do not inherit H3_BUILDING_SHARED.
 target_compile_definitions(h3_engine PUBLIC H3_BUILDING_SHARED)
 target_compile_definitions(h3_kernels PRIVATE H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 target_compile_definitions(h3_engine PRIVATE H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 
-# [Agent] Patched static FFmpeg 5.1 (H.264 decoder + MOV demuxer only, LGPL-2.1) for native C++ CodecOPSD token pruning.
+# Patched static FFmpeg 5.1 (H.264 decoder + MOV demuxer only, LGPL-2.1) for native C++ CodecOPSD token pruning.
 set(H3_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched static FFmpeg 5.1 (codec_gazer) libs")
-foreach(_cg_cand "${H3_CODEC_GAZER_ROOT}" "$ENV{H3_CODEC_GAZER_ROOT}" "$ENV{HOME}/h3-engine-data/tools/codec_gazer" "${PROJECT_SOURCE_DIR}/../../h3-engine-data/tools/codec_gazer" "${PROJECT_SOURCE_DIR}/../../../../h3-engine-data/tools/codec_gazer")
+foreach(_cg_cand "${H3_CODEC_GAZER_ROOT}" "$ENV{H3_CODEC_GAZER_ROOT}" "$ENV{H3_DATA}/tools/codec_gazer")
   if(_cg_cand AND EXISTS "${_cg_cand}/lib/libavformat.a" AND EXISTS "${_cg_cand}/lib/libavcodec.a" AND EXISTS "${_cg_cand}/lib/libavutil.a")
     set(_h3_cg_dir "${_cg_cand}")
     break()
@@ -116,7 +119,7 @@ if(_h3_cg_dir)
   endif()
 endif()
 
-# [Agent] The encoder and decoder models, each one library at the model level that only engine/codecs.cpp calls.
+# The encoder and decoder models, each one library at the model level that only engine/codecs.cpp calls.
 # Each spec maps target suffix -> folder under src/models/ so test auto-discovery stays unchanged.
 foreach(spec "text_encoder:models/text" "vae:models/vae/video" "audio_vae:models/vae/audio")
   string(REPLACE ":" ";" pair ${spec})
@@ -150,7 +153,7 @@ if(UNIX AND NOT APPLE)
   set_target_properties(h3 PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
 endif()
 
-# [Agent] Standalone pure-CUDA W4A4 shared library (ComfyUI-Tela): static cudart, zero libtorch, zero Python.
+# Standalone pure-CUDA W4A4 shared library (ComfyUI-Tela): static cudart, zero libtorch, zero Python.
 add_library(tela_w4a4 SHARED
   src/kernels/linear/int4_quant.cu
   src/kernels/linear/int4_gemm.cu
@@ -193,7 +196,7 @@ foreach(app h3-cli h3-validate h3-bench)
   endif()
 endforeach()
 
-# [Agent] h3-bench --coverage prints the vendored kernel sources: every source file under third_party/ except the libraries that
+# h3-bench --coverage prints the vendored kernel sources: every source file under third_party/ except the libraries that
 # hold no kernels. The list is written at configure time (CONFIGURE_DEPENDS re-runs it when the tree changes).
 if(TARGET CUDA::nvml)
   target_link_libraries(h3-bench PRIVATE CUDA::nvml)
@@ -232,7 +235,7 @@ elseif(WIN32)
   ")
 endif()
 
-# [Agent] Tests by rule, not by list: tests/<label>/<target>_<name>.cpp (or .cu, when the test needs a kernel of its own) is one test, labelled <label> (cpu, l0, l1), where
+# Tests by rule, not by list: tests/<label>/<target>_<name>.cpp (or .cu, when the test needs a kernel of its own) is one test, labelled <label> (cpu, l0, l1), where
 # <target> is the folder of the code it exercises. It links h3_<target>, h3_gpu (for gpu::supported, the one skip rule)
 # and h3_engine (engine::read_request on captured requests).
 if(H3_TESTS)
@@ -258,4 +261,7 @@ endif()
 
 if(TARGET test_kernels_w4a4_c)
   target_link_libraries(test_kernels_w4a4_c PRIVATE tela_w4a4)
+endif()
+if(TARGET test_engine_options)
+  add_dependencies(test_engine_options h3-cli)
 endif()

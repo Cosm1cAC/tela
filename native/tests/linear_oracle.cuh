@@ -45,7 +45,7 @@ __global__ void error_kernel(const __nv_bfloat16* x, const __nv_bfloat16* w, con
   if (bias) dot += double(__bfloat162float(bias[col]));
   const std::size_t at = std::size_t(row) * n + col;
   const double mine = double(__bfloat162float(a[at]));
-  // [Agent] With no second output, the second error is the floor of any BF16 result: the oracle rounded once to nearest.
+  // With no second output, the second error is the floor of any BF16 result: the oracle rounded once to nearest.
   const double other = b ? double(__bfloat162float(b[at])) : double(__bfloat162float(__float2bfloat16_rn(float(dot))));
   double* group = sums + (col * groups / n) * 3;
   atomicAdd(group + 0, (mine - dot) * (mine - dot));
@@ -64,7 +64,7 @@ inline Errors compare(const __nv_bfloat16* x, const __nv_bfloat16* w, const __nv
   double host[groups * 3];
   CUDA_CHECK(cudaMemcpy(host, sums.pointer, sizeof host, cudaMemcpyDeviceToHost));
 
-  // [Agent] Both outputs are scored over all checked entries, and again per column group: the groups' standard deviation is
+  // Both outputs are scored over all checked entries, and again per column group: the groups' standard deviation is
   // how much an error of this kind moves from one slice of the output to another, which is the room a comparison gets.
   Errors result;
   double total[3] = {0, 0, 0}, rel[2][groups];

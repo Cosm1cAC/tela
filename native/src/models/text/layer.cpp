@@ -66,7 +66,7 @@ void attend_common(int kv_slot_index, int real_index, const __nv_bfloat16* q_nor
   }
 }
 
-// [Agent] Unpacks qkv/o W4 weights once outside the row-chunk loop (zero extra HBM traffic) while allowing attention,
+// Unpacks qkv/o W4 weights once outside the row-chunk loop (zero extra HBM traffic) while allowing attention,
 // MLP gate_up, and MLP down to alias non-overlapping sub-phase scratch inside one lm_work buffer.
 template <class LayerT>
 void run_layer_budgeted_impl(int index, const LayerT& w, const Rows& r, const Scratch& attn_s, const Scratch& gate_s,

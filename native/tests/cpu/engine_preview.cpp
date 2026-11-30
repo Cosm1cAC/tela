@@ -2,10 +2,13 @@
 // bilinear resize & aspect grid, half-block TrueColor ANSI encoder, Sfumato bar, and 5-line monochrome HUD).
 #include "check.h"
 #include "engine/options.h"
-#include "preview.h"
+// Single-file test target links h3_engine only; include preview.cpp directly to test real HUD code.
+#include "preview.cpp"
 
 #include <sys/wait.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -79,12 +82,14 @@ void test_preview_option_and_tty() {
   require(cli::is_preview_enabled(1, false, "dumb"), "on forced even when piped/dumb");
   require(!cli::is_preview_enabled(2, true, "xterm-256color"), "off forced even on TTY");
 
+#ifndef _WIN32
   int pipe_fds[2];
   require(::pipe(pipe_fds) == 0, "pipe");
   require(!cli::is_preview_enabled(0, pipe_fds[1]), "auto on real pipe fd -> disabled");
   require(cli::is_preview_enabled(1, pipe_fds[1]), "on on real pipe fd -> enabled");
   ::close(pipe_fds[0]);
   ::close(pipe_fds[1]);
+#endif
 }
 
 void test_latent_to_rgb_matrix() {
@@ -257,6 +262,14 @@ void test_kitty_graphics() {
   require(cli::supports_kitty_graphics("", "", "", "xterm-kitty", ""), "TERM=xterm-kitty enables");
   require(cli::supports_kitty_graphics("", "", "", "xterm-ghostty", ""), "TERM=xterm-ghostty enables");
   require(!cli::supports_kitty_graphics("", "", "Apple_Terminal", "xterm-256color", ""), "plain xterm disables");
+  require(!cli::supports_kitty_graphics("auto", "42", "ghostty", "xterm-ghostty", "", "/tmp/tmux-1000/default,1,0", ""),
+          "TMUX disables auto Kitty APC");
+  require(!cli::supports_kitty_graphics("auto", "42", "kitty", "xterm-kitty", "", "", "1234.pts-0.host"),
+          "STY (GNU screen) disables auto Kitty APC");
+  require(!cli::supports_kitty_graphics("", "42", "ghostty", "tmux-256color", ""), "TERM=tmux* disables auto Kitty APC");
+  require(!cli::supports_kitty_graphics("", "42", "ghostty", "screen-256color", ""), "TERM=screen* disables auto Kitty APC");
+  require(cli::supports_kitty_graphics("kitty", "", "", "tmux-256color", "", "/tmp/tmux", ""),
+          "TELA_PREVIEW_PROTO=kitty still overrides TMUX");
 
   // Aspect-preserving max-256px Kitty bitmap sizing
   require(cli::kitty_preview_size(1088, 1472) == std::pair<int, int>(189, 256), "3:4 portrait -> 189x256");

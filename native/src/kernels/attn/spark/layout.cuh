@@ -16,7 +16,7 @@ constexpr float masked = -1.0e37f;  // scores at or below this belong to dead ke
 constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;  // 1/sqrt(128) * log2(e): scores are in log2 units
 constexpr int staged_stride = head_dim + 8;  // elements per staged BF16 row: keeps the 16-byte stores aligned
 
-// [Agent] The contraction axis is permuted so each lane's two MMA operand words come from one 8-byte load. It is applied
+// The contraction axis is permuted so each lane's two MMA operand words come from one 8-byte load. It is applied
 // to the d axis of q, k and the pooled k, and to the key axis of V^T. K's rows also move (key_of, in phases.h) so the
 // u8 P operand needs no shuffle; V^T's keys do not. Notice permute_dim(4*lane + j) == permute_dim(4*lane) + j for j in 0..3,
 // so a warp quantizing 4 channels per lane writes one aligned 32-bit word directly to its permuted position.
@@ -61,7 +61,7 @@ __device__ __forceinline__ float max_of_block(float x, float* scratch) {
   return result;
 }
 
-// [Agent] The tile's mean row (the query centroid) quantized like a row of pooled keys; one thread per channel, which gets its
+// The tile's mean row (the query centroid) quantized like a row of pooled keys; one thread per channel, which gets its
 // channel of the mean back. `scratch` holds bytes on return: sync before reusing it.
 __device__ __forceinline__ float quantize_centroid(const __nv_bfloat16* staged, int len, float* scratch, std::int8_t* centroid,
                                                    float* centroid_scale) {

@@ -103,7 +103,7 @@ void check_crush_case(const Tokenizer& tok, const std::string& name, const nlohm
     }
   }
 
-  // [Agent] Check rope() against the 64 sampled rows: 63/64 pairs have identical inv_freq to PyTorch CPU and must
+  // Check rope() against the 64 sampled rows: 63/64 pairs have identical inv_freq to PyTorch CPU and must
   // match within 1 FP32 ULP; pair 19 differs by 1 ULP in inv_freq (glibc powf rounds 5e6^(38/128) to 97.4443665 vs
   // PyTorch CPU SLEEF's 97.4443588, measured max abs diff 9.54e-7 across crush).
   const std::vector<float2> p_rope = rope(prefix);

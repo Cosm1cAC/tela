@@ -117,7 +117,7 @@ struct Latents {
   std::size_t video_floats = 0, floats = 0;
 };
 
-// [Agent] Every device buffer of one render, placed in the one arena by prepare() by lifetime: the request's tensors
+// Every device buffer of one render, placed in the one arena by prepare() by lifetime: the request's tensors
 // and the render's tables live the whole render, the block scratch only in the block phase that uses it, so buffers
 // whose phases never meet share bytes. The refiner runs through the same phases before step 0, on the text rows.
 // Pointers stay valid until the next prepare().
@@ -184,7 +184,7 @@ std::vector<lora::Linear> linears();
 // Optional 50-block W4A4 calibration progress callback (done in 1..total, elapsed_ms, cache/checkpoint label).
 using CalibrateProgress = std::function<void(int done, int total, double elapsed_ms, std::string_view key)>;
 
-// [Agent] Optional W4A4 SVDQuant checkpoint override, activation RMS scales path, and fold LoRA list for cache key.
+// Optional W4A4 SVDQuant checkpoint override, activation RMS scales path, and fold LoRA list for cache key.
 struct W4A4LoadOptions {
   std::filesystem::path w4a4_weights;
   std::filesystem::path act_scales;
@@ -214,14 +214,14 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
 // Uploads the branch LoRAs' factors into a fresh branch heap and points the blocks' branch spans at them.
 void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream);
 
-// [Agent] Places the render's arena slots for this request and settings, resizes the arena to the peak and fills
+// Places the render's arena slots for this request and settings, resizes the arena to the peak and fills
 // model.buffers. Before a render or in h3_set, never inside one. Throws on a request the engine cannot run yet.
-// [Agent] The stages around the DiT (the encoders before it, the decoders after it) borrow the whole arena while the DiT
+// The stages around the DiT (the encoders before it, the decoders after it) borrow the whole arena while the DiT
 // is idle, so the arena is never smaller than `stage_bytes`, the most scratch any of them asks for.
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream = nullptr);
 
-// [Agent] One step's AdaLN inputs, as _forward: the sorted unique timesteps, every segment's modulation row in engine row order
+// One step's AdaLN inputs, as _forward: the sorted unique timesteps, every segment's modulation row in engine row order
 // (t_row(seg_t[kind]) * 3 + tag, text split into tag runs; sorted by begin), and the timestep rows of the two target
 // streams.
 struct Modulation {
@@ -252,7 +252,7 @@ void run_mlp(const Model& model, linear::Format format, const linear::Weight& fc
 // One model evaluation at step i: the denoised latents from x_in (velocity, audio carry, calculate_denoised).
 void evaluate(Model& model, const Request& request, int step, const plan::Settings& attention, const float* x_in,
               float* denoised, cudaStream_t stream);
-// [Agent] Latents on the device are one packed buffer per tensor: video, then audio.
+// Latents on the device are one packed buffer per tensor: video, then audio.
 // The denoise masks around a step, for every sampler: before the model, masked rows are re-noised from the initial noise
 // (x*m + scale_latent_inpaint(...)*(1-m)); after it, the denoised output keeps the clean latent on masked rows.
 // No mask: x_in = x, and mask_output leaves denoised as it is.

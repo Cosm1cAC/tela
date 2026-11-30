@@ -1,5 +1,6 @@
 // CPU unit test for native C++ CodecOPSD: bit-identical mask parity vs Python codecopsd_codec, VLM mapping,
 // sparse pack/layout/Spark compatibility, and option parsing.
+#include "check.h"
 #include "engine/codecopsd.h"
 #include "engine/options.h"
 #include "engine/stages.h"
@@ -150,11 +151,9 @@ void test_sparse_pack_and_spark() {
 
 void test_golden_parity() {
   fs::path golden_dir;
-  if (const char* env = std::getenv("H3_CODECOPSD_GOLDEN"); env && *env) golden_dir = env;
-  else if (const char* home = std::getenv("HOME"); home && *home && fs::exists(fs::path(home) / "h3-engine-data/S4-07/golden"))
-    golden_dir = fs::path(home) / "h3-engine-data/S4-07/golden";
-  else if (fs::exists("/media/zuppif/Cancro/h3-engine-data/S4-07/golden"))
-    golden_dir = "/media/zuppif/Cancro/h3-engine-data/S4-07/golden";
+  if (const std::string env = h3::os::env_var("H3_CODECOPSD_GOLDEN"); !env.empty()) golden_dir = env;
+  else if (const fs::path root = check::data_root(); !root.empty() && fs::exists(root / "S4-07/golden"))
+    golden_dir = root / "S4-07/golden";
 
   if (golden_dir.empty() || !fs::exists(golden_dir / "synth_vid.rgb")) {
     std::printf("codecopsd golden dir not found; running synthetic self-check only\n");
@@ -185,16 +184,16 @@ void test_golden_parity() {
     require(g_img.vlm_keep == ref_iv, "synth_img vlm_keep 100% bit-parity");
   }
 
-  // 2. Real soi-face.png (1088x864)
+  // 2. Real reference sheet (1088x864)
   {
     const auto rgb = read_bytes(golden_dir / "soi_1088x864.rgb");
     const auto ref_k = read_bytes(golden_dir / "soi_keep.bin");
     const auto ref_v = read_bytes(golden_dir / "soi_vlm.bin");
     const Gaze g = codec_gaze(rgb.data(), 1, 1088, 864, std::nullopt, true);
-    require(g.keep == ref_k, "soi-face keep 100% bit-parity");
-    require(g.vlm_keep == ref_v, "soi-face vlm_keep 100% bit-parity");
+    require(g.keep == ref_k, "ref-sheet keep 100% bit-parity");
+    require(g.vlm_keep == ref_v, "ref-sheet vlm_keep 100% bit-parity");
     const auto mapped = sheet_vlm_keep(g, 34, 27);
-    require(mapped == ref_v, "soi-face sheet_vlm_keep 100% bit-parity");
+    require(mapped == ref_v, "ref-sheet sheet_vlm_keep 100% bit-parity");
   }
 
   // 3. Real crush-guide-3s.mp4 (73x640x384)
@@ -207,7 +206,7 @@ void test_golden_parity() {
     const auto mapped = guide_vlm_keep(g, 73, 20, 12, 4, 24.0, 2.0);
     require(mapped == ref_vb, "crush guide vlm_blocks 100% bit-parity");
   }
-  std::printf("PASS: engine_codecopsd 100.00%% bit-identical on synth + soi-face + crush-guide + vlm_drop!\n");
+  std::printf("PASS: engine_codecopsd 100.00%% bit-identical on synth + ref-sheet + crush-guide + vlm_drop!\n");
 }
 
 
@@ -289,7 +288,12 @@ int main() {
   try {
     test_options();
     test_sparse_pack_and_spark();
-    test_golden_parity();
+    try {
+      test_golden_parity();
+    } catch (const std::exception& e) {
+      if (std::string(e.what()).find("built without patched FFmpeg 5.1 codec_gazer") == std::string::npos) throw;
+      std::printf("codecopsd: skipping codec_gazer golden parity (%s)\n", e.what());
+    }
     test_pcrg_three_tier();
     return 0;
   } catch (const std::exception& e) {

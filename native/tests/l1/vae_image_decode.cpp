@@ -58,8 +58,8 @@ struct Case {
 };
 
 constexpr Case k_cases[] = {
-    {"giulia_03_8mp", "latent_giulia_03_8mp.safetensors", "giulia_03_8mp__C_stock_image.png",
-     "giulia_03_8mp__D_ostris_image.png"},
+    {"portrait_03_8mp", "latent_portrait_03_8mp.safetensors", "portrait_03_8mp__C_stock_image.png",
+     "portrait_03_8mp__D_ostris_image.png"},
     {"dama_8mp", "latent_dama_8mp.safetensors", "dama_8mp__C_stock_image.png", "dama_8mp__D_ostris_image.png"},
     {"dama_16mp", "latent_dama_16mp.safetensors", "dama_16mp__C_stock_image.png", "dama_16mp__D_ostris_image.png"},
 };
@@ -72,7 +72,7 @@ int main() {
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) throw check::Skip{"no CUDA device"};
 
     const fs::path ab_dir = check::data("tmp/r11_degrid/ab_out");
-    const fs::path official_vae = "/media/zuppif/Cancro/ComfyUI/models/vae/minimax_h3_image_vae_fp16.safetensors";
+    const fs::path official_vae = check::model("vae/minimax_h3_image_vae_fp16.safetensors");
     const fs::path ostris_vae = check::data("tmp/r11_degrid/ostris_h3_image_vae_fp16.safetensors");
     if (!fs::is_regular_file(official_vae)) throw check::Skip{"missing " + official_vae.string()};
 

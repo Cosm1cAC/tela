@@ -1,11 +1,11 @@
-// The engine's stage list: encode → pack → sample (model::render) → decode. Stage outputs are plain host tensors; no stage
-// reaches back into another, so a cache of encode's output sits cleanly at the encode → pack boundary.
+// The engine's stage list: encode -> pack -> sample (model::render) -> decode. Stage outputs are plain host tensors; no stage
+// reaches back into another, so a cache of encode's output sits cleanly at the encode -> pack boundary.
 // geometry() is the one place the sizes of a render are decided; encode and pack both read its answer.
 #pragma once
 
 #include "core/arena.h"
-#include "engine/codecopsd.h"
 #include "core/config.h"
+#include "engine/codecopsd.h"
 #include "h3/engine.h"
 #include "models/dit/model.h"
 
@@ -20,7 +20,7 @@
 
 namespace h3::engine {
 
-// [Agent] What the encoders hand to pack, one piece per encoder input. The cache keys each piece by its own
+// What the encoders hand to pack, one piece per encoder input. The cache keys each piece by its own
 // inputs, so a batch of clips for one character (--ref repeated) encodes the sheet once and each
 // clip's guide and sound once; pack reads only the pieces, so a cached piece gives the same latent bit for bit as a fresh
 // one. The prompt piece also reads the pictures (the text encoder sees the sheet and the guide), so its key holds them.
@@ -119,12 +119,12 @@ struct CodecPaths {
   std::filesystem::path tokenizer;  // empty = auto-discover qwen2-tokenizer
   std::filesystem::path models;     // fallback search root for qwen2-tokenizer
   bool is_vae_encode_int8 = true;   // ConvRot INT8 video VAE encoder for levels 0-1
-  bool is_vae_decode_int4 = true;   // W4A4 + quantized-attn video VAE decoder (--quant vae-dec=int4|int8|fp16)
+  bool is_vae_decode_int4 = true;   // W4A4 + quantized-attn video VAE decoder (--quant vae-dec=int4|int8)
   bool is_text_int4 = false;        // Qwen3-VL 32B group-32 W4 streaming (--quant text=int4)
   std::size_t vram_budget = 0;      // 0 = auto; explicit VRAM ceiling in bytes
 };
 
-// [Agent] The standalone codecs (Qwen3-VL text encoder, video VAE encoder/decoder, audio VAE): opened lazily on the first
+// The standalone codecs (Qwen3-VL text encoder, video VAE encoder/decoder, audio VAE): opened lazily on the first
 // raw-file render so --request mode pays zero load cost. Every codec holds pinned host weights (0 MiB persistent VRAM) and
 // borrows the DiT's Arena during encode/decode (audio_vae::HostModel copies packed weights once into Arena per encode_sound).
 class Codecs {
@@ -134,8 +134,10 @@ class Codecs {
   Codecs(const Codecs&) = delete;
   Codecs& operator=(const Codecs&) = delete;
 
+  void configure(std::size_t vram_budget, bool is_preload_codecs);
+
   GazeSet gaze(const h3_inputs& inputs, const Geometry& geometry, const CodecOpsdSettings& settings) const;
-  // [Agent] Kick off pure-CPU guide resize (fit_guide) and audio resample on worker threads while GPU runs encode_prompt.
+  // Kick off pure-CPU guide resize (fit_guide) and audio resample on worker threads while GPU runs encode_prompt.
   void start_prep(const h3_inputs& inputs, const Geometry& geometry, bool need_guide, bool need_sound);
   void clear_prep();
   Prompt encode_prompt(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream,
@@ -156,12 +158,12 @@ class Codecs {
   std::unique_ptr<Impl> impl_;
 };
 
-// [Agent] Pack: PackedLayout, condition rows with noise augmentation, x0 and every noise from the engine's seeded RNG,
+// Pack: PackedLayout, condition rows with noise augmentation, x0 and every noise from the engine's seeded RNG,
 // sigmas from the knots, masks (forced audio: the audio rows preserved). Mirrors ComfyUI's code; similar, not its bits.
 // The reference audio rows come from Sound::reference and the preserved audio from Sound::target, as the H3 node does.
 model::Request pack(const Encoded& encoded, const h3_inputs& inputs, const PackSettings& settings);
 
-// [Agent] pi-Flow sigma schedule matching Lakonik/ComfyUI-piFlow (piflow_scheduler.py): linearly spaced raw_t in
+// pi-Flow sigma schedule matching Lakonik/ComfyUI-piFlow (piflow_scheduler.py): linearly spaced raw_t in
 // [min_raw_t, max_raw_t] with final step scaled by final_step_size_scale, shifted by shift_video, ending at 0.0.
 // Defaults when max_raw_t <= 0: 0.93 for <= 2 steps, 0.96 for 4 steps, 1.0 otherwise.
 std::vector<float> piflow_sigmas(int steps, float shift_video, float max_raw_t = 0.f,

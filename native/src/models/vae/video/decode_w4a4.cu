@@ -10,33 +10,13 @@ namespace h3::vae {
 namespace {
 
 namespace ptx = h3::attn::ptx;
+namespace w4 = h3::linear::int4::detail;
 
 __device__ __forceinline__ int dec_w4_swizzle64(int row, int col16) {
   return (row << 6) | ((col16 ^ (row & 3)) << 4);
 }
 
-__device__ __forceinline__ void dec_w4_cp16(void* smem_ptr, const void* gmem_ptr, bool pred) {
-  ptx::cp_async16_z(ptx::to_smem(smem_ptr), gmem_ptr, pred ? 16 : 0);
-}
-
-__device__ __forceinline__ void dec_w4_mma_s4_zero(int& d0, int& d1, int& d2, int& d3,
-                                                   std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3,
-                                                   std::uint32_t b0, std::uint32_t b1) {
-  const int z = 0;
-  asm volatile("mma.sync.aligned.m16n8k64.row.col.satfinite.s32.s4.s4.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
-               : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
-               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
-}
-
-__device__ __forceinline__ void dec_w4_mma_s4_acc(int& d0, int& d1, int& d2, int& d3,
-                                                  std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3,
-                                                  std::uint32_t b0, std::uint32_t b1) {
-  asm volatile("mma.sync.aligned.m16n8k64.row.col.satfinite.s32.s4.s4.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-               : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
-               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
-// [Agent] BM=64, BN=256 (128 gate + 128 up), BK=128, 2-stage (41.2 KB -> 2 CTAs/SM with 100 KB carveout, 0 spills):
+// BM=64, BN=256 (128 gate + 128 up), BK=128, 2-stage (41.2 KB -> 2 CTAs/SM with 100 KB carveout, 0 spills):
 // Hoists fa0[2][4] + fa1[2][4] once outside ni2, uses __frcp_rn for SwiGLU, and fuses H_128 + INT4 quant directly in smem
 // so w2 runs at GroupSize=128 (2x IMMA per dequant, zero [M,16384] HBM roundtrip).
 struct DecW4Swi128Smem {
@@ -96,23 +76,23 @@ gemm_dec_w4a4_swiglu_quant_kernel(const std::uint8_t* __restrict__ q_x, const __
       const int r = idx >> 2, c = idx & 3;
       const int gr = bm + r;
       const bool pred = gr < M;
-      dec_w4_cp16(sm.main.A[st] + dec_w4_swizzle64(r, c),
+      w4::cp_async_cg_16(sm.main.A[st] + dec_w4_swizzle64(r, c),
                   q_x + std::size_t(min(gr, M - 1)) * k_bytes + k_off + c * 16, pred);
     }
 #pragma unroll
     for (int it = 0; it < 8; ++it) {
       const int idx = tid + it * 128;
       const int r = idx >> 2, c = idx & 3;
-      dec_w4_cp16(sm.main.B[st] + dec_w4_swizzle64(r, c),
+      w4::cp_async_cg_16(sm.main.B[st] + dec_w4_swizzle64(r, c),
                   q_w + std::size_t(glob_n(r)) * k_bytes + k_off + c * 16, true);
     }
     if (tid < 8) {
       const int r = tid * 8, gr = bm + r;
       const bool pred = gr < M;
-      dec_w4_cp16(&sm.main.sA[st][r], &s_x[std::size_t(kt) * s_x_stride + (pred ? gr : 0)], pred);
+      w4::cp_async_cg_16(&sm.main.sA[st][r], &s_x[std::size_t(kt) * s_x_stride + (pred ? gr : 0)], pred);
     } else if (tid < 40) {
       const int r = (tid - 8) * 8;
-      dec_w4_cp16(&sm.main.sB[st][r], &s_w[std::size_t(kt) * N_total + glob_n(r)], true);
+      w4::cp_async_cg_16(&sm.main.sB[st][r], &s_w[std::size_t(kt) * N_total + glob_n(r)], true);
     }
     ptx::cp_commit();
   };
@@ -152,10 +132,10 @@ gemm_dec_w4a4_swiglu_quant_kernel(const std::uint8_t* __restrict__ q_x, const __
 #pragma unroll
       for (int mi = 0; mi < 2; ++mi) {
         int d0[4], d1[4];
-        dec_w4_mma_s4_zero(d0[0], d0[1], d0[2], d0[3], fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], fb0[0], fb0[1]);
-        dec_w4_mma_s4_zero(d1[0], d1[1], d1[2], d1[3], fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], fb0[2], fb0[3]);
-        dec_w4_mma_s4_acc(d0[0], d0[1], d0[2], d0[3], fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], fb1[0], fb1[1]);
-        dec_w4_mma_s4_acc(d1[0], d1[1], d1[2], d1[3], fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], fb1[2], fb1[3]);
+        w4::mma_s4_m16n8k64_zero(d0[0], d0[1], d0[2], d0[3], fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], fb0[0], fb0[1]);
+        w4::mma_s4_m16n8k64_zero(d1[0], d1[1], d1[2], d1[3], fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], fb0[2], fb0[3]);
+        w4::mma_s4_m16n8k64_acc(d0[0], d0[1], d0[2], d0[3], fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], fb1[0], fb1[1]);
+        w4::mma_s4_m16n8k64_acc(d1[0], d1[1], d1[2], d1[3], fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], fb1[2], fb1[3]);
         acc[mi][n0][0] = fmaf(float(d0[0]), sa[mi][0] * sb0.x, acc[mi][n0][0]);
         acc[mi][n0][1] = fmaf(float(d0[1]), sa[mi][0] * sb0.y, acc[mi][n0][1]);
         acc[mi][n0][2] = fmaf(float(d0[2]), sa[mi][1] * sb0.x, acc[mi][n0][2]);
@@ -195,16 +175,16 @@ gemm_dec_w4a4_swiglu_quant_kernel(const std::uint8_t* __restrict__ q_x, const __
       const float4 a4 = *reinterpret_cast<const float4*>(&sm.epi[r][l16 * 8]);
       const float4 b4 = *reinterpret_cast<const float4*>(&sm.epi[r][l16 * 8 + 4]);
       float v[8] = {a4.x, a4.y, a4.z, a4.w, b4.x, b4.y, b4.z, b4.w};
-      walsh_hadamard_w4<128>(v, l16);
+      w4::walsh_hadamard<128>(v, l16);
       __half sh;
-      const std::uint32_t packed = pack_int4_group<128>(v, 1.0f, sh);
+      const std::uint32_t packed = w4::quantize_group_pack<128>(v, 1.0f, sh);
       *reinterpret_cast<std::uint32_t*>(q_out + std::size_t(gr) * (N_half / 2) + (bn / 2) + l16 * 4) = packed;
       if (l16 == 0) s_out[std::size_t(tile_n) * s_out_stride + gr] = sh;
     }
   }
 }
 
-// [Agent] Fused W4A4 (group 64 or 128, rank 0) GEMM + bias + scaled residual add into FP16 x_inout [M, N],
+// Fused W4A4 (group 64 or 128, rank 0) GEMM + bias + scaled residual add into FP16 x_inout [M, N],
 // using dynamic smem (34.8 KB) + 100 KB carveout -> 2 CTAs/SM, hoisted fa0/fa1 in GroupSize=128, 0 spills.
 template <int GroupSize>
 __global__ void __launch_bounds__(128, 2)
@@ -238,34 +218,34 @@ gemm_dec_w4a4_res_kernel(const std::uint8_t* __restrict__ q_x, const __half* __r
       const int r = idx >> 2, c = idx & 3;
       const int gr = bm + r;
       const bool pred = gr < M;
-      dec_w4_cp16(sm.main.A[st] + dec_w4_swizzle64(r, c),
+      w4::cp_async_cg_16(sm.main.A[st] + dec_w4_swizzle64(r, c),
                   q_x + std::size_t(min(gr, M - 1)) * k_bytes + k_off + c * 16, pred);
     }
 #pragma unroll
     for (int it = 0; it < 4; ++it) {
       const int idx = tid + it * 128;
       const int r = idx >> 2, c = idx & 3;
-      dec_w4_cp16(sm.main.B[st] + dec_w4_swizzle64(r, c),
+      w4::cp_async_cg_16(sm.main.B[st] + dec_w4_swizzle64(r, c),
                   q_w + std::size_t(bn + r) * k_bytes + k_off + c * 16, true);
     }
     if constexpr (GroupSize == 128) {
       if (tid < 16) {
         const int r = tid * 8, gr = bm + r;
         const bool pred = gr < M;
-        dec_w4_cp16(&sm.main.sA[st][0][r], &s_x[std::size_t(kt) * s_x_stride + (pred ? gr : 0)], pred);
+        w4::cp_async_cg_16(&sm.main.sA[st][0][r], &s_x[std::size_t(kt) * s_x_stride + (pred ? gr : 0)], pred);
       } else if (tid < 32) {
         const int r = (tid - 16) * 8;
-        dec_w4_cp16(&sm.main.sB[st][0][r], &s_w[std::size_t(kt) * N + bn + r], true);
+        w4::cp_async_cg_16(&sm.main.sB[st][0][r], &s_w[std::size_t(kt) * N + bn + r], true);
       }
     } else {
       const int g0 = kt * 2;
       if (tid < 32) {
         const int gs = tid >> 4, r = (tid & 15) * 8, gr = bm + r;
         const bool pred = gr < M;
-        dec_w4_cp16(&sm.main.sA[st][gs][r], &s_x[std::size_t(g0 + gs) * s_x_stride + (pred ? gr : 0)], pred);
+        w4::cp_async_cg_16(&sm.main.sA[st][gs][r], &s_x[std::size_t(g0 + gs) * s_x_stride + (pred ? gr : 0)], pred);
       } else if (tid < 64) {
         const int idx = tid - 32, gs = idx >> 4, r = (idx & 15) * 8;
-        dec_w4_cp16(&sm.main.sB[st][gs][r], &s_w[std::size_t(g0 + gs) * N + bn + r], true);
+        w4::cp_async_cg_16(&sm.main.sB[st][gs][r], &s_w[std::size_t(g0 + gs) * N + bn + r], true);
       }
     }
     ptx::cp_commit();
@@ -305,10 +285,10 @@ gemm_dec_w4a4_res_kernel(const std::uint8_t* __restrict__ q_x, const __half* __r
 #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
           int d0[4], d1[4];
-          dec_w4_mma_s4_zero(d0[0], d0[1], d0[2], d0[3], fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], fb0[0], fb0[1]);
-          dec_w4_mma_s4_zero(d1[0], d1[1], d1[2], d1[3], fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], fb0[2], fb0[3]);
-          dec_w4_mma_s4_acc(d0[0], d0[1], d0[2], d0[3], fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], fb1[0], fb1[1]);
-          dec_w4_mma_s4_acc(d1[0], d1[1], d1[2], d1[3], fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], fb1[2], fb1[3]);
+          w4::mma_s4_m16n8k64_zero(d0[0], d0[1], d0[2], d0[3], fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], fb0[0], fb0[1]);
+          w4::mma_s4_m16n8k64_zero(d1[0], d1[1], d1[2], d1[3], fa0[mi][0], fa0[mi][1], fa0[mi][2], fa0[mi][3], fb0[2], fb0[3]);
+          w4::mma_s4_m16n8k64_acc(d0[0], d0[1], d0[2], d0[3], fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], fb1[0], fb1[1]);
+          w4::mma_s4_m16n8k64_acc(d1[0], d1[1], d1[2], d1[3], fa1[mi][0], fa1[mi][1], fa1[mi][2], fa1[mi][3], fb1[2], fb1[3]);
           acc[mi][n0][0] = fmaf(float(d0[0]), sa[mi][0] * sb0.x, acc[mi][n0][0]);
           acc[mi][n0][1] = fmaf(float(d0[1]), sa[mi][0] * sb0.y, acc[mi][n0][1]);
           acc[mi][n0][2] = fmaf(float(d0[2]), sa[mi][1] * sb0.x, acc[mi][n0][2]);
@@ -341,8 +321,8 @@ gemm_dec_w4a4_res_kernel(const std::uint8_t* __restrict__ q_x, const __half* __r
             const float sa0 = __half2float(sm.main.sA[st][sub][wm * 64 + mi * 16 + gid]);
             const float sa1 = __half2float(sm.main.sA[st][sub][wm * 64 + mi * 16 + gid + 8]);
             int d0[4], d1[4];
-            dec_w4_mma_s4_zero(d0[0], d0[1], d0[2], d0[3], fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], fb[0], fb[1]);
-            dec_w4_mma_s4_zero(d1[0], d1[1], d1[2], d1[3], fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], fb[2], fb[3]);
+            w4::mma_s4_m16n8k64_zero(d0[0], d0[1], d0[2], d0[3], fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], fb[0], fb[1]);
+            w4::mma_s4_m16n8k64_zero(d1[0], d1[1], d1[2], d1[3], fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], fb[2], fb[3]);
             acc[mi][n0][0] = fmaf(float(d0[0]), sa0 * sb0.x, acc[mi][n0][0]);
             acc[mi][n0][1] = fmaf(float(d0[1]), sa0 * sb0.y, acc[mi][n0][1]);
             acc[mi][n0][2] = fmaf(float(d0[2]), sa1 * sb0.x, acc[mi][n0][2]);

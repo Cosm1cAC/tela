@@ -76,7 +76,7 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
   const int q_patches = gather.T * m_own;
   const int s_q = voronoi_q ? (q_patches + k_dec_suffix_tokens) : S;
 
-  // [Agent] Single pass over [Q_h | K_h | V_h] per row keeps all 3 contiguous 128B lines hot in L1 and reads single-tile
+  // Single pass over [Q_h | K_h | V_h] per row keeps all 3 contiguous 128B lines hot in L1 and reads single-tile
   // rope once. In Voronoi-Q TileShare mode, K/V cover the full tile (r_seg < S) while Q compacts only tile-owned queries
   // (r_seg < s_q), eliminating duplicate overlap Q attention work without shrinking the K/V receptive field.
   float w_kmax = 0.f;
@@ -204,7 +204,7 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
     const float v0 = __bfloat162float(sm_v[k0][d]), v1 = __bfloat162float(sm_v[k1][d]);
     std::uint8_t* dst = bufs.vt_q + (vt_tile_base + d) * k_attn_tile;
     if constexpr (IsFp8) {
-      // [Agent] Fixed 0.25f e4m3 scaling covers [-1792, +1792] -> zero v_scale reduction/storage and direct FP16 PV accum.
+      // Fixed 0.25f e4m3 scaling covers [-1792, +1792] -> zero v_scale reduction/storage and direct FP16 PV accum.
       reinterpret_cast<std::uint16_t*>(dst)[lane] = ptx::pack_e4m3x2(v0 * k_fp8_v_inv_scale, v1 * k_fp8_v_inv_scale);
     } else {
       float peak = fmaxf(fabsf(v0), fabsf(v1));
@@ -316,7 +316,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, int t_win, __nv_bfloat16* __res
 
   float m[2] = {-3e38f, -3e38f};
   float l[2] = {0.f, 0.f};
-  // [Agent] On sm_89+ (IsFp8), accumulate PV directly in FP16 o_h[8][2] (zero H2F/FFMA inside KV loop, 16 fewer regs).
+  // On sm_89+ (IsFp8), accumulate PV directly in FP16 o_h[8][2] (zero H2F/FFMA inside KV loop, 16 fewer regs).
   std::uint32_t o_h[IsFp8 ? 8 : 1][2] = {};
   float o_f[IsFp8 ? 1 : 8][4] = {};
 
@@ -504,7 +504,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, int t_win, __nv_bfloat16* __res
   const float inv_l1 = l[1] > 0.f ? (out_scale / l[1]) : 0.f;
 
   if constexpr (FusedQuantH64) {
-    // [Agent] Fused H_64 + INT4 quantization directly from warp output fragments into q_out [M, 1024] + s_out [32, s_stride],
+    // Fused H_64 + INT4 quantization directly from warp output fragments into q_out [M, 1024] + s_out [32, s_stride],
     // reusing kv_smem (24.6 KB -> 64x68 floats = 17.4 KB) in two warp-local 8-row halves (zero BF16 HBM roundtrip).
     __syncthreads();
     float* epi_w = reinterpret_cast<float*>(kv_smem) + warp * (8 * 68);

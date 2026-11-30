@@ -43,7 +43,7 @@ __global__ void check_pattern(const std::uint32_t* in, std::size_t words, std::u
   if (bad) atomicAdd(errors, bad);
 }
 
-// [Agent] Spins one block on clock64() so it holds the compute stream busy for a fixed duration without competing for
+// Spins one block on clock64() so it holds the compute stream busy for a fixed duration without competing for
 // PCIe or DRAM bandwidth, matching the overlap test specification in plan-2-kv-cache.md.
 __global__ void busy_wait(long long cycles) {
   const long long start = clock64();

@@ -60,7 +60,7 @@ Stack open(std::span<const File> files, std::span<const Linear> linears);
 std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key);
 std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key, void* memory, cudaStream_t stream);
 
-// [Agent] ComfyUI's merge, the same for INT8 and BF16 weights: each patch runs in BF16 (LowVramPatch), in flag order. The
+// ComfyUI's merge, the same for INT8 and BF16 weights: each patch runs in BF16 (LowVramPatch), in flag order. The
 // weight is rounded to BF16, then B·A is rounded to BF16, scale times it is rounded again, and the sum with the weight is
 // rounded a last time. `w` holds the stored weight's values in FP32 and receives the patched values; the caller then
 // quantizes with seed_of(key). Linears with no factors are never folded: ComfyUI requantizes only patched weights.

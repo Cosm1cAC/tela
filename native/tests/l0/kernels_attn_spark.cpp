@@ -200,7 +200,7 @@ int main() {
     const bool use_fp8 = facts.cc >= 89 && (!std::getenv("H3_SPARK_FP8") || std::atoi(std::getenv("H3_SPARK_FP8")) != 0);
     const float pv_tau = std::getenv("H3_ATTN_PV_TAU") ? std::strtof(std::getenv("H3_ATTN_PV_TAU"), nullptr) : -11.0f;
     const bool expect_bit_exact = !use_fp8 && pv_tau <= -100.f;
-    // [Agent] Measured rel L2 bars vs dumped INT8 non-skip attn_core: FP8 E4M3 P·V (S=256, v_max=0.98) + PV-skip <= 2.5e-2,
+    // Measured rel L2 bars vs dumped INT8 non-skip attn_core: FP8 E4M3 P·V (S=256, v_max=0.98) + PV-skip <= 2.5e-2,
     // INT8 + PV-skip (tau=-11) <= 2.5e-3 (measured max 1.49e-3), INT8 non-skip = 0 (bit-exact).
     const double rel_bar = expect_bit_exact ? 0.0 : (use_fp8 ? 2.5e-2 : 2.5e-3);
     std::size_t differ = 0, over_bar = 0;
@@ -230,7 +230,7 @@ int main() {
       if (st.rel_l2 > rel_bar) ++over_bar;
     }
     if (!is_bench) {
-      // [Agent] Verify fused plan.order gather + epilogue scatter and partial-queries early-exit/masked-store on spark_s2_b0.
+      // Verify fused plan.order gather + epilogue scatter and partial-queries early-exit/masked-store on spark_s2_b0.
       const Safetensors f0(check::data("S1-01/h5-dumps/crush05-dump/dump/step2/block0.safetensors"));
       const Case c0("spark_s2_b0_ordered", f0);
       const int rows = c0.rows, vt = c0.video_tokens;
@@ -271,7 +271,7 @@ int main() {
       CUDA_CHECK(cudaDeviceSynchronize());
       std::vector<std::uint16_t> got(hq.size());
       CUDA_CHECK(cudaMemcpy(got.data(), dout, bytes, cudaMemcpyDeviceToHost));
-      // [Agent] Compare fused ordered/partial path bit-for-bit against run_spark's own output on the active path.
+      // Compare fused ordered/partial path bit-for-bit against run_spark's own output on the active path.
       const auto* ref = s2_b0_self.data();
       std::size_t order_diff = 0;
       for (int h = 0; h < heads; ++h)

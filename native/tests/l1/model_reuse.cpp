@@ -103,11 +103,10 @@ int main() {
     check::require(eng_vs_base >= 0.18 && eng_vs_base <= 0.28,
                    "rel_l2(engine_reuse, engine_base)=" + std::to_string(eng_vs_base) + " outside [0.18, 0.28]");
 
-    const char* root = std::getenv("H3_DATA");
-    const fs::path data_root = root ? root : "/media/zuppif/Cancro/h3-engine-data";
+    const fs::path data_root = check::data_root();
     const fs::path lab_reuse_path = data_root / "S1-04/server/out/s104/h3-crush-s1001-reuse0-b029_00001_.latent";
     const fs::path lab_base_path = data_root / "S1-04/server/out/s104/h3-crush-s1001-base_00001_.latent";
-    if (fs::exists(lab_reuse_path) && fs::exists(lab_base_path)) {
+    if (!data_root.empty() && fs::exists(lab_reuse_path) && fs::exists(lab_base_path)) {
       const std::vector<float> lab_reuse = check::read<float>(Safetensors(lab_reuse_path), "latent_tensor");
       const std::vector<float> lab_base = check::read<float>(Safetensors(lab_base_path), "latent_tensor");
       const double eng_vs_lab = rel_l2(full_on.latent, lab_reuse);

@@ -13,8 +13,8 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-SPARK = os.environ.get("H3_SPARK", "/media/zuppif/Cancro/ComfyUI/custom_nodes/ComfyUI-Spark-H3")
-DATA = os.environ.get("H3_DATA", "/media/zuppif/Cancro/h3-engine-data")
+SPARK = os.environ.get("H3_SPARK", os.path.expanduser("~/ComfyUI/custom_nodes/ComfyUI-Spark-H3"))
+DATA = os.environ.get("H3_DATA", ".")
 sys.path.insert(0, SPARK)
 from h3_sparse_attention.mahalanobis_kmeans import batched_noncentered_metric_factor  # noqa: E402
 

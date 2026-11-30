@@ -29,6 +29,12 @@
 #include <vector>
 
 namespace h3::vae {
+
+void blend_tiles_2d(const Tiles& ty, const Tiles& tx, int th, int tw, int H, int W, int fc,
+                    __half* canvas, __half* left, __half*& strip, __half*& new_strip,
+                    int& out_y, int& out_x, __half* tiles_px, int first_tile, int batch_tiles,
+                    cudaStream_t stream);
+
 namespace {
 
 constexpr int k_img_dim = 1024;
@@ -596,8 +602,9 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
                              " < required " + std::to_string(need));
   }
 
-  // Copy static weights (and all 24 layers if resident) asynchronously from pinned host memory.
-  const std::size_t up_bytes = p.resident ? impl_->pinned->size() : impl_->static_bytes;
+  // Copy exact static (+ resident layer) bytes — never impl_->pinned->size(), which Pinned rounds up to 2 MiB.
+  const std::size_t up_bytes =
+      p.resident ? (impl_->static_bytes + std::size_t(impl_->layers) * impl_->layer_bytes) : impl_->static_bytes;
   CUDA_CHECK(cudaMemcpyAsync(ws.dev_weights, impl_->pinned->data(), up_bytes, cudaMemcpyHostToDevice, stream));
 
   // Upload latent [24, 1, h_lat, w_lat] and tile (y0_lat, x0_lat) coordinates.
@@ -620,9 +627,8 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
   CUDA_CHECK(cudaGetLastError());
 
   // Sequential tile-blending state across batches (exact match to ComfyUI MiniMaxH3VideoVAE.tiled_decode).
-  int out_y = 0, out_x = 0, tile_h_row = 0;
-  __half* strip = ws.dev_strip;
-  __half* new_strip = ws.dev_new_strip;
+  int out_y = 0, out_x = 0;
+  __half *strip = ws.dev_strip, *new_strip = ws.dev_new_strip;
 
   for (int tg = 0; tg < p.total_tiles; tg += p.B_max) {
     const int B = std::min(p.B_max, p.total_tiles - tg);
@@ -652,38 +658,32 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
 
       // Attention: norm1 -> to_qkv -> Tensor Core flash::attend (RMSNorm + 2D RoPE) -> to_out -> scaled residual.
       rms_norm_f16_kernel<<<M, 256, 0, stream>>>(ws.dev_x, ws.sw.norm1 + v_off, M, ws.dev_norm);
+      CUDA_CHECK(cudaGetLastError());
       gemm_f16(lw.qkv_w, ws.dev_norm, ws.dev_qkv_w1, lw.qkv_b, M, k_img_qkv_dim, k_img_dim, ws.dev_blas_ws, stream);
       f16_to_bf16_inplace_kernel<<<blocks_for(qkv_pairs, 256), 256, 0, stream>>>(ws.dev_qkv_w1, qkv_pairs);
+      CUDA_CHECK(cudaGetLastError());
       auto* qkv_bf16 = reinterpret_cast<__nv_bfloat16*>(ws.dev_qkv_w1);
       auto* attn_bf16 = reinterpret_cast<__nv_bfloat16*>(ws.dev_mid);
-      flash::attend({.q = qkv_bf16,
-                     .k = qkv_bf16 + k_img_head_dim,
-                     .v = qkv_bf16 + 2 * k_img_head_dim,
-                     .row_stride = k_img_qkv_dim,
-                     .head_stride = 3 * k_img_head_dim,
-                     .rows = M,
-                     .q_heads = k_img_heads,
-                     .kv_heads = k_img_heads,
-                     .head_dim = k_img_head_dim,
-                     .norm = flash::Norm::rms,
-                     .eps = k_img_eps,
-                     .rope = ws.dev_rope,
-                     .rope_pairs = k_img_rope_pairs,
-                     .mask = flash::Mask::full,
-                     .segments = ws.dev_segs,
-                     .segment_count = B,
-                     .out = attn_bf16},
+      flash::attend({.q = qkv_bf16, .k = qkv_bf16 + k_img_head_dim, .v = qkv_bf16 + 2 * k_img_head_dim,
+                     .row_stride = k_img_qkv_dim, .head_stride = 3 * k_img_head_dim, .rows = M,
+                     .q_heads = k_img_heads, .kv_heads = k_img_heads, .head_dim = k_img_head_dim,
+                     .norm = flash::Norm::rms, .eps = k_img_eps, .rope = ws.dev_rope, .rope_pairs = k_img_rope_pairs,
+                     .mask = flash::Mask::full, .segments = ws.dev_segs, .segment_count = B, .out = attn_bf16},
                     stream);
       bf16_to_f16_inplace_kernel<<<blocks_for(out_pairs, 256), 256, 0, stream>>>(ws.dev_mid, out_pairs);
+      CUDA_CHECK(cudaGetLastError());
       gemm_f16(lw.out_w, ws.dev_mid, ws.dev_norm, lw.out_b, M, k_img_dim, k_img_dim, ws.dev_blas_ws, stream);
       add_scaled_f16_kernel<<<blocks_for(std::size_t(M) * k_img_dim, 256), 256, 0, stream>>>(
           ws.dev_x, ws.dev_norm, ws.sw.scale1 + v_off, M);
+      CUDA_CHECK(cudaGetLastError());
 
       // FFN: norm2 -> w1 -> swiglu -> w2 -> scaled residual.
       rms_norm_f16_kernel<<<M, 256, 0, stream>>>(ws.dev_x, ws.sw.norm2 + v_off, M, ws.dev_norm);
+      CUDA_CHECK(cudaGetLastError());
       gemm_f16(lw.w1_w, ws.dev_norm, ws.dev_qkv_w1, lw.w1_b, M, k_img_ff_w1_dim, k_img_dim, ws.dev_blas_ws, stream);
       swiglu_f16_kernel<<<blocks_for(std::size_t(M) * k_img_ff_dim, 256), 256, 0, stream>>>(
           ws.dev_qkv_w1, M, ws.dev_mid);
+      CUDA_CHECK(cudaGetLastError());
       gemm_f16(lw.w2_w, ws.dev_mid, ws.dev_norm, lw.w2_b, M, k_img_dim, k_img_ff_dim, ws.dev_blas_ws, stream);
       add_scaled_f16_kernel<<<blocks_for(std::size_t(M) * k_img_dim, 256), 256, 0, stream>>>(
           ws.dev_x, ws.dev_norm, ws.sw.scale2 + v_off, M);
@@ -696,6 +696,7 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
     const int total_patches = B * p.num_patches;
     layernorm_patches_f16_kernel<<<total_patches, 256, 0, stream>>>(
         ws.dev_x, total_patches, p.num_patches, p.S, ws.sw.norm_out_w, ws.sw.norm_out_b, ws.dev_norm);
+    CUDA_CHECK(cudaGetLastError());
     gemm_f16(ws.sw.proj_out_w, ws.dev_norm, ws.dev_qkv_w1, ws.sw.proj_out_b, total_patches, k_img_proj_dim, k_img_dim,
              ws.dev_blas_ws, stream);
     unpatchify_image_tiles_kernel<<<blocks_for(std::size_t(B) * k_rgb_channels * p.th * p.tw, 256), 256, 0, stream>>>(
@@ -703,41 +704,8 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
     CUDA_CHECK(cudaGetLastError());
 
     // 4. Blend each tile in this batch sequentially into dev_canvas.
-    const std::size_t tile_elems = std::size_t(k_rgb_channels) * p.th * p.tw;
-    for (int bi = 0; bi < B; ++bi) {
-      const int t_idx = tg + bi;
-      const int i = t_idx / p.nx;
-      const int j = t_idx % p.nx;
-      if (j == 0) out_x = 0;
-      __half* tile = ws.dev_tiles_px + std::size_t(bi) * tile_elems;
-      if (i > 0) {
-        const int oy = p.y_tiles.overlap[std::size_t(i - 1)];
-        launch_blend_strip_y(strip, tile, k_rgb_channels, p.th, p.tw, oy, p.W, p.x_tiles.start[std::size_t(j)], stream);
-      }
-      if (j > 0) {
-        const int ox = p.x_tiles.overlap[std::size_t(j - 1)];
-        launch_blend_left_x(ws.dev_left_tail, tile, k_rgb_channels, p.th, p.tw, ox, stream);
-      }
-      int w_keep = p.tw;
-      if (j < p.nx - 1) {
-        const int ox = p.x_tiles.overlap[std::size_t(j)];
-        launch_copy_rect(tile, p.th, p.tw, 0, p.tw - ox, ws.dev_left_tail, p.th, ox, 0, 0, k_rgb_channels, p.th, ox, stream);
-        w_keep = p.tw - ox;
-      }
-      int h_keep = p.th;
-      if (i < p.ny - 1) {
-        const int oy = p.y_tiles.overlap[std::size_t(i)];
-        launch_copy_rect(tile, p.th, p.tw, p.th - oy, 0, new_strip, oy, p.W, 0, out_x, k_rgb_channels, oy, w_keep, stream);
-        h_keep = p.th - oy;
-      }
-      launch_copy_rect(tile, p.th, p.tw, 0, 0, ws.dev_canvas, p.H, p.W, out_y, out_x, k_rgb_channels, h_keep, w_keep, stream);
-      tile_h_row = h_keep;
-      out_x += w_keep;
-      if (j == p.nx - 1) {
-        std::swap(strip, new_strip);
-        out_y += tile_h_row;
-      }
-    }
+    blend_tiles_2d(p.y_tiles, p.x_tiles, p.th, p.tw, p.H, p.W, k_rgb_channels,
+                   ws.dev_canvas, ws.dev_left_tail, strip, new_strip, out_y, out_x, ws.dev_tiles_px, tg, B, stream);
   }
 
   // 5. ImageNet un-normalize, clamp [0, 1], round to RGB24 -> host vector.

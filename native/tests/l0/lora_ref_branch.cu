@@ -1,3 +1,4 @@
+#include "check.h"
 // L0 GPU unit test for lora::RefBranch: verifies real codecopsd_minimax_h3_ref2va.safetensors block 0 & block 49
 // against an independent FP32 CPU oracle, proves non-reference rows stay 100% bit-identical, proves block 49 leaves Q
 // untouched, and verifies double-buffered multi-block streaming.
@@ -26,14 +27,9 @@ using namespace h3::model;
 namespace {
 
 fs::path find_lora() {
-  if (const char* env = std::getenv("H3_CODECOPSD_LORA"); env && *env && fs::exists(env)) return env;
-  if (const char* home = std::getenv("HOME"); home && *home) {
-    const fs::path p = fs::path(home) / "ComfyUI/models/loras/codecopsd_minimax_h3_ref2va.safetensors";
-    if (fs::exists(p)) return p;
-  }
-  const fs::path p3090 = "/media/zuppif/Cancro/ComfyUI/models/loras/codecopsd_minimax_h3_ref2va.safetensors";
-  if (fs::exists(p3090)) return p3090;
-  return {};
+  if (const std::string env = h3::os::env_var("H3_CODECOPSD_LORA"); !env.empty() && fs::exists(env)) return env;
+  const fs::path p = check::models_dir() / "loras/codecopsd_minimax_h3_ref2va.safetensors";
+  return fs::exists(p) ? p : fs::path{};
 }
 
 float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }

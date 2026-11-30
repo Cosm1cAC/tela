@@ -36,7 +36,7 @@ void launch_embed_norm0_quant(const float* z, int B, int T, int H, int W, bool a
 void launch_add_scaled_norm_quant(int rows, __half* x, const __nv_bfloat16* y, const float* scale,
                                   const float* next_norm, std::int8_t* q_codes, float* q_scale, cudaStream_t stream);
 
-// [Agent] W4A4 (group 64 or 128, rank 0) decoder kernels matching kernels/linear/int4.cu Walsh-Hadamard & nibble layout.
+// W4A4 (group 64 or 128, rank 0) decoder kernels matching kernels/linear/int4.cu Walsh-Hadamard & nibble layout.
 void launch_quantize_weight_w4a4(const float* w_f32, int rows, int cols, int group, std::uint8_t* q_out,
                                  __half* s_out_gn, cudaStream_t stream);
 void launch_embed_norm0_quant_int4(const float* z, int B, int T, int H, int W, bool apply_post_quant,
@@ -50,10 +50,10 @@ void launch_quantize_bf16_int4(const __nv_bfloat16* x, int rows, int cols, int g
 void launch_swiglu_quant_bf16_int4(const __nv_bfloat16* x_w1, int rows, int half_cols, int group, std::uint8_t* q_codes,
                                    __half* q_scale_gn, int scale_stride, cudaStream_t stream);
 
-// [Agent] Quantized D=64 decoder FlashAttention: single-pass RMSNorm + 3D RoPE + INT8 Q/K + V^T (FP8 E4M3 on sm_89+,
+// Quantized D=64 decoder FlashAttention: single-pass RMSNorm + 3D RoPE + INT8 Q/K + V^T (FP8 E4M3 on sm_89+,
 // INT8 u8xs8 on sm_86), runtime-dispatched by compute capability.
 std::size_t dec_attn_workspace_bytes(int B, int S);
-// [Agent] Optional TileShare gather map for prepare_qkv: maps local (b, r_seg) directly to compact shared QKV rows.
+// Optional TileShare gather map for prepare_qkv: maps local (b, r_seg) directly to compact shared QKV rows.
 struct TileShareGather {
   const int* tile_yx = nullptr;
   const int* owned_counts = nullptr;
@@ -63,7 +63,7 @@ struct TileShareGather {
   int T = 0, h_lat = 0, w_lat = 0, th_lat = 0, tw_lat = 0;
 };
 
-// [Agent] One covering tile contribution to a unique global spatial patch (y, x) for lock-free TileShare blending.
+// One covering tile contribution to a unique global spatial patch (y, x) for lock-free TileShare blending.
 struct alignas(8) TileCover {
   std::int16_t tile;
   std::int16_t local_yx;
@@ -75,26 +75,26 @@ void launch_dec_attend_quant(const __nv_bfloat16* qkv, const float2* rope, int B
                              std::uint8_t* q_out = nullptr, __half* s_out = nullptr, int s_out_stride = 0,
                              TileShareGather gather = {});
 
-// [Agent] Fused W4A4 (group=128, rank=0) w1 GEMM + bias + SwiGLU + Walsh-Hadamard H_128 + INT4 quantize for w2,
+// Fused W4A4 (group=128, rank=0) w1 GEMM + bias + SwiGLU + Walsh-Hadamard H_128 + INT4 quantize for w2,
 // eliminating the [M, 16384] BF16 intermediate write/read and standalone swiglu_quant launch.
-// [Agent] Fused W4A4 (group=128 input -> group=64 output, rank=0) 128x128x128 3-stage w1 GEMM + bias + SwiGLU +
+// Fused W4A4 (group=128 input -> group=64 output, rank=0) 128x128x128 3-stage w1 GEMM + bias + SwiGLU +
 // Walsh-Hadamard H_64 + INT4 quantize for w2 (zero HBM intermediate, 4 warps = 255 regs/thread -> 0 spills).
 void launch_dec_w4a4_swiglu_quant(const std::uint8_t* q_x, const __half* s_x, int s_x_stride,
                                   const std::uint8_t* q_w, const __half* s_w, const __nv_bfloat16* bias,
                                   int M, int N_half, int K, std::uint8_t* q_out, __half* s_out, int s_out_stride,
                                   cudaStream_t stream);
 
-// [Agent] Fused W4A4 (group 64 or 128, rank 0) GEMM + bias + scaled residual add directly into FP16 x
+// Fused W4A4 (group 64 or 128, rank 0) GEMM + bias + scaled residual add directly into FP16 x
 // (x[r,c] = fp16(x[r,c] + (y[r,c] + bias[c]) * scale[c])), eliminating [M, 2048] BF16 HBM roundtrips for out & w2.
 void launch_dec_w4a4_res(const std::uint8_t* q_x, const __half* s_x, int s_x_stride,
                          const std::uint8_t* q_w, const __half* s_w, const __nv_bfloat16* bias,
                          const float* scale, int M, int N, int K, int group, __half* x_inout, cudaStream_t stream);
 
-// [Agent] Read-only FP16 x -> RMSNorm -> Walsh-Hadamard H_128 -> packed INT4 + transposed FP16 scales.
+// Read-only FP16 x -> RMSNorm -> Walsh-Hadamard H_128 -> packed INT4 + transposed FP16 scales.
 void launch_rms_norm_quant_int4(int rows, int group, const __half* x, const float* norm_w,
                                 std::uint8_t* q_codes, __half* q_scale_gn, int scale_stride, cudaStream_t stream);
 
-// [Agent] GPU latent denormalization + tile extraction directly into dev_z (eliminates CPU denorm/pack + H2D stalls).
+// GPU latent denormalization + tile extraction directly into dev_z (eliminates CPU denorm/pack + H2D stalls).
 void launch_denorm_pack_tiles(const float* latent, const float* mean, const float* stdv,
                               const int* tile_yx, int B, int t_src, int t0_lat, int ct,
                               int h_lat, int w_lat, int th_lat, int tw_lat, float* dev_z, cudaStream_t stream);

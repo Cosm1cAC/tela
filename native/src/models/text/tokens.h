@@ -27,7 +27,7 @@ struct Tokens {
   float next = 0;                    // the position the row after the last resumes at
 };
 
-// [Agent] Text segments are tokenized one at a time, as the reference does. The prefix is "<Picture 1>: " + span 1,
+// Text segments are tokenized one at a time, as the reference does. The prefix is "<Picture 1>: " + span 1,
 // "<Picture 2>: " + span 2, ..., for all reference pictures in order (no separator between them, matching
 // MiniMaxH3Tokenizer); a clip is "<Audio 1>: " when the guide has its soundtrack, "<Video 1>: ", then per 2-frame block
 // "<T.T seconds>" (the mean of the block's two 2 fps timestamps, printf "%.1f") and its span, then the prompt with

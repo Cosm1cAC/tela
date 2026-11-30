@@ -17,7 +17,7 @@ namespace {
 
 constexpr int block = 256;
 constexpr int halo = 32;  // widest padding is 25 (k11, dilation 5)
-// [Agent] Exact BigVGAN receptive field across conv_pre + 7 AMP stages + conv_post is 30.8 latent steps (< 32).
+// Exact BigVGAN receptive field across conv_pre + 7 AMP stages + conv_post is 30.8 latent steps (< 32).
 // Chunking into 256-step (6.4 s) cores with 32-step halos keeps GPU VRAM flat <= 421 MiB even at 60 s with zero seam error.
 constexpr int dec_chunk_core_steps = 256;
 constexpr int dec_chunk_halo_steps = 32;
@@ -93,7 +93,7 @@ __global__ void unnorm_kernel(const float* latent, const float* mean, const floa
   out[i] = v * stddev[c] + mean[c];
 }
 
-// [Agent] Fused UpSample1d(ratio=2, k=12, replicate pad=5, slice [15:-15]) + SnakeBeta(x) = x + sin^2(alpha*x)/beta.
+// Fused UpSample1d(ratio=2, k=12, replicate pad=5, slice [15:-15]) + SnakeBeta(x) = x + sin^2(alpha*x)/beta.
 // Writes contiguous [2, 2 * x.rows, x.cols] into `up`.
 __global__ void upsample_snake_kernel(Act x, const float* filter, const float* alpha, const float* inv_beta, float* up) {
   const int out_rows = x.rows * 2;
@@ -227,7 +227,7 @@ struct BigVganRunner {
     }
   }
 
-  // [Agent] ConvTranspose1d(stride=u, padding=(k-u)/2): each kernel tap j maps to a fixed output phase r = (j - p) mod u
+  // ConvTranspose1d(stride=u, padding=(k-u)/2): each kernel tap j maps to a fixed output phase r = (j - p) mod u
   // and input shift delta = floor((j - p) / u), writing strided output rows (ldy = u * out) with one GEMM per tap.
   void convolve_transpose(const Layer& layer, int stride, const Act& x, const Act& y) const {
     const int pad = (layer.taps - stride) / 2;

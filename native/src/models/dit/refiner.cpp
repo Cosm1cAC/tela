@@ -34,7 +34,7 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
   __nv_bfloat16* x = b.h;
   run_linear(model, format, w.condition, w.condition_branch, states, rows, b.codes_qkv, x, stream);
 
-  // [Agent] The refiner's norms carry no modulation and its residuals no gate: zero shift and scale and a gate of one, at
+  // The refiner's norms carry no modulation and its residuals no gate: zero shift and scale and a gate of one, at
   // stride 0, make modulate a plain RMSNorm and gate a plain x += y, so the refiner needs no kernels of its own. Its
   // attention reads no RoPE (an identity rotation) and keeps the text rows in order (an identity plan).
   const attn::Plan plan{.keys = attn::Keys::all, .order = b.text_order, .inverse = b.text_order,
@@ -59,7 +59,7 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
     return;
   }
 
-  // [Agent] Offloaded refiner: stream each BF16 linear (max 294 MiB for fc1) through the idle stream_ring buffer when
+  // Offloaded refiner: stream each BF16 linear (max 294 MiB for fc1) through the idle stream_ring buffer when
   // available (0 MiB extra VRAM on 8/12 GB GPUs) or a short-lived temporary buffer freed right after run_refiner().
   using bf16 = __nv_bfloat16;
   const std::size_t n1_bytes = round_up(std::size_t(hidden) * sizeof(bf16), 256);

@@ -115,7 +115,7 @@ double rel_l2(const std::vector<float>& got, const std::vector<float>& want) {
   return std::sqrt(diff / norm);
 }
 
-// [Agent] The one-step request is written to a file because the C API reads a request by path. The file is the engine's own
+// The one-step request is written to a file because the C API reads a request by path. The file is the engine's own
 // scratch: removed when the render is done or fails, so a failed run leaves nothing in TMPDIR.
 class Scratch {
  public:
@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
       if (!is_ok && step < first_step) first_step = step, first_over = std::string(kind) + " step " + std::to_string(step) + ": " + std::to_string(error) + " > " + std::to_string(bar);
     };
 
-    // [Agent] Free-run goes first so it sees the engine as configured; the teacher-forced steps then change Spark's warm-up
+    // Free-run goes first so it sees the engine as configured; the teacher-forced steps then change Spark's warm-up
     // (the one-step request is step 0 of 1, so warm-up 1 runs it dense and 0 runs it Spark, as the full render's step would).
     const Engine::Render free = engine.render(options.request);
     const std::vector<float> final_video = take(reference, "step" + std::to_string(steps - 1) + ".next_video", video_floats);
@@ -166,7 +166,7 @@ int main(int argc, char** argv) {
       if (!is_dense && !is_spark_set) engine.set("spark-warmup=0"), is_spark_set = true;
       forced.video = take(reference, at + "x_video", video_floats);
       forced.audio = take(reference, at + "x_audio", base.audio.size());
-      // [Agent] A one-step request ends on sigma 0, so the engine returns the denoised latent; the re-noising to the next
+      // A one-step request ends on sigma 0, so the engine returns the denoised latent; the re-noising to the next
       // sigma (sample_lcm's blend with this step's noise) is done here from the request's own step noise, so the number
       // compared is the latent entering the next step, the same quantity the spread bars measure.
       forced.sigmas = {base.sigmas[step], 0.f};

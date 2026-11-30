@@ -132,7 +132,7 @@ void check_weight_conversion() {
     std::uint32_t h = std::uint32_t(i) * 2654435761u;
     h ^= h >> 15;
     std::uint32_t bits = h;
-    // [Agent] Every 4th value sits exactly halfway between two BF16 numbers (low 16 bits 0x8000), the case where rounding
+    // Every 4th value sits exactly halfway between two BF16 numbers (low 16 bits 0x8000), the case where rounding
     // to nearest even and any other rule disagree.
     if (i % 4 == 0) bits = (bits & 0xffff0000u) | 0x8000u;
     bits = (bits & 0x807fffffu) | 0x3f000000u;  // keep sign and mantissa, exponent 2^-1: no inf or nan

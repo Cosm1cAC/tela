@@ -14,9 +14,7 @@ using namespace h3;
 
 namespace {
 
-const std::filesystem::path loras = "/media/zuppif/Cancro/ComfyUI/models/loras";
-const std::filesystem::path pika = loras / "pika_h3_flex_ref2va_v1_bf16.safetensors";
-const std::filesystem::path slider = loras / "MMH3-RealismSlider-V1.safetensors";
+std::filesystem::path lora_path(const char* name) { return check::models_dir() / "loras" / name; }
 const std::string key = "diffusion_model.blocks.0.attn.out_proj";  // A [128, 7168], B [5376, 128] in the Pika file
 
 using Tensors = std::vector<std::pair<std::string, TensorView>>;
@@ -65,6 +63,8 @@ int main() {
     check::require(lora::seed_of("") == 0, "seed_of(\"\") is not 0");
 
     check::require(lora::factor_bytes(lora::open({}, linears), lora::Apply::fold, key) == 0, "an empty stack has factors");
+    const std::filesystem::path pika = lora_path("pika_h3_flex_ref2va_v1_bf16.safetensors");
+    const std::filesystem::path slider = lora_path("MMH3-RealismSlider-V1.safetensors");
     for (const auto& path : {pika, slider})
       if (!std::filesystem::exists(path)) throw check::Skip{"missing " + path.string()};
 

@@ -58,7 +58,7 @@ struct SpanChunk {
   std::size_t seg_offset = 0;
 };
 
-// [Agent] Spans are completely independent in the vision tower (block-diagonal attention per span). Partitioning spans
+// Spans are completely independent in the vision tower (block-diagonal attention per span). Partitioning spans
 // into chunks of <= max_chunk_patches bounds temporary buffers (buf_a/b, qkv_bf16, attn_bf16, rope) on 20-60 s clips
 // while keeping b.x resident so each weight piece still streams only once through Ring.
 std::vector<SpanChunk> partition_spans(std::span<const Span> spans, int max_chunk_patches) {
@@ -123,7 +123,7 @@ Buffers carve_scratch(std::span<const Span> spans, std::span<const SpanChunk> ch
   return b;
 }
 
-// [Agent] TF32 GEMMs on an FP32 residual stream prevent BF16 accumulation drift across the 27 vision blocks while
+// TF32 GEMMs on an FP32 residual stream prevent BF16 accumulation drift across the 27 vision blocks while
 // staying hidden behind V0..V{k-1} -> LM layer streaming copies.
 void tf32_linear(const float* x, int m, const linear::Weight& weight, float* y, const Buffers& b, cudaStream_t stream) {
   if (m == 0) return;
@@ -180,7 +180,7 @@ void run_block(const VisionBlock& blk, const Buffers& b, int span_count, cudaStr
   vision_ops::add_residual(b.x, b.buf_b, std::size_t(rows) * vision_hidden, stream);
 }
 
-// [Agent] DeepStack mergers normalize over 4608 (postshuffle_norm=True); the final merger normalizes over 1152 before
+// DeepStack mergers normalize over 4608 (postshuffle_norm=True); the final merger normalizes over 1152 before
 // viewing as [merged_rows, 4608]. Both use exact-erf GELU, unlike the blocks' tanh GELU.
 void run_merger(const Merger& m, const Buffers& b, int norm_width, __nv_bfloat16* out, cudaStream_t stream) {
   const int merged_rows = b.patches / (merge * merge);
@@ -247,7 +247,7 @@ void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, vo
   Bump bump = Bump::over(scratch, vision_bytes_budgeted(spans, max_chunk_patches));
   const Buffers b = carve_scratch(spans, chunks, bump);
 
-  // [Agent] Upload span metadata (and patchify/RoPE when unchunked) before acquiring piece 0 so work overlaps H2D copy.
+  // Upload span metadata (and patchify/RoPE when unchunked) before acquiring piece 0 so work overlaps H2D copy.
   std::vector<std::int32_t> all_segs;
   all_segs.reserve(spans.size() + chunks.size());
   std::vector<int2> all_grids(spans.size());

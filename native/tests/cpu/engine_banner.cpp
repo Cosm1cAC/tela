@@ -1,6 +1,8 @@
 // banner() and render_line(): 5-row x 10-col pure-monochrome Sfumato Bayer dither-to-solid square (ZERO cinnabar),
 // plain 7-bit ASCII fallback when non-TTY, aligned columns across short and long values, and still-frame render_line().
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include <cstdio>
 #include <regex>
@@ -137,11 +139,13 @@ void check_colour_monochrome_doctrine() {
           "row 1 Bayer odd phase mismatch: " + rows[1]);
   require(rows[5].starts_with("               memory"), "row 5 blank gutter alignment: " + rows[5]);
 
+#ifndef _WIN32
   int pipe_fds[2];
   require(::pipe(pipe_fds) == 0, "pipe");
   require(!has_colour(pipe_fds[1]), "a pipe gets no colour");
   ::close(pipe_fds[0]);
   ::close(pipe_fds[1]);
+#endif
 }
 
 }  // namespace

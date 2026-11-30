@@ -68,7 +68,7 @@ __device__ __forceinline__ void mma_s8_m16n8k32_acc(std::int32_t& d0, std::int32
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-// [Agent] 9-instruction SWAR signed 4-bit -> signed 8-bit unpack of 8 consecutive nibbles [n0..n7] into two
+// 9-instruction SWAR signed 4-bit -> signed 8-bit unpack of 8 consecutive nibbles [n0..n7] into two
 // uint32_t registers: lo=[s8(n0..n3)], hi=[s8(n4..n7)]. (w & 0x08080808)*30 + (w & 0x0F0F0F0F) sign-extends
 // 4 nibbles in 1 IMAD with independent mask ops and zero cross-byte carry; __byte_perm restores K-order.
 __device__ __forceinline__ void unpack_s4x8_to_s8x8(std::uint32_t w, std::uint32_t& out_lo, std::uint32_t& out_hi) {
@@ -94,7 +94,7 @@ __device__ __forceinline__ void unpack_and_store_b32(uint4 packed, std::int8_t* 
 __device__ __forceinline__ void map_cta_swizzle_w4a8(int linear_cta, int m_tiles, int n_tiles, bool n_serpentine,
                                                      int& tile_m, int& tile_n) {
   if (n_serpentine) {
-    // [Agent] BN=256 is 2x wider than int4's BN=128, so group 4 N-tiles (1024 cols) to fit 6 MiB L2 on sm_86.
+    // BN=256 is 2x wider than int4's BN=128, so group 4 N-tiles (1024 cols) to fit 6 MiB L2 on sm_86.
     constexpr int kGrpN = 4;
     const int group_ctas = kGrpN * m_tiles;
     const int group_id = linear_cta / group_ctas;

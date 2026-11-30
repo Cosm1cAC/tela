@@ -94,7 +94,7 @@ struct Oracle {
   std::size_t rows() const { return std::size_t(c.x.h) * c.x.w; }
   int frames() const { return c.x.n * c.x.d; }
 
-  // [Agent] Every channel has its own offset and spread (a few are far off zero), each frame its own gain, and one value
+  // Every channel has its own offset and spread (a few are far off zero), each frame its own gain, and one value
   // in 4096 is an outlier that grows with the frame number: so the frames' groups differ in mean and variance, a
   // statistic over the wrong frames or an E[x^2] - E[x]^2 shows, and the largest value of an item is not in its first frame.
   explicit Oracle(const Case& cs) : c(cs) {
@@ -170,12 +170,13 @@ std::vector<T> download(const void* device, std::size_t count) {
 
 // The reference kernel's rel L2 error against the oracle per case, from the lead's measurement; empty before it exists.
 std::vector<std::pair<std::string, double>> reference_errors() {
-  const char* root = std::getenv("H3_DATA");
-  const std::filesystem::path file = std::filesystem::path(root ? root : "/media/zuppif/Cancro/h3-engine-data") / "refs/R3-VAE/prepare-reference-errors.json";
+  const std::filesystem::path root = check::data_root();
+  const std::filesystem::path file = root.empty() ? std::filesystem::path{} : (root / "refs/R3-VAE/prepare-reference-errors.json");
   std::vector<std::pair<std::string, double>> out;
   if (!std::filesystem::exists(file)) return out;
   std::ifstream in(file);
-  for (const auto& [name, entry] : nlohmann::json::parse(in).items()) out.emplace_back(name, entry.at("kitchen_rel_l2").get<double>());
+  const nlohmann::json parsed = nlohmann::json::parse(in);
+  for (const auto& [name, entry] : parsed.items()) out.emplace_back(name, entry.at("kitchen_rel_l2").get<double>());
   return out;
 }
 
@@ -185,7 +186,7 @@ struct Sums {
   long long bad_pad = 0, flips = 0, bad_codes = 0;
 };
 
-// [Agent] One output frame of the padded tensor against the oracle. A padded position (a zero frame, a filled channel, a
+// One output frame of the padded tensor against the oracle. A padded position (a zero frame, a filled channel, a
 // reflected row or column) must be bit-equal to what it copies: zero, or our own output at the reflected source, so a
 // wrong reflect or a zero border fails here even where the oracle's error is small. In int8, ties are the one place a
 // code may differ from round(value / scale): within `tie_band` of a half, by one.
@@ -233,7 +234,7 @@ double median(std::vector<double> v) {
   return v[v.size() / 2];
 }
 
-// [Agent] Both passes back to back, timed with events over `runs` launches after a warm-up. The bytes are what each pass
+// Both passes back to back, timed with events over `runs` launches after a warm-up. The bytes are what each pass
 // moves through DRAM once: one read of x per pass (the statistics, the int8 maximum, the write) and the padded output
 // written; the reflected rows are re-reads that hit the cache.
 void check_speed(const Case& c, Format format, const Device& d, std::size_t prepared_bytes) {

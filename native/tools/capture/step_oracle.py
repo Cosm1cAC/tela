@@ -23,7 +23,7 @@ BLOCKS, REFINER_BLOCKS = 50, 2
 
 
 def hadamard(device):
-    # [Agent] ConvRot's 256-wide orthogonal symmetric Hadamard (4th Kronecker power of H4 / 2).
+    # ConvRot's 256-wide orthogonal symmetric Hadamard (4th Kronecker power of H4 / 2).
     h4 = torch.tensor([[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]], dtype=torch.float64) / 2
     h = h4
     for _ in range(3):
@@ -43,7 +43,7 @@ class Weights:
         return self.ckpt.get_tensor("model.diffusion_model." + name).to(self.device)
 
     def linear(self, key):
-        # [Agent] key is e.g. "blocks.0.attn.qkv_proj" or "token_refiner.blocks.0.attn.qkv_proj" or "condition_proj".
+        # key is e.g. "blocks.0.attn.qkv_proj" or "token_refiner.blocks.0.attn.qkv_proj" or "condition_proj".
         full = "model.diffusion_model." + key + ".weight"
         raw = self.ckpt.get_tensor(full).to(self.device)
         if raw.dtype == torch.int8:
@@ -70,7 +70,7 @@ def rms(x, weight):
 
 
 def rope_table(positions, inv_freq):
-    # [Agent] Match embed.cu rope_kernel: float32 angles from positions, cos/sin in FP32.
+    # Match embed.cu rope_kernel: float32 angles from positions, cos/sin in FP32.
     pos = positions.float()  # [rows, 3]
     angles = (pos[:, :, None] * inv_freq[None, None, :]).reshape(pos.shape[0], ROT // 2)
     c, s = torch.cos(angles), torch.sin(angles)
@@ -119,7 +119,7 @@ def shift_sigma(sigma, s_from, s_to):
 
 
 def build_h(weights, req, text_refined, x_in_video, x_in_audio, sigma, dev):
-    # [Agent] Patchify video [24, T, H, W] -> [T*(H/2)*(W/2), 96] and audio [32, 2, A] -> [2*A, 32], then project into
+    # Patchify video [24, T, H, W] -> [T*(H/2)*(W/2), 96] and audio [32, 2, A] -> [2*A, 32], then project into
     # ComfyUI's packed row order (the segments' begin..end order).
     c, t, hh, ww = x_in_video.shape
     v_rows = x_in_video.view(c, t, hh // 2, 2, ww // 2, 2).permute(1, 2, 4, 0, 3, 5).reshape(-1, c * 4)

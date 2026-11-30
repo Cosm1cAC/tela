@@ -19,21 +19,13 @@ namespace te_test {
 
 inline const char* const cases[] = {"crush-05mp", "crush-092mp"};
 
-// The 32B checkpoint: $H3_TE_CHECKPOINT, else the 3090's ComfyUI copy; a missing one skips the test.
+// The 32B checkpoint: $H3_TE_CHECKPOINT, else under models_dir(); a missing one skips the test.
 inline std::filesystem::path checkpoint() {
-  if (const char* path = std::getenv("H3_TE_CHECKPOINT")) {
+  if (const std::string path = h3::os::env_var("H3_TE_CHECKPOINT"); !path.empty()) {
     if (std::filesystem::exists(path)) return path;
-    throw check::Skip{std::string("no text encoder checkpoint at ") + path};
+    throw check::Skip{"no text encoder checkpoint at " + path};
   }
-  const std::filesystem::path cancro =
-      "/media/zuppif/Cancro/ComfyUI/models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
-  if (std::filesystem::exists(cancro)) return cancro;
-  if (const char* home = std::getenv("HOME")) {
-    const std::filesystem::path local =
-        std::filesystem::path(home) / "ComfyUI/models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
-    if (std::filesystem::exists(local)) return local;
-  }
-  throw check::Skip{"no text encoder checkpoint at " + cancro.string()};
+  return check::model("text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors");
 }
 
 // Files of this source tree (the tokenizer assets, te-4's bar file, the eval prompts).
@@ -41,7 +33,7 @@ inline std::filesystem::path repo(const std::filesystem::path& relative) {
   return std::filesystem::path(__FILE__).lexically_normal().parent_path().parent_path().parent_path() / relative;
 }
 
-// [Agent] te-4's bar file: per case, per test ("layer0", "layer1", "layer48", "layer49", "final"), the reference's rel
+// Bar file: per case, per test ("layer0", "layer1", "layer48", "layer49", "final"), the reference's rel
 // L2 to the FP32 oracle over all rows ("all"), the vision rows and the text rows.
 inline double bar(const std::string& name, const std::string& test, const std::string& group) {
   std::ifstream file(repo("results/R3-TE/reference-errors.json"));

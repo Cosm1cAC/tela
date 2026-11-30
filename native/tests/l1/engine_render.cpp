@@ -1,4 +1,4 @@
-// L1 standalone codecs integration test: drives engine::Codecs directly from raw media files (soi-face.png,
+// L1 standalone codecs integration test: drives engine::Codecs directly from raw media files (sheet.png,
 // crush-guide-3s.mp4, crush-prompt.txt) at 0.92 MP, checks every encoded piece (prompt, sheet, guide, sound) against
 // R3-CAP / FP64 / FP32 references, verifies TE cached-prefix bit-identity, packs a DiT request, and checks VAE decode +
 // stereo audio passthrough.
@@ -33,11 +33,8 @@ namespace fs = std::filesystem;
 fs::path repo_root() { return fs::path(__FILE__).parent_path() / "../../.."; }
 
 fs::path find_models() {
-  if (const char* env = std::getenv("H3_MODELS")) return env;
-  const char* home = std::getenv("HOME");
-  for (const fs::path& p : {fs::path("/media/zuppif/Cancro/ComfyUI/models"),
-                            home ? fs::path(home) / "ComfyUI/models" : fs::path{}})
-    if (!p.empty() && fs::is_directory(p)) return p;
+  const fs::path p = check::models_dir();
+  if (!p.empty() && fs::is_directory(p)) return p;
   throw check::Skip{"no ComfyUI models directory (set H3_MODELS)"};
 }
 
@@ -75,7 +72,7 @@ double rel_l2(const A* a, const B* b, std::size_t n) {
 int main() {
   return check::run("engine_render", [] {
     const fs::path models = find_models();
-    const fs::path sheet_path = repo_root() / "eval/clips/soi-face.png";
+    const fs::path sheet_path = check::data("S1-01/input/sheet.png");
     const fs::path crush_video = find_input_video("crush-guide-3s.mp4");
     const fs::path aqm_video = find_input_video("aqm-guide-3s.mp4");
     const std::string crush_prompt = read_prompt(repo_root() / "eval/clips/crush-prompt.txt");
@@ -169,7 +166,7 @@ int main() {
       check::require(te_err <= 0.1456, "prompt states rel_l2 exceeded FP32 oracle bar");
     }
 
-    // Check TE sheet prefix KV cache bit-identity on a second clip (aqm) sharing soi-face.png.
+    // Check TE sheet prefix KV cache bit-identity on a second clip (aqm) sharing the sheet.
     h3_inputs in_aqm = in;
     in_aqm.guide = aqm_clip.frames.data(), in_aqm.guide_frames = aqm_clip.count;
     in_aqm.guide_width = aqm_clip.width, in_aqm.guide_height = aqm_clip.height;

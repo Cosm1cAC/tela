@@ -1,3 +1,4 @@
+#include "check.h"
 // L0: BF16 FlashAttention-2 across all three users (LM causal+prefix d=128, vision segments d=72, VAE decoder d=64):
 // FP64 oracle accuracy (built-in + golden files), bit-exact segment isolation, prefix batch identity, regression
 // hashes, and H3_BENCH=1 timing.
@@ -378,7 +379,7 @@ void test_builtin_oracles() {
     std::printf("  %-26s med=%.5e max=%.5e bar=%.2e hash=%016llx\n", sp.name, err.median, err.max, sp.bar,
                 (unsigned long long)hash);
     check_or_die(std::isfinite(err.max) && err.max <= sp.bar, std::string(sp.name) + " exceeded FP64 oracle bar");
-    // [Agent] Regression bit-lock hashes per GPU (one causal, one vision, one decoder)
+    // Regression bit-lock hashes per GPU (one causal, one vision, one decoder)
     const int cc = gpu::read(0).cc;
     if (cc == 86 || cc == 89) {
       if (std::strcmp(sp.name, "builtin_lm_causal_195") == 0)
@@ -505,11 +506,11 @@ fs::path find_repo_root() {
 }
 
 void test_golden_files() {
-  const fs::path data_root = std::getenv("H3_DATA")
-                                 ? fs::path(std::getenv("H3_DATA"))
-                                 : (fs::exists("/media/zuppif/Cancro/h3-engine-data")
-                                        ? fs::path("/media/zuppif/Cancro/h3-engine-data")
-                                        : fs::path(std::getenv("HOME")) / "h3-engine-data");
+  const fs::path data_root = check::data_root();
+  if (data_root.empty()) {
+    std::printf("=== Golden files skipped (H3_DATA is not set) ===\n");
+    return;
+  }
   const fs::path gdir = data_root / "R3-TE/flash";
   const fs::path bar_path = find_repo_root() / "results/R3-TE/flash-errors-4090.json";
   if (!fs::exists(gdir) || !fs::exists(bar_path)) {

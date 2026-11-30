@@ -18,7 +18,7 @@ planner (≈ eager PyTorch/Triton, every layer) → `prep_reduce_kv` → `prep_p
 
 ## 2. The kernel: one tile engine, format policies, a plan as input
 
-Entry: S1-02's `attn::attend(Args, plan::Plan, stream)` (`DESIGN.md` §5.3): raw qkv rows in, attention rows out in packed
+Entry: S1-02's `attn::attend(Args, plan::Plan, stream)`: raw qkv rows in, attention rows out in packed
 order; q/k RMSNorm + RoPE + quantization happen inside (phase A of SR-1). Two facts from E1/the source that the seam must carry:
 - **Spark's reblock needs post-RoPE K.** `plan::spark()` runs before `attend()`, so the planner reads raw k (all rows) and raw q
   (the metric's sampled rows only) and applies RMSNorm + RoPE on the fly with the same device function the producer uses
@@ -27,7 +27,7 @@ order; q/k RMSNorm + RoPE + quantization happen inside (phase A of SR-1). Two fa
   the K mean and V scales from the current step's K/V; only the chunked path uses last step's. `Plan::stats` is therefore
   unused by the default render, and reading it would change bits.
 
-**Contract review (S1-02 `DESIGN.md` §5.3, `plan.h` at 8714409): signed off with three changes.**
+**Contract review (`plan.h`): signed off with three changes.**
 1. `Plan::order` must be **per head**: Spark's reblock permutation is `[heads, sparse rows]`, a different order per head. Make it
    `[heads, rows]` int32 = the composed index (packed row ← layout gather ← reblock), with `inverse` the same shape; the exact
    kernel's epilogue then writes straight into packed order (SR-1, phase E).
@@ -207,4 +207,3 @@ Bars this section is priced against:
 2. ncu of `mma_fp8` on the 4090; fix the gap to Sage.
 3. The representative-key test for `mma_int8`, then its L1/L2 with S2-01's harness.
 
-Holds used: 3090 13/20, 4090 5/10. Logs: `h3-engine-data/S2-02/hold*/`; scripts: `work/S2-02/scratch/` (census, emulators, summarize).

@@ -90,7 +90,7 @@ PassPlan make_pass_plan(WeightPrecision precision, int rows, int vision_rows, in
   const bool is_tight =
       (budget_bytes > 0 && budget_bytes <= k_tight_vram_bytes) || (budget_bytes == 0 && total_vram <= k_auto_tight_total_vram);
 
-  // [Agent] W4 pieces are <= 262 MiB (~10.5 ms PCIe Gen4 vs ~14 ms compute), so a 2-slot Ring hides H2D at zero
+  // W4 pieces are <= 262 MiB (~10.5 ms PCIe Gen4 vs ~14 ms compute), so a 2-slot Ring hides H2D at zero
   // latency cost while saving 262 MiB on every GPU. INT8 uses 3 slots when ample VRAM and 2 slots under tight budget.
   if (precision == WeightPrecision::int4) p.ring_slots = 2;
   else p.ring_slots = is_tight ? 2 : slots;
@@ -119,7 +119,7 @@ PassPlan make_pass_plan(WeightPrecision precision, int rows, int vision_rows, in
     else if (total_patches > 16384) p.max_vision_patches = 8192;
   }
 
-  // [Agent] On long clips (20-60 s, > 64 MiB per DeepStack buffer), stage ds1/ds2 to host after vision so LM phase
+  // On long clips (20-60 s, > 64 MiB per DeepStack buffer), stage ds1/ds2 to host after vision so LM phase
   // keeps only one DeepStack GPU slot (~157 MiB vs 471 MiB at 60 s), cutting 60 s peak below 2,000 MiB bit-identically.
   const std::size_t ds_one_bytes = std::size_t(vision_rows) * row_bytes;
   p.offload_ds12 = (ds_one_bytes > (std::size_t(64) << 20)) && (is_tight || ds_one_bytes > (std::size_t(100) << 20));
@@ -235,7 +235,7 @@ std::size_t index_bytes(const Stack& s) {
   return b.bytes();
 }
 
-// [Agent] Carve non-overlapping attention, MLP gate_up, and MLP down scratch inside one shared lm_work region.
+// Carve non-overlapping attention, MLP gate_up, and MLP down scratch inside one shared lm_work region.
 // All three sub-phases are strictly sequential inside every layer, so qkv/attn never overlap gate_up/w_unpack(250 MiB).
 struct LmWorkSizes {
   std::size_t attn = 0, gate = 0, down = 0, total = 0;
@@ -250,7 +250,7 @@ LmWorkSizes measure_lm_work(WeightPrecision precision, int rows, int attn_chunk,
   ba.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, attn_chunk, q_heads * head_dim));
   if (w4) ba.alloc<std::int8_t>(std::size_t(qkv_rows) * hidden);  // max(qkv=50 MiB, o=40 MiB)
 
-  // [Agent] mlp_normed (5120 cols) aliases gate_up (25600 cols) at offset 0: quantize consumes normed into coded
+  // mlp_normed (5120 cols) aliases gate_up (25600 cols) at offset 0: quantize consumes normed into coded
   // before multiply_swiglu writes gate_up. Likewise mlp_out aliases gate_up after down's quantize reads gate_up.
   Bump bg = Bump::measure();
   bg.alloc<__nv_bfloat16>(std::size_t(mlp_chunk_rows) * ffn);  // offset 0: shared mlp_normed -> gate_up output
@@ -308,7 +308,7 @@ struct PassOut {
   std::vector<float> attn_l24, attn_l40;
 };
 
-// [Agent] Stream LM layers from pageable host RAM through a 2-slot pinned bounce buffer so CPU memcpy + PCIe H2D DMA
+// Stream LM layers from pageable host RAM through a 2-slot pinned bounce buffer so CPU memcpy + PCIe H2D DMA
 // overlap GPU layer compute without ever pinning the full 15-26 GB checkpoint in physical RAM.
 template <class RunLayerFn>
 void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream_t compute, RunLayerFn&& run_layer_fn) {
@@ -378,8 +378,31 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
   CUDA_CHECK(cudaStreamDestroy(copy_stream));
 }
 
+std::uint64_t sheet_pixel_digest(std::span<const Picture> sheets) {
+  std::uint64_t h = 14695981039346656037ull;
+  auto mix_bytes = [&](const void* ptr, std::size_t n) {
+    const auto* p = static_cast<const std::uint8_t*>(ptr);
+    for (std::size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+  };
+  const std::size_t count = sheets.size();
+  mix_bytes(&count, sizeof(count));
+  for (const Picture& pic : sheets) {
+    const int dims[2] = {pic.h, pic.w};
+    mix_bytes(dims, sizeof(dims));
+    if (pic.rgb && pic.h > 0 && pic.w > 0) mix_bytes(pic.rgb, std::size_t(pic.h) * pic.w * 3);
+  }
+  return h;
+}
+
+std::vector<std::pair<int, int>> extract_grids(const Tokens& t) {
+  std::vector<std::pair<int, int>> out;
+  out.reserve(t.grids.size());
+  for (const Grid& g : t.grids) out.emplace_back(g.h, g.w);
+  return out;
+}
+
 PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows,
-                 std::vector<__nv_bfloat16>& prefix_kv, bool save_prefix, bool need_kv, cudaStream_t stream) {
+                 std::vector<__nv_bfloat16>& prefix_kv, bool need_kv, cudaStream_t stream) {
   int total_patches = 0;
   for (const Span& sp : s.spans) total_patches += sp.grid.h * sp.grid.w;
   std::size_t free_vram = 0, total_vram = 0;
@@ -403,7 +426,7 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   std::unique_ptr<Pieces> lm_only_pieces;
   int lm_piece_offset = e.host.vision_piece_count;
   if (s.spans.empty()) {
-    // [Agent] Pure T2I/T2V (zero sheets, zero guide): skip vision tower and stream only LM layers.
+    // Pure T2I/T2V (zero sheets, zero guide): skip vision tower and stream only LM layers.
     if (e.host.is_pinned()) {
       lm_only_pieces = std::make_unique<Pieces>(
           Pieces{{e.host.pieces.copies.begin() + e.host.vision_piece_count, e.host.pieces.copies.end()},
@@ -523,7 +546,7 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
 
   // Stage states (+ optional prefix_kv) through a reusable Pinned D2H buffer to avoid pageable page faults.
   const std::size_t states_bytes = std::size_t(s.rows) * hidden * sizeof(__nv_bfloat16);
-  const std::size_t kv_bytes = (s.prefix_rows > 0 && save_prefix) ? l.slots[Layout::prefix_kv].bytes : 0;
+  const std::size_t kv_bytes = (s.prefix_rows > 0 && need_kv) ? l.slots[Layout::prefix_kv].bytes : 0;
   const std::size_t need_d2h = states_bytes + kv_bytes;
   if (!e.d2h_stage || e.d2h_stage->size() < need_d2h) {
     try {
@@ -636,14 +659,22 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
   std::vector<std::int32_t> prefix_vrows;
   kept_vision_meta(head, prefix_vkeep, 0, prefix_vrows);
 
+  const std::vector<std::pair<int, int>> head_grids = extract_grids(head);
+  const std::uint64_t head_digest = sheets.empty() ? 0ull : sheet_pixel_digest(sheets);
+
   Batch out;
-  const bool is_cached = sheets.empty() || (cached && cached->ids == head.ids && cached->vision_keep == prefix_vkeep);
+  const bool is_cached = sheets.empty() ||
+                         (cached && !cached->kv.empty() && cached->ids == head.ids &&
+                          cached->vision_keep == prefix_vkeep && cached->grids == head_grids &&
+                          cached->pixel_digest == head_digest);
   if (!sheets.empty() && is_cached) out.prefix = std::move(*cached);
   out.prefix.rows = int(prefix_tags.size());
   out.prefix.ids = head.ids;
   out.prefix.tags = prefix_tags;
   out.prefix.position = head.next;
   out.prefix.vision_keep = prefix_vkeep;
+  out.prefix.grids = head_grids;
+  out.prefix.pixel_digest = head_digest;
 
   std::vector<Tokens> tokens;
   std::vector<std::vector<std::uint8_t>> clip_tags;
@@ -657,7 +688,11 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
     widest = std::max(widest, int(clip_tags.back().size()));
     any_capture = any_capture || c.capture_saliency;
   }
-  const std::byte* table = e.file.at("model.embed_tokens.weight").data;
+  const TensorView& embed_view = e.file.at("model.embed_tokens.weight");
+  if (embed_view.dtype != Dtype::bf16)
+    throw std::runtime_error("text encoder: model.embed_tokens.weight must be BF16, got " +
+                             std::string(dtype_name(embed_view.dtype)));
+  const std::byte* table = embed_view.data;
   const std::size_t step = any_capture ? 1 : clips_per_pass(e, out.prefix.rows, widest, clips.size(), save_prefix);
 
   Arena arena;
@@ -682,7 +717,7 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
       s.capture_clip_rows = int(clip_tags[first].size());
     }
     const bool need_kv = save_prefix || (first + step < clips.size());
-    const PassOut pass = run_pass(e, arena, s, out.prefix.rows, out.prefix.kv, save_prefix, need_kv, stream);
+    const PassOut pass = run_pass(e, arena, s, out.prefix.rows, out.prefix.kv, need_kv, stream);
     if (computes_prefix) out.prefix.states.assign(pass.states.begin(), pass.states.begin() + std::size_t(s.prefix_rows) * hidden);
     for (std::size_t c = first, k = 0; c < std::min(first + step, clips.size()); ++c, ++k) {
       Prompt p; p.states = out.prefix.states; p.tags = out.prefix.tags;
@@ -700,6 +735,7 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
       out.prompts.push_back(std::move(p));
     }
   }
+  if (!save_prefix) out.prefix.kv.clear();
   return out;
 }
 

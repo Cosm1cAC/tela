@@ -1,6 +1,6 @@
 """Capture CPU reference goldens for the Qwen2+H3 tokenizer and H3 token presentation.
 
-Run on 4090 (where ComfyUI and ~/h3-engine-data/r3cap live):
+Run on 4090 (where ComfyUI and ~/tela-data/r3cap live):
   taskset -c 8-15,24-31 nice -n 5 ~/ComfyUI/.venv/bin/python native/tools/capture/tokenizer_goldens.py
 """
 
@@ -15,7 +15,7 @@ from safetensors import safe_open
 
 REPO = Path(__file__).resolve().parents[3]
 COMFY = Path(os.environ.get("H3_COMFYUI", Path.home() / "ComfyUI"))
-DATA = Path(os.environ.get("H3_DATA", Path.home() / "h3-engine-data"))
+DATA = Path(os.environ.get("H3_DATA", Path.home() / "tela-data"))
 sys.path.insert(0, str(COMFY))
 
 from comfy.text_encoders.llama import precompute_freqs_cis

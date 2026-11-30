@@ -38,7 +38,7 @@ std::vector<float> floats(Random& random, std::size_t n, double scale) {
   return v;
 }
 
-// [Agent] Ranges as a step has them: uneven segments, each on its own modulation row, covering every row of the tensor.
+// Ranges as a step has them: uneven segments, each on its own modulation row, covering every row of the tensor.
 std::vector<norm::Range> ranges_of(Random& random, int rows, int tables) {
   std::vector<norm::Range> out;
   for (int begin = 0; begin < rows;) {
@@ -170,7 +170,7 @@ void check_swiglu_case(const SwiGLUCase& c, Random& random) {
   linear::multiply_swiglu(linear::Format::int8, linear::Path::base, coded, w, y_fused.pointer, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
 
-  // [Agent] Exact FP64 oracle over sampled rows (including zero row and tail rows): exact int32 dot on gate and up halves,
+  // Exact FP64 oracle over sampled rows (including zero row and tail rows): exact int32 dot on gate and up halves,
   // FP64 dequant + bias + silu(gate) * up, rounded once to BF16. Proves both halves, pointer shift, and FP32 epilogue.
   const std::vector<std::uint8_t> w_bytes = w_buf.download(), x_bytes = x_codes.download();
   const auto* w_q = reinterpret_cast<const std::int8_t*>(w_bytes.data());
@@ -212,7 +212,7 @@ void check_swiglu_case(const SwiGLUCase& c, Random& random) {
 }
 
 
-// [Agent] Proves block.out fused multiply_gate -> residual-free quantize_norm2 is 100% byte-equal (updated h AND
+// Proves block.out fused multiply_gate -> residual-free quantize_norm2 is 100% byte-equal (updated h AND
 // quantized FC1 codes+scales) to unfused multiply -> quantize_norm2(with residual), across chunked mid-tensor slices.
 void check_out_gate_norm_case(int total_rows, int n, int k, int chunk, Random& random) {
   const int tables = 12, stride = 6 * n;

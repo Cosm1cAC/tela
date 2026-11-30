@@ -18,7 +18,7 @@ using model::latent_channels;
 using model::video_in;
 constexpr int block = 256;  // threads per block everywhere
 
-// [Agent] The reference casts the model's input latent to BF16 before it patchifies it (ComfyUI's apply_model), so the
+// The reference casts the model's input latent to BF16 before it patchifies it (ComfyUI's apply_model), so the
 // patch projections run on BF16 values. Every row we read from a latent is rounded the same way; without it the embedded
 // rows carry a rounding the reference's do not, the largest difference between the two embeddings.
 __device__ float round_bf16(float v) { return __bfloat162float(__float2bfloat16(v)); }
@@ -28,7 +28,7 @@ void require(bool is_ok, const std::string& message) {
   if (!is_ok) throw std::invalid_argument("embed: " + message);
 }
 
-// [Agent] One thread per output element, so writes are coalesced: row = (frame, y, x) of the patch grid, column = (channel, dy, dx).
+// One thread per output element, so writes are coalesced: row = (frame, y, x) of the patch grid, column = (channel, dy, dx).
 __global__ void patchify_kernel(const float* latent, int t, int h, int w, float* rows) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= std::size_t(t) * (h / 2) * (w / 2) * video_in) return;
@@ -39,7 +39,7 @@ __global__ void patchify_kernel(const float* latent, int t, int h, int w, float*
   rows[i] = round_bf16(latent[((std::size_t(c) * t + frame) * h + 2 * y + dy) * w + 2 * x + dx]);
 }
 
-// [Agent] Row = channel pair * a + step, column = latent channel. The carry multiplies the BF16 latent in BF16, as the reference's forward does; a carry of 1 changes nothing.
+// Row = channel pair * a + step, column = latent channel. The carry multiplies the BF16 latent in BF16, as the reference's forward does; a carry of 1 changes nothing.
 __global__ void pack_audio_kernel(const float* latent, int a, float scale, float* rows) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= std::size_t(2) * a * audio_in) return;
@@ -49,7 +49,7 @@ __global__ void pack_audio_kernel(const float* latent, int a, float scale, float
   rows[i] = round_bf16(round_bf16(latent[(std::size_t(c) * 2 + pair) * a + step]) * round_bf16(scale));
 }
 
-// [Agent] One thread per latent element: x + sigma * bf16(row) with a separate multiply and add (no fused multiply-add),
+// One thread per latent element: x + sigma * bf16(row) with a separate multiply and add (no fused multiply-add),
 // because the reference computes x - (-bf16) * sigma as two roundings and its dumps match to the bit.
 __global__ void denoise_kernel(const float* rows, int t, int h, int w, const float* x, float sigma, float* out) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -65,7 +65,7 @@ __global__ void denoise_kernel(const float* rows, int t, int h, int w, const flo
 
 constexpr int step_k = 16;  // k columns per shared-memory tile; k must be a multiple of it
 
-// [Agent] One block of 16x16 threads owns a tile of BM rows x BN columns. Thread (tx, ty) holds rows ty + 16i and
+// One block of 16x16 threads owns a tile of BM rows x BN columns. Thread (tx, ty) holds rows ty + 16i and
 // columns tx + 16j, so a warp reads shared memory without bank conflicts and writes consecutive columns. Every sum runs
 // k in increasing order with fused multiply-adds, so the result is the same bits on every run. `a(row, k)` gives the
 // left-hand element as FP32 (rows past m read as 0), which lets the head compute its modulated rows while loading.
@@ -107,7 +107,7 @@ __global__ void __launch_bounds__(block) project_kernel(PlainRows a, const __nv_
     if (row >= a.m) continue;
     for (int j = 0; j < project_tile / 16; ++j) {
       const int col = col0 + threadIdx.x % 16 + 16 * j;
-      // [Agent] The reference holds this FP32 bias in BF16, so without this rounding some elements land one BF16 step
+      // The reference holds this FP32 bias in BF16, so without this rounding some elements land one BF16 step
       // off; copying it costs nothing.
       y[std::size_t(row) * hidden + col] = __float2bfloat16(acc[i][j] + round_bf16(bias[col]));
     }
@@ -116,7 +116,7 @@ __global__ void __launch_bounds__(block) project_kernel(PlainRows a, const __nv_
 
 constexpr int head_rows = 64;
 
-// [Agent] The final layer's left-hand side: x normalized as torch's RMSNorm does on BF16 (FP32 statistics, one rounding of
+// The final layer's left-hand side: x normalized as torch's RMSNorm does on BF16 (FP32 statistics, one rounding of
 // x * rstd * weight to BF16), then modulated in FP32 as norm * (1 + scale) + shift.
 struct ModulatedRows {
   const __nv_bfloat16* x;
@@ -139,7 +139,7 @@ __global__ void __launch_bounds__(block)
                 const __nv_bfloat16* w, const float* bias, float* y) {
   __shared__ float rstd[head_rows];
   const int row0 = blockIdx.x * head_rows;
-  // [Agent] Each warp sums the squares of its rows (FP32, lanes then a butterfly) before the GEMM starts; the rows are
+  // Each warp sums the squares of its rows (FP32, lanes then a butterfly) before the GEMM starts; the rows are
   // read again as the left-hand side, from L2 on the second pass.
   for (int r = threadIdx.x / 32; r < head_rows; r += block / 32) {
     float sum = 0.f;
@@ -166,7 +166,7 @@ __global__ void __launch_bounds__(block)
 
 constexpr int rope_pairs = 48;  // 16 frequencies for each of t, h, w
 
-// [Agent] One thread per (row, pair): the angle in FP32 from the position rounded to FP32, cos and sin in FP32 (no fast
+// One thread per (row, pair): the angle in FP32 from the position rounded to FP32, cos and sin in FP32 (no fast
 // math), then BF16, as the reference's rope_freqs and rope_rotation_table do. A pair is a 2x2 rotation: cos, -sin, sin, cos.
 __global__ void rope_kernel(const double* positions, int rows, const float* inv_freq, __nv_bfloat16* out) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -184,7 +184,7 @@ __global__ void rope_kernel(const double* positions, int rows, const float* inv_
 constexpr int curve_points = 1025;
 constexpr int curve_width = 8;
 
-// [Agent] torch.lerp's formula on the two table rows around t * 1024 (t clamped to [0, 1], the last interval for t = 1);
+// torch.lerp's formula on the two table rows around t * 1024 (t clamped to [0, 1], the last interval for t = 1);
 // the weight is the fractional part, exact in FP32. Compiled with the default fused multiply-add, as the reference's.
 __global__ void curve_kernel(const float* table, const float* t, int n, float* out) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;

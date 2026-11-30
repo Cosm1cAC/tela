@@ -63,7 +63,7 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
              stream);
 }
 
-// [Agent] ComfyUI's comfy.float.stochastic_rounding turns BF16 targets into a plain cast: the generator it seeds is only
+// ComfyUI's comfy.float.stochastic_rounding turns BF16 targets into a plain cast: the generator it seeds is only
 // read for FP8. So BF16 takes no seed and the weight rounds to nearest even, exactly as the reference does.
 void quantize_weight(const float* w, const Weight& out, cudaStream_t stream) {
   const std::size_t n = std::size_t(out.rows) * out.cols;

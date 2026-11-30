@@ -148,6 +148,10 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
                        const plan::Settings& attention, cudaStream_t stream) {
   using detail::upload;
   if (windows.empty()) throw std::runtime_error("sampler: render_windowed requires at least one window");
+  if (base.cfg_scale > 1.0f)
+    throw std::runtime_error("sampler: render_windowed does not support CFG (--cfg > 1.0); use --cfg 1.0 or increase --window-frames");
+  if (!base.dwd_adapter.empty())
+    throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
   const int steps = int(base.sigmas.size()) - 1;
   if (steps < 1) throw std::runtime_error("sampler: render_windowed needs at least 2 sigmas");
 
@@ -173,7 +177,7 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
     if (wi > 0 && w.layout.positions != w0.layout.positions) is_shared_rope = false;
   }
 
-  // [Agent] Preserve single-window ReblockCache and isolate per-window host ReblockCaches (0 extra GPU VRAM).
+  // Preserve single-window ReblockCache and isolate per-window host ReblockCaches (0 extra GPU VRAM).
   struct RestoreReblock {
     std::unique_ptr<plan::ReblockCache>& slot;
     std::unique_ptr<plan::ReblockCache> saved;
@@ -419,6 +423,8 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
           x_audio[i] = blend_f32(sigma_next, na[i], 1.f - sigma_next, acc_audio[i]);
       }
     } else {
+      if (!(sigma_cur > 0.f))
+        throw std::runtime_error("sampler: render_windowed requires positive sigma_cur for Euler/piFlow step");
       const float dt = sigma_next - sigma_cur;
       for (std::size_t i = 0; i < total_v_floats; ++i)
         x_video[i] = x_video[i] + dt * ((x_video[i] - acc_video[i]) / sigma_cur);

@@ -1,3 +1,4 @@
+#include "check.h"
 // CPU unit test for HSVDQuant W4A4 v3 (group=256, rank=32) invariants: weight_bytes, coded_bytes, and SHA-256 cache key.
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/linear.h"
@@ -7,7 +8,6 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
-#include <unistd.h>
 
 namespace {
 
@@ -42,13 +42,16 @@ int main() {
   require(cb_default >= int4::coded_bytes(Input::plain, 30310, 5376, 64, 64), "coded_bytes upper bound covers r=64 g=64");
   require(cb_default >= int4::coded_bytes(Input::plain, 30310, 5376, 32, 256), "coded_bytes upper bound covers r=32 g=256");
 
-  // 4. Cache key determinism, LoRA order invariance, and version isolation from v2_g128
+  // 4. Cache key determinism, LoRA fold-order & content sensitivity, and version isolation from v2_g128
   const std::filesystem::path tmp_dir =
-      std::filesystem::temp_directory_path() / ("h3_test_hsvd_" + std::to_string(static_cast<long>(::getpid())));
-  std::filesystem::create_directories(tmp_dir);
+      std::filesystem::temp_directory_path() / ("h3_test_hsvd_" + std::to_string(h3::os::process_id()));
+  std::filesystem::create_directories(tmp_dir / "d1");
+  std::filesystem::create_directories(tmp_dir / "d2");
   try {
     const auto ckpt = write_tmp(tmp_dir, "base.safetensors", "dummy-checkpoint-payload-0123456789");
     const auto scales = write_tmp(tmp_dir, "scales.safetensors", "dummy-act-scales-payload-9876543210");
+    const auto l1 = write_tmp(tmp_dir / "d1", "same.safetensors", "lora-payload-alpha-0123456789");
+    const auto l2 = write_tmp(tmp_dir / "d2", "same.safetensors", "lora-payload-bravo-0123456789");
     int4::CacheKeyInputs a{.checkpoint = ckpt,
                            .fold_loras = {{"b.safetensors", 1.5f, 100}, {"a.safetensors", 1.0f, 50}},
                            .act_scales = scales};
@@ -57,13 +60,21 @@ int main() {
                            .act_scales = scales};
     int4::CacheKeyInputs c = b;
     c.fold_loras[0].strength = 0.5f;
+    int4::CacheKeyInputs d1{.checkpoint = ckpt,
+                            .fold_loras = {{"same.safetensors", 1.0f, 29, l1}},
+                            .act_scales = scales};
+    int4::CacheKeyInputs d2{.checkpoint = ckpt,
+                            .fold_loras = {{"same.safetensors", 1.0f, 29, l2}},
+                            .act_scales = scales};
 
     const std::string ka = int4::compute_cache_key(a);
     const std::string kb = int4::compute_cache_key(b);
     const std::string kc = int4::compute_cache_key(c);
     require(ka.size() == 16, "cache key must be 16 hex chars");
-    require(ka == kb, "cache key must be invariant to LoRA order");
+    require(ka != kb, "cache key must preserve non-commutative LoRA fold order");
     require(ka != kc, "cache key must change when LoRA strength changes");
+    require(int4::compute_cache_key(d1) != int4::compute_cache_key(d2),
+            "cache key must hash fold LoRA content when filename and size match");
     // Must never collide with legacy v2_g128 key "e38f4820c0320894"
     require(ka != "e38f4820c0320894", "cache key must not collide with legacy v2_g128");
   } catch (...) {

@@ -26,7 +26,7 @@ __device__ __forceinline__ uint32_t pack_s8x4(float a, float b, float c, float d
   return __byte_perm(lo, hi, 0x5410);
 }
 
-// [Agent] The whole warp reads engine row e of head h; lane l gets channels 4l..4l+3. RoPE rotates the pairs (c, c + 48),
+// The whole warp reads engine row e of head h; lane l gets channels 4l..4l+3. RoPE rotates the pairs (c, c + 48),
 // c < 48, by the row's table entry [[cos, -sin], [sin, cos]], so lanes 0-11 trade with lanes 12-23 in one shuffle and
 // lanes 24-31 (channels 96-127) pass through. Nothing is rounded between the norm and the rotation.
 __device__ __forceinline__ void load_head_row(const __nv_bfloat16* base, const __nv_bfloat16* norm, const Source& src,
@@ -63,7 +63,7 @@ __device__ __forceinline__ void load_head_row(const __nv_bfloat16* base, const _
   }
 }
 
-// [Agent] q and k rotated by H D before INT8 quantization: D a fixed +-1 diagonal, H the 128-point Walsh-Hadamard matrix
+// q and k rotated by H D before INT8 quantization: D a fixed +-1 diagonal, H the 128-point Walsh-Hadamard matrix
 // scaled by 1/sqrt(128), so H D is orthogonal and every q.k is unchanged, while an outlier channel is spread over all 128
 // and stops flattening the other codes of its row (comfy-kitchen's INT8 attention does the same). Channel c = 4 lane + i:
 // the transform's two low bits are inside a lane, the five high ones across lanes (one shuffle each).

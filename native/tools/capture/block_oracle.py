@@ -10,6 +10,7 @@ ComfyUI's row order.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -17,9 +18,9 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-DATA = Path("/media/zuppif/Cancro/h3-engine-data")
+DATA = Path(os.environ.get("H3_DATA", "."))
 MERGED = DATA / "p01" / "crush-05mp" / "weights.safetensors"
-CHECKPOINT = Path("/media/zuppif/Cancro/ComfyUI/models/diffusion_models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors")
+CHECKPOINT = Path(os.environ.get("H3_MODELS", os.path.expanduser("~/ComfyUI/models"))) / "diffusion_models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors"
 HIDDEN, HEADS, HEAD_DIM, ROT, EPS = 5376, 56, 128, 96, 1e-5
 
 
@@ -29,7 +30,7 @@ def tensor(path, name, device):
 
 
 def hadamard(device):
-    # [Agent] ConvRot's rotation of one 256-wide group: the 4th Kronecker power of H4 / 2, orthogonal and symmetric.
+    # ConvRot's rotation of one 256-wide group: the 4th Kronecker power of H4 / 2, orthogonal and symmetric.
     h4 = torch.tensor([[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]], dtype=torch.float64) / 2
     h = h4
     for _ in range(3):
@@ -38,7 +39,7 @@ def hadamard(device):
 
 
 def linear(block, name, device):
-    # [Agent] The INT8 rows hold W rotated per 256-wide group of K (activations are rotated the same way at run time, so
+    # The INT8 rows hold W rotated per 256-wide group of K (activations are rotated the same way at run time, so
     # the product is unchanged). The oracle multiplies unrotated activations, so it rotates the dequantized rows back:
     # W = W_stored · H per group (H is its own inverse).
     key = f"pika_1+slider_1.5/blocks.{block}.{name}"
@@ -52,7 +53,7 @@ def rms(x, weight):
 
 
 def rope_split_half(x, table):
-    # [Agent] x [rows, heads, 128]; the first 96 dims rotate in split halves (pairs i, i + 48) by table [rows, 48, 2, 2]
+    # x [rows, heads, 128]; the first 96 dims rotate in split halves (pairs i, i + 48) by table [rows, 48, 2, 2]
     # = [[cos, -sin], [sin, cos]], the rest pass through: comfy-kitchen's apply_rope_split_half1 in FP32.
     a, b, rest = x[..., :ROT // 2], x[..., ROT // 2:ROT], x[..., ROT:]
     t = table[:, None]

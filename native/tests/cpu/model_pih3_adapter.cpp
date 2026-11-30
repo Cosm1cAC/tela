@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -60,6 +61,9 @@ int main() {
         {"final_layer.audio_out.bias", view_of(Dtype::f16, {16}, adaln_w)},
         {"dwd_norm_out.linear.weight", view_of(Dtype::f32, {16}, dummy_f32)},
         {"dwd_pixel_refiner.register_tokens", view_of(Dtype::f16, {16}, adaln_w)},
+        {"blocks.0.norm1.weight", view_of(Dtype::f16, {16}, adaln_w)},
+        {"video_patch_proj.weight", view_of(Dtype::f16, {16}, adaln_w)},
+        {"adaln_t_table", view_of(Dtype::f16, {16}, adaln_w)},
     };
     write_safetensors(synth, synth_tensors);
 
@@ -94,11 +98,59 @@ int main() {
     const std::vector<float> s8 = engine::piflow_sigmas(8, 12.f);
     check::require(s8.size() == 9 && std::fabs(s8.front() - 1.f) < 1e-5f && s8.back() == 0.f,
                    "piflow_sigmas(8, 12) has 9 monotonically decreasing knots ending at 0");
+    check::require(!check::error_of([] { (void)engine::piflow_sigmas(4, 1e9f); }).empty(),
+                   "piflow_sigmas rejects non-monotonic collapsed schedule");
 
-    // If a real pi-H3 DWD adapter is present on this workstation, verify all 544 tensors open cleanly.
+    // model.diffusion_model.* prefix stripping, F32 LoRA factors, and __metadata__.lora_alpha fallback.
+    {
+      const std::filesystem::path meta_st = check::scratch("pih3_meta_f32.safetensors");
+      const std::size_t a_bytes = std::size_t(rank) * out_cols * sizeof(float);
+      const std::size_t b_bytes = std::size_t(out_rows) * rank * sizeof(float);
+      const std::string hdr =
+          "{\"__metadata__\":{\"lora_alpha\":\"16\"},"
+          "\"model.diffusion_model.blocks.0.attn.out_proj.lora_A.weight\":{\"dtype\":\"F32\",\"shape\":[" +
+          std::to_string(rank) + "," + std::to_string(out_cols) + "],\"data_offsets\":[0," + std::to_string(a_bytes) +
+          "]},"
+          "\"model.diffusion_model.blocks.0.attn.out_proj.lora_B.weight\":{\"dtype\":\"F32\",\"shape\":[" +
+          std::to_string(out_rows) + "," + std::to_string(rank) + "],\"data_offsets\":[" + std::to_string(a_bytes) +
+          "," + std::to_string(a_bytes + b_bytes) + "]}}";
+      std::ofstream out(meta_st, std::ios::binary);
+      const std::uint64_t hlen = hdr.size();
+      out.write(reinterpret_cast<const char*>(&hlen), 8);
+      out.write(hdr.data(), std::streamsize(hdr.size()));
+      const std::vector<float> zeros((a_bytes + b_bytes) / sizeof(float), 0.1f);
+      out.write(reinterpret_cast<const char*>(zeros.data()), std::streamsize(a_bytes + b_bytes));
+      out.close();
+
+      const Safetensors ms(meta_st);
+      check::require(ms.metadata().at("lora_alpha") == "16", "Safetensors::metadata exposes __metadata__");
+      const lora::Stack f32_stack = lora::open(std::vector<lora::File>{{meta_st, 1.f, lora::Apply::fold}}, linears);
+      check::require(lora::factor_bytes(f32_stack, lora::Apply::fold, "diffusion_model.blocks.0.attn.out_proj") ==
+                         expected_bytes,
+                     "model.diffusion_model F32 LoRA converts to BF16 factor bytes");
+      std::filesystem::remove(meta_st);
+    }
+
+    // Stale preset knots are cleared when switching sampler or shift, unless explicit knots= is passed.
+    {
+      const std::filesystem::path preset = check::scratch("stale_knots.preset");
+      std::ofstream pf(preset);
+      pf << "sampler=lcm\nknots=1,0.5,0\n";
+      pf.close();
+      const std::string p_arg = "preset=" + preset.string();
+      const auto switched = engine::parse(std::vector<std::string_view>{p_arg, "sampler=piflow"});
+      check::require(switched.pack.knots.empty(), "sampler= clears stale preset knots");
+      const auto shifted = engine::parse(std::vector<std::string_view>{p_arg, "shift=10/2"});
+      check::require(shifted.pack.knots.empty(), "shift= clears stale preset knots");
+      const auto kept = engine::parse(std::vector<std::string_view>{p_arg, "knots=1,0.4,0", "shift=10/2"});
+      check::require(kept.pack.knots.size() == 3, "explicit knots= in same batch survives shift=");
+      std::filesystem::remove(preset);
+    }
+
+    // If a real pi-H3 DWD adapter is present under $H3_MODELS, verify all 544 tensors open cleanly.
+    const std::filesystem::path models_dir = check::models_dir();
     for (const std::filesystem::path& real_adapter : {
-             std::filesystem::path("/media/zuppif/Cancro/ComfyUI/models/loras/pi_h3_4step_dwd_adapter_int8_convrot.safetensors"),
-             std::filesystem::path("/home/lurenss/h3-engine-data/r10/pih3/pi_h3_4step_dwd_adapter_int8_convrot.safetensors"),
+             models_dir.empty() ? std::filesystem::path{} : (models_dir / "loras/pi_h3_4step_dwd_adapter_int8_convrot.safetensors"),
          }) {
       if (!std::filesystem::exists(real_adapter)) continue;
       const lora::Stack real_stack = lora::open(std::vector<lora::File>{{real_adapter, 1.f, lora::Apply::fold}}, linears);

@@ -89,7 +89,7 @@ EncodeScratch carve_encode(Bump& b, const EncodePlan& p, std::size_t weights_byt
   s.buf_b = act.alloc<__half>(ab_elems);
   const conv::Shape s0{p.batch_max, p.d_chunk, p.th, p.tw, 128};
   const conv::Pad p0{p.single ? 0 : 2, 1, 1, 1, 1};
-  // [Agent] nin_shortcut only runs at levels >= 1 (down0 has cin==cout==128), where conv::prepare needs at most half
+  // nin_shortcut only runs at levels >= 1 (down0 has cin==cout==128), where conv::prepare needs at most half
   // of level-0's buf_prep. Placing buf_short in the tail of buf_prep past level >= 1's prep footprint saves 136-272 MiB.
   const std::size_t prep_lvl0 = std::max({
       conv::prepared_bytes(f0, s0, p0, 128),
@@ -123,7 +123,7 @@ EncodeScratch carve_encode(Bump& b, const EncodePlan& p, std::size_t weights_byt
   return s;
 }
 
-// [Agent] Matches MiniMaxH3VideoVAE._normalize_pixels in FP16: x.add(1.0).mul_(0.5).sub_(mean).div_(std).
+// Matches MiniMaxH3VideoVAE._normalize_pixels in FP16: x.add(1.0).mul_(0.5).sub_(mean).div_(std).
 __device__ __forceinline__ __half normalize_fp16(__half x, int c) {
   constexpr float mean[3] = {k_imagenet_mean[0], k_imagenet_mean[1], k_imagenet_mean[2]};
   constexpr float stdv[3] = {k_imagenet_std[0], k_imagenet_std[1], k_imagenet_std[2]};
@@ -170,7 +170,7 @@ EncodeTap capture_tap(const std::string& name, const __half* dev, conv::Shape s,
   return {.name = name, .c = s.c, .t = s.d, .h = s.h, .w = s.w, .values = ndhwc_to_cdhw(tmp.data(), s.d, s.h, s.w, s.c)};
 }
 
-// [Agent] Matches MiniMaxH3VideoVAE.blend in FP16 along dim=-2 or dim=-1 on [C, T, H, W].
+// Matches MiniMaxH3VideoVAE.blend in FP16 along dim=-2 or dim=-1 on [C, T, H, W].
 void blend_tile_y(const std::vector<__half>& prev, std::vector<__half>& cur, int C, int T, int H_prev, int H_cur,
                   int W, int overlap) {
   const int ext = std::min({H_prev, H_cur, overlap});
@@ -270,7 +270,7 @@ struct Encoder::Impl {
   int down_conv[k_levels]{};
   std::array<float, k_latent_channels> latents_mean{}, latents_std{};
   std::unique_ptr<Pinned> pinned;
-  // [Agent] Reusable page-locked staging buffers for Video VAE encoder H2D chunk upload and D2H tile readback.
+  // Reusable page-locked staging buffers for Video VAE encoder H2D chunk upload and D2H tile readback.
   struct PinnedBuf {
     std::unique_ptr<Pinned> mem;
     std::size_t cap = 0;
@@ -288,7 +288,7 @@ struct Encoder::Impl {
 
   conv::Format format_of(const ConvSpec& s) const {
     if (precision == EncodePrecision::int8_levels01 && s.level >= 0 && s.level <= 5 && !s.is_1x1) {
-      // [Agent] down0.block0.conv1 has extreme spatial outliers (pix_norm max/rms = 16.9x); keep it FP16 and run all
+      // down0.block0.conv1 has extreme spatial outliers (pix_norm max/rms = 16.9x); keep it FP16 and run all
       // remaining 3x3x3 convs across levels 0-5 in block-256 ConvRot INT8.
       if (s.name == "encoder.down.0.block.0.conv1") return conv::Format::fp16;
       return conv::Format::int8_rot;
@@ -314,7 +314,7 @@ struct Encoder::Impl {
     return b.bytes();
   }
 
-  // [Agent] Pick the largest spatial tile batch fitting within `limit` (0 = unlimited default: B=2 guide, B=16 sheet).
+  // Pick the largest spatial tile batch fitting within `limit` (0 = unlimited default: B=2 guide, B=16 sheet).
   // Stepping guide B=2 -> B=1 drops scratch from ~2,189 MiB to <= 1,250 MiB with bit-identical latents.
   EncodePlan select_plan(int count, int height, int width, std::size_t limit) const {
     const EncodePlan full = make_encode_plan(count, height, width);
@@ -364,7 +364,7 @@ struct Encoder::Impl {
                             std::vector<EncodeTap>* taps) const {
     const int front = cur.d == 1 ? 0 : 2;
     const conv::Pad pad_same{front, 1, 1, 1, 1}, pad_down{front, 0, 1, 0, 1}, pad_zero{};
-    // [Agent] Restrict fused FP32 atomic GroupNorm moments and FP16-acc Conv3D to int8_levels01 so fp16 stays bit-stable.
+    // Restrict fused FP32 atomic GroupNorm moments and FP16-acc Conv3D to int8_levels01 so fp16 stays bit-stable.
     const bool fast_mode = (precision == EncodePrecision::int8_levels01);
 
     run_conv(dc[conv_in_idx], x_in, cur, nullptr, pad_same, 1, 1, nullptr, ws.buf_a, ws, stream, false, fast_mode, fast_mode);

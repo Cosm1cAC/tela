@@ -32,7 +32,7 @@ __device__ Floats8 unpack(uint4 raw) {
   return out;
 }
 
-// [Agent] A pixel's channels from `first`: one 16-byte load when the row is a multiple of 8 channels wide, else element
+// A pixel's channels from `first`: one 16-byte load when the row is a multiple of 8 channels wide, else element
 // by element with zeros past the end (conv_in's 3 channels).
 __device__ Floats8 load(const __half* pixel, int vector, int channels) {
   if (channels % vector_width == 0) return unpack(reinterpret_cast<const uint4*>(pixel)[vector]);
@@ -74,7 +74,7 @@ struct Job {
 
 // ---- statistics -------------------------------------------------------------------------------------------------
 
-// [Agent] A block reads `rows_per_thread` rows per thread of one frame and keeps each channel as a running Welford mean
+// A block reads `rows_per_thread` rows per thread of one frame and keeps each channel as a running Welford mean
 // and sum of squared deviations (the count stays under 32, so the FP32 state is accurate to a few ulp). Then the
 // threads that hold the same channel merge (Chan), the channels of a group merge, and the block writes one (mean, M2)
 // per group. The variance is always taken about the mean: no E[x^2] - E[x]^2.
@@ -170,7 +170,7 @@ __global__ void finalize_kernel(const float2* __restrict__ partial, int rows, in
 
 // ---- prepare ----------------------------------------------------------------------------------------------------
 
-// [Agent] Normalized block Walsh-Hadamard along channels (block width = min(C, 256) so C=512,1024 stay warp-local):
+// Normalized block Walsh-Hadamard along channels (block width = min(C, 256) so C=512,1024 stay warp-local):
 // 3 in-register stages over the thread's 8 channels, then log2(rot_vecs) warp-shuffle stages within each warp.
 __device__ __forceinline__ Floats8 hadamard(Floats8 v, int lane, int vectors) {
 #pragma unroll
@@ -208,7 +208,7 @@ __device__ __forceinline__ Floats8 hadamard(Floats8 v, int lane, int vectors) {
   return v;
 }
 
-// [Agent] The largest |value| of the item, over the frames the next convolution reads (padding repeats or zeroes them).
+// The largest |value| of the item, over the frames the next convolution reads (padding repeats or zeroes them).
 // A non-negative float orders like its bits, so one atomic max per block on the bits is a float max.
 template <bool is_rot, int row_stride = 1>
 __global__ void __launch_bounds__(block_threads)
@@ -258,7 +258,7 @@ __device__ __forceinline__ uint2 pack_int8(const Floats8& v, float inverse) {
   return make_uint2(word[0], word[1]);
 }
 
-// [Agent] One thread per output pixel vector, rows strided by the block's row-sets so a thread keeps its channels (and so
+// One thread per output pixel vector, rows strided by the block's row-sets so a thread keeps its channels (and so
 // its statistics, held in registers) for the whole walk. The scale of an item is written by that item's first block, from
 // the same amax every block reads, so no block waits for another.
 template <bool is_int8, bool is_rot>

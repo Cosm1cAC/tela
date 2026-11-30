@@ -25,7 +25,7 @@ struct Rows {
   const float2* rope = nullptr;            // [rows, 64]
 };
 
-// [Agent] Optional PCRG saliency tap (null on normal encodes): captures head-averaged causal attention from prompt
+// Optional PCRG saliency tap (null on normal encodes): captures head-averaged causal attention from prompt
 // queries [prompt_begin, clip_rows) to every prefix+clip key at layers 24 and 40 (arXiv:2611.22717v3).
 struct AttnCapture {
   int prompt_begin = 0;   // offset inside clip 0 (counted from row prefix_rows)
@@ -35,7 +35,7 @@ struct AttnCapture {
 };
 
 struct Scratch {
-  // [Agent] Residual stream `h` stays FP32 across all 50 layers (matching ComfyUI's FP32 activations) and converts to
+  // Residual stream `h` stays FP32 across all 50 layers (matching ComfyUI's FP32 activations) and converts to
   // BF16 once at output; keeping it in BF16 adds per-layer rounding error that fails the teacher-forced bar.
   float* h;                                           // [rows, 5120] FP32 residual
   __nv_bfloat16 *normed, *qkv, *attn, *out, *gate_up;  // [rows, 5120] · [rows, 10240] · [rows, 8192] · [rows, 5120] · [mlp_chunk, 25600]

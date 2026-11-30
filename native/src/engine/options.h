@@ -65,7 +65,7 @@ std::filesystem::path find_default_checkpoint(const std::filesystem::path& model
 // Auto-discover a 2D MiniMaxH3ImageVAE checkpoint in models_dir/vae (prefers Ostris over official MiniMax).
 std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir);
 
-// [Agent] parse() owns checkpoint, models, codec paths, lora, device, encode_cache (alias: cache), quant=<part>=<type>,
+// parse() owns checkpoint, models, codec paths, lora, device, encode_cache (alias: cache), quant=<part>=<type>,
 // ref_tokens=full|codec[:drop]|pcrg[:drop[:sigma]], cfg, prompt_neg, sampler, the overrides, pack's keys (knots, shift,
 // megapixels) and preset (a file of such lines), and offers every other key to plan::set.
 Options parse(std::span<const std::string_view> pairs, Options options = {});

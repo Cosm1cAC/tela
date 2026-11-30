@@ -26,7 +26,7 @@ namespace {
 namespace fs = std::filesystem;
 using namespace h3;
 
-const fs::path data = std::getenv("H3_DATA") ? fs::path(std::getenv("H3_DATA")) : fs::path("/media/zuppif/Cancro/h3-engine-data");
+const fs::path data = std::getenv("H3_DATA") ? fs::path(std::getenv("H3_DATA")) : fs::path{};
 const fs::path dumps = data / "S1-01/h5-dumps/crush05-dump/dump";
 const fs::path goldens = data / "pattn1/goldens";
 
@@ -47,7 +47,7 @@ float bf16(std::uint16_t bits) {
 }
 
 // One case on the device: q, k, v as [heads, rows, 128] BF16, normed and k centred: Sage's own input.
-// [Agent] k as the case's reference kernel received it: Lean centres k before Sage on the 3090, stock Sage on the 4090
+// k as the case's reference kernel received it: Lean centres k before Sage on the 3090, stock Sage on the 4090
 // gets it uncentred, so our phase A centres it there. A goldens inputs file says which with an `is_centred` tensor.
 struct Case {
   std::string name;
@@ -73,7 +73,7 @@ Case upload(const std::string& name, const Safetensors& file) {
   return c;
 }
 
-// [Agent] For a GPU without the 0.92 MP dump: the same shape, seeded Gaussian rows (k centred like Sage's input), so a
+// For a GPU without the 0.92 MP dump: the same shape, seeded Gaussian rows (k centred like Sage's input), so a
 // timing exists everywhere; the bench prints which input it ran.
 Case synthetic(int heads, int rows) {
   Case c{"synthetic_092mp", heads, rows};
@@ -159,7 +159,7 @@ double rel_l2(const double* want, int queries, auto&& got) {
 
 const std::vector<attn::Shape> shapes = {{4, 3}, {8, 3}, {8, 4}};
 
-// [Agent] The bar per head is Sage's own error plus the floor of a BF16 output (the oracle rounded to BF16): both
+// The bar per head is Sage's own error plus the floor of a BF16 output (the oracle rounded to BF16): both
 // outputs are BF16, so differences below that floor are rounding, not kernel error.
 int check(attn::Path path, const Case& c, const fs::path& oracle_file, const fs::path& ref_file, attn::Shape shape) {
   const Safetensors oracle(oracle_file), ref(ref_file);
@@ -167,7 +167,7 @@ int check(attn::Path path, const Case& c, const fs::path& oracle_file, const fs:
   const int queries = int(rows_t.shape[0]);
   const auto* rows = reinterpret_cast<const std::int32_t*>(rows_t.data);
   const auto* want = reinterpret_cast<const double*>(oracle.at("oracle").data);
-  // [Agent] The reference of each path is the GPU's own dense kernel in ComfyUI: Sage's Triton kernel (INT8 QK, FP16 P·V)
+  // The reference of each path is the GPU's own dense kernel in ComfyUI: Sage's Triton kernel (INT8 QK, FP16 P·V)
   // for mma_int8_f16, Sage's sm_89 FP8 kernel for mma_fp8 (attn-1's 4090 arm).
   // mma_int8 (u8 x s8 P·V) is another precision class: its bar is comfy-kitchen's INT8 attention, the class's reference.
   const std::string arm = path == attn::Path::mma_fp8 ? "arm_sage_fp8" : path == attn::Path::mma_int8 ? "arm_kitchen_int8" : "arm_sage_lean";
@@ -179,7 +179,7 @@ int check(attn::Path path, const Case& c, const fs::path& oracle_file, const fs:
   CUDA_CHECK(cudaDeviceSynchronize());
   std::vector<std::uint16_t> out(std::size_t(c.rows) * c.heads * attn::head_dim), other(out.size());
   CUDA_CHECK(cudaMemcpy(out.data(), r.out, out.size() * 2, cudaMemcpyDeviceToHost));
-  // [Agent] A row's arithmetic does not depend on the launch shape (same tiles, same order, same per-lane ops), so every
+  // A row's arithmetic does not depend on the launch shape (same tiles, same order, same per-lane ops), so every
   // shape the bench may time must give the picked shape's bits.
   int failed = 0;
   for (attn::Shape s : shapes) {
@@ -265,7 +265,7 @@ void bench(attn::Path path, const gpu::Facts& facts) {
     if (fs::exists(real05)) return tile_from_file("real05_tiled_30310", Safetensors(real05), 30310);
     return synthetic(56, want_rows > 0 ? want_rows : 30310);
   }();
-  // [Agent] H3_HEADS=8 times the first heads only: a profiler replays each launch many times, and a 56-head launch
+  // H3_HEADS=8 times the first heads only: a profiler replays each launch many times, and a 56-head launch
   // instrumented that way outlives the display watchdog.
   if (const char* heads = std::getenv("H3_HEADS")) c.heads = std::min(c.heads, std::atoi(heads));
   Run r = prepare_run(path, c);
@@ -276,8 +276,8 @@ void bench(attn::Path path, const gpu::Facts& facts) {
   CUDA_CHECK(cudaEventCreate(&e));
   const attn::Shape pick = attn::pick_shape(path, {facts.sms, facts.smem_per_sm, facts.l2});
   std::printf("bench %s: rows %d heads %d, picked shape %dx%d\n", c.name.c_str(), c.rows, c.heads, pick.warps, pick.stages);
-  // [Agent] Two repeats, the shapes in a fresh random order each time, so clock drift and heat do not favour one.
-  // [Agent] H3_SHAPE=8x3 times one shape only (a profiler run wants exactly one kind of launch).
+  // Two repeats, the shapes in a fresh random order each time, so clock drift and heat do not favour one.
+  // H3_SHAPE=8x3 times one shape only (a profiler run wants exactly one kind of launch).
   std::vector<attn::Shape> order = shapes;
   if (const char* only = std::getenv("H3_SHAPE")) {
     const attn::Shape one{std::atoi(only), std::atoi(std::strchr(only, 'x') + 1)};
@@ -323,7 +323,7 @@ int main() {
     std::fprintf(stderr, "skipped: %s is missing (attn-1's goldens)\n", goldens.c_str());
     return 77;
   }
-  // [Agent] Every dense path this GPU supports, so one command fills both GPUs' cells.
+  // Every dense path this GPU supports, so one command fills both GPUs' cells.
   int failed = 0;
   for (attn::Path path : {attn::Path::mma_int8_f16, attn::Path::mma_fp8, attn::Path::mma_int8}) {
     if (!gpu::supported(path, facts)) continue;

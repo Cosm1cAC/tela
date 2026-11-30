@@ -50,7 +50,7 @@ struct W4Job {
   int rows, cols;
 };
 
-// [Agent] Pin only when the checkpoint fits within 60% of physical RAM (and leaves >= 2 GiB available), so 16-32 GB
+// Pin only when the checkpoint fits within 60% of physical RAM (and leaves >= 2 GiB available), so 16-32 GB
 // consumer desktops never OOM-kill inside cudaHostRegister; H3_HOST_PIN_LIMIT_MB overrides the ceiling for testing.
 bool should_pin_host(std::size_t bytes) {
   if (const std::string env = os::env_var("H3_HOST_PIN_LIMIT_MB"); !env.empty()) {
@@ -71,15 +71,16 @@ class Placer {
   Placer(std::vector<std::byte*> bases, const Safetensors* checkpoint = nullptr)
       : bases_(std::move(bases)), ends_(bases_.size(), 0), checkpoint_(checkpoint) {}
 
-  std::byte* operator()(int slot, const std::string& name, std::size_t bytes) {
+  std::byte* operator()(int slot, const std::string& name, std::size_t bytes, Dtype dtype) {
     const std::size_t at = round_up(ends_[slot], align);
     ends_[slot] = at + bytes;
     if (!bases_[slot]) return nullptr;
     std::byte* to = bases_[slot] + at;
     if (checkpoint_) {
       const TensorView& tensor = checkpoint_->at(name);
-      if (tensor.bytes != bytes)
-        throw std::runtime_error(name + ": " + std::to_string(tensor.bytes) + " bytes, expected " + std::to_string(bytes));
+      if (tensor.dtype != dtype || tensor.bytes != bytes)
+        throw std::runtime_error(name + ": got " + dtype_name(tensor.dtype) + " (" + std::to_string(tensor.bytes) +
+                                 " bytes), expected " + dtype_name(dtype) + " (" + std::to_string(bytes) + " bytes)");
       jobs_.push_back({to, tensor.data, bytes});
     }
     return to;
@@ -101,12 +102,12 @@ class Placer {
 };
 
 const __nv_bfloat16* bf16s(Placer& at, int slot, const std::string& name, std::size_t count) {
-  return reinterpret_cast<const __nv_bfloat16*>(at(slot, name, count * sizeof(__nv_bfloat16)));
+  return reinterpret_cast<const __nv_bfloat16*>(at(slot, name, count * sizeof(__nv_bfloat16), Dtype::bf16));
 }
 
 linear::Weight bf16_linear(Placer& at, int slot, const std::string& name, int rows, int cols) {
   linear::Weight w{.rows = rows, .cols = cols};
-  w.codes = at(slot, name + ".weight", std::size_t(rows) * cols * sizeof(__nv_bfloat16));
+  w.codes = at(slot, name + ".weight", std::size_t(rows) * cols * sizeof(__nv_bfloat16), Dtype::bf16);
   w.bias = bf16s(at, slot, name + ".bias", rows);
   return w;
 }
@@ -116,7 +117,7 @@ void walk_layer_tail(Placer& at, int slot, const std::string& p, LayerT& l) {
   constexpr int q = q_heads * head_dim, kv = kv_heads * head_dim;
   const std::string a = p + "self_attn.", m = p + "mlp.";
   const auto scales = [&](const std::string& name, int rows) {
-    return reinterpret_cast<float*>(at(slot, name + ".weight_scale", std::size_t(rows) * sizeof(float)));
+    return reinterpret_cast<float*>(at(slot, name + ".weight_scale", std::size_t(rows) * sizeof(float), Dtype::f32));
   };
   l.qkv.scale = scales(a + "q_proj", q);
   scales(a + "k_proj", kv);
@@ -134,7 +135,7 @@ void walk_layer_tail(Placer& at, int slot, const std::string& p, LayerT& l) {
 Layer walk_layer(Placer& at, int slot, const std::string& p) {
   constexpr int q = q_heads * head_dim, kv = kv_heads * head_dim;
   const std::string a = p + "self_attn.", m = p + "mlp.";
-  const auto codes = [&](const std::string& name, int rows, int cols) { return at(slot, name + ".weight", std::size_t(rows) * cols); };
+  const auto codes = [&](const std::string& name, int rows, int cols) { return at(slot, name + ".weight", std::size_t(rows) * cols, Dtype::i8); };
   Layer l;
   l.qkv = {.rows = qkv_rows, .cols = hidden};
   l.gate_up = {.rows = 2 * ffn, .cols = hidden};
@@ -190,8 +191,9 @@ LayerW4 walk_layer_w4(Placer& at, int slot, const std::string& p, std::vector<W4
     auto add = [&](const std::string& name, std::uint8_t* c, std::uint16_t* pr, int rows, int cols) {
       const TensorView& tv = at.checkpoint()->at(name + ".weight");
       const std::size_t expect = std::size_t(rows) * cols;
-      if (tv.bytes != expect)
-        throw std::runtime_error(name + ".weight: " + std::to_string(tv.bytes) + " bytes, expected " + std::to_string(expect));
+      if (tv.dtype != Dtype::i8 || tv.bytes != expect)
+        throw std::runtime_error(name + ".weight: got " + dtype_name(tv.dtype) + " (" + std::to_string(tv.bytes) +
+                                 " bytes), expected I8 (" + std::to_string(expect) + " bytes)");
       w4_jobs->push_back({reinterpret_cast<const std::int8_t*>(tv.data), c, pr, rows, cols});
     };
     add(a + "q_proj", q_c, q_p, q, hidden);
@@ -214,7 +216,7 @@ Merger walk_merger(Placer& at, int slot, const std::string& p, int norm_width) {
           bf16s(at, slot, p + "norm.bias", norm_width)};
 }
 
-// [Agent] INT8 uses 3 vision pieces (max V2 = 462 MiB <= 465 MiB INT8 LM layer). W4 splits vision into 5 balanced
+// INT8 uses 3 vision pieces (max V2 = 462 MiB <= 465 MiB INT8 LM layer). W4 splits vision into 5 balanced
 // pieces (241 / 231 / 231 / 204 / 229 MiB, all <= 262 MiB W4 LM layer) so vision never inflates Ring::slot_bytes.
 int vision_piece_for_block(int block, int v_pieces) {
   if (v_pieces == vision_pieces_w4) {
@@ -369,7 +371,7 @@ bool try_load_w4_cache(const fs::path& path, std::byte* dst, std::size_t total, 
           const std::size_t off = c * chunk;
           const std::size_t len = std::min(chunk, total - off);
           std::memcpy(dst + off, payload + off, len);
-          // [Agent] Evict already-copied cache pages so 16 GB hosts do not accumulate 15 GB of page cache.
+          // Evict already-copied cache pages so 16 GB hosts do not accumulate 15 GB of page cache.
           mapped.advise_dontneed(sizeof(hdr) + off, len);
         }
       });

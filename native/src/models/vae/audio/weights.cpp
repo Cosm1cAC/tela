@@ -68,7 +68,7 @@ class Packer {
     return {weight_transposed(prefix + ".weight", in, out, taps), vector(prefix + ".bias", out), out, in, taps};
   }
 
-  // [Agent] SnakeBeta stores log(alpha) and log(beta); precompute exp(alpha) and 1 / (exp(beta) + 1e-9) at load time
+  // SnakeBeta stores log(alpha) and log(beta); precompute exp(alpha) and 1 / (exp(beta) + 1e-9) at load time
   // so every Activation1d call avoids two expf() evaluations per channel.
   AntiAliasAct anti_alias_act(const std::string& prefix, int ch) {
     AntiAliasAct a;

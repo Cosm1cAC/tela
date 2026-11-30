@@ -32,7 +32,7 @@ using check::require;
 using linear::Format;
 using oracle::Buffer;
 
-const std::filesystem::path loras = "/media/zuppif/Cancro/ComfyUI/models/loras";
+const std::filesystem::path loras = check::models_dir() / "loras";
 const std::filesystem::path pika = loras / "pika_h3_flex_ref2va_v1_bf16.safetensors";
 const std::filesystem::path slider = loras / "MMH3-RealismSlider-V1.safetensors";
 constexpr const char* capture = "p01/crush-05mp/weights.safetensors";
@@ -59,7 +59,7 @@ Bytes from_device(const linear::Weight& w, std::size_t code_bytes) {
 
 bool is_equal(const Bytes& a, const Bytes& b) { return a.codes == b.codes && a.scale == b.scale; }
 
-// [Agent] The load's recipe on its own, as package 10's test runs it: stored weight to FP32, fold in flag order, quantize with
+// The load's recipe on its own, as package 10's test runs it: stored weight to FP32, fold in flag order, quantize with
 // the key's seed (the salt draws the same merge again with other rounding noise).
 Bytes recipe(const Safetensors& checkpoint, const lora::Stack& stack, const lora::Linear& linear, Format format, std::uint64_t salt,
              cudaStream_t stream) {
@@ -158,7 +158,7 @@ Cost timed_load(model::Model& model, const std::filesystem::path& file, const lo
   return cost;
 }
 
-// [Agent] Every tensor of the checkpoint but the INT8 quant tags is read by the load, and an FP16 bias grows to FP32: the heap
+// Every tensor of the checkpoint but the INT8 quant tags is read by the load, and an FP16 bias grows to FP32: the heap
 // holds exactly these bytes plus the 256-byte padding of each place, and the card lost exactly the heap's mapped pages.
 void check_memory(const Cost& cost, const Safetensors& checkpoint) {
   std::size_t bytes = 0, tensors = 0;
@@ -294,7 +294,7 @@ int main() {
     const lora::Stack none = lora::open(std::vector<lora::File>{}, linears);
     const lora::Stack chain = lora::open(std::vector<lora::File>{{pika, 1.f}, {slider, 1.5f}}, linears);
 
-    // [Agent] The first use of a kernel makes the driver load its module, 2 MiB of the card's memory that stay. Two loads,
+    // The first use of a kernel makes the driver load its module, 2 MiB of the card's memory that stay. Two loads,
     // plain then folded, are only timed and use every kernel; the memory equality is read on the loads after them.
     for (const lora::Stack* stack : {&none, &chain}) std::printf("%s, first load: %.1f s\n", stack == &none ? "no LoRA" : render_set, timed_load(model, file, *stack, stream).seconds);
     const Cost plain = timed_load(model, file, none, stream);

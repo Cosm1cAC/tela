@@ -48,7 +48,7 @@ struct Operands<Format::fp16, false> {
   using Math = cutlass::arch::OpMultiplyAdd;
 };
 
-// [Agent] Full-rate FP16-accum MMA (mma.f16.f16.f16.f16 -> 2x Tensor Core throughput on GeForce sm_86/sm_89) for Path::fast.
+// Full-rate FP16-accum MMA (mma.f16.f16.f16.f16 -> 2x Tensor Core throughput on GeForce sm_86/sm_89) for Path::fast.
 template <>
 struct Operands<Format::fp16, true> {
   using Element = cutlass::half_t;
@@ -97,7 +97,7 @@ struct Tile {
   static_assert(Kernel::WarpCount::kK == 1, "the epilogue reads one K partition per accumulator");
 };
 
-// [Agent] CUTLASS's own epilogue takes one bias vector and cannot apply per-item x_scale + per-channel w_scale.
+// CUTLASS's own epilogue takes one bias vector and cannot apply per-item x_scale + per-channel w_scale.
 // Direct per-lane stores from MMA accumulators write only 16 bytes per row per transaction (half-coalesced), which
 // bottlenecks 1x1x1 and INT8 layers. After __syncthreads() the mainloop's shared memory is free, so each warp stages
 // one 16 x warp_n FP32 slice there (padded by +4 floats per row to avoid bank conflicts), then all 32 lanes read the
@@ -162,7 +162,7 @@ __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::
   const int global_col = warp_col0 + local_c;
   const bool col_valid = global_col < epilogue.k;
 
-  // [Agent] When EmitMoments is enabled, accumulate FP32 (sum, sum_sq) per lane over all rows in a frame, warp-reduce
+  // When EmitMoments is enabled, accumulate FP32 (sum, sum_sq) per lane over all rows in a frame, warp-reduce
   // across lanes sharing the same output group, and emit one FP32 atomicAdd per group per warp (zero FP64 throughput hit).
   int cur_frame = -1;
   float sum0 = 0.f, sq0 = 0.f, sum1 = 0.f, sq1 = 0.f;
@@ -348,7 +348,7 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
   CUDA_CHECK(cudaGetLastError());
 }
 
-// [Agent] Runtime tile selection from (M, k, c, taps, stride_hw) and SM count (no architecture #if).
+// Runtime tile selection from (M, k, c, taps, stride_hw) and SM count (no architecture #if).
 template <Format format, bool Fp16Acc = false>
 void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
               float* out_moments, int out_groups, cudaStream_t stream) {
@@ -450,7 +450,7 @@ __global__ void prepare_weight_kernel(const __half* w, const __half* bias, int c
   }
 }
 
-// [Agent] ConvRot weight preparation: applies normalized block Walsh-Hadamard (block_c = min(c, 256)) along input
+// ConvRot weight preparation: applies normalized block Walsh-Hadamard (block_c = min(c, 256)) along input
 // channels per spatial-temporal tap before per-output-channel INT8 quantization, matching prepare.cu for C <= 1024.
 __global__ void prepare_weight_rot_kernel(const __half* w, const __half* bias, int c, int t_all, int t_begin, Weight out) {
   __shared__ float buf[256];

@@ -1,3 +1,4 @@
+#include "check.h"
 // vae::fit_guide and fit_sheet give the reference's bytes: crush's first 8 guide frames through ImageScale "area" and the
 // H3 node's Lanczos, and the sheet through the Lanczos, made by the reference's own code (native/tools/capture/vae_fit_golden.py, branch
 // r3vae) into $H3_DATA/r3vae/fit.
@@ -14,8 +15,8 @@
 namespace {
 
 std::filesystem::path data() {
-  const char* root = std::getenv("H3_DATA");
-  return std::filesystem::path(root ? root : "/media/zuppif/Cancro/h3-engine-data") / "r3vae" / "fit";
+  const std::filesystem::path root = check::data_root();
+  return root.empty() ? std::filesystem::path{} : (root / "r3vae" / "fit");
 }
 
 std::vector<std::uint8_t> load(const std::string& name) {

@@ -9,7 +9,6 @@
 #include "serve.h"
 
 #include <cuda_fp16.h>
-#include <unistd.h>
 
 #include <filesystem>
 #include <fstream>
@@ -57,7 +56,7 @@ int main() {
     }
 
     // 3. Auto-discovery priority: Ostris > Official MiniMax > empty fallback
-    const fs::path base = fs::temp_directory_path() / ("h3_test_img_vae_" + std::to_string(::getpid()));
+    const fs::path base = fs::temp_directory_path() / ("h3_test_img_vae_" + std::to_string(os::process_id()));
     struct Guard {
       fs::path p;
       ~Guard() {
@@ -93,9 +92,8 @@ int main() {
     }
 
     // 5. Real safetensors metadata inspection (header-only)
-    const fs::path models_env = os::env_var("H3_MODELS");
-    const fs::path default_models = models_env.empty() ? fs::path("/media/zuppif/Cancro/ComfyUI/models") : models_env;
-    const fs::path real_official = default_models / "vae" / engine::minimax_image_vae_file;
+    const fs::path default_models = check::models_dir();
+    const fs::path real_official = default_models.empty() ? fs::path{} : (default_models / "vae" / engine::minimax_image_vae_file);
     if (fs::is_regular_file(real_official)) {
       require(vae::ImageDecoder::is_image_vae_file(real_official),
               "real minimax_h3_image_vae_fp16.safetensors must match is_image_vae_file");

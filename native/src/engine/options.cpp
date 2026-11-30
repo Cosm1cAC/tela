@@ -71,6 +71,7 @@ float parse_drop(std::string_view key, std::string_view value, std::string_view 
 struct ParseState {
   bool has_loras = false;
   bool has_ref_lora = false;
+  bool has_knots = false;
 };
 
 void clear_default_ref_lora(Options& options, const ParseState& state) {
@@ -126,10 +127,11 @@ std::vector<float> parse_knots(std::string_view key, std::string_view value) {
   return out;
 }
 
-void apply_sampler(Options& options, std::string_view key, std::string_view value) {
+void apply_sampler(Options& options, std::string_view key, std::string_view value, const ParseState& state) {
   const std::string low = lower(value);
   for (const auto& [name, val] : model::sampler_names) {
     if (low == name) {
+      if (val != options.pack.sampler && !state.has_knots) options.pack.knots.clear();
       options.pack.sampler = val;
       options.sampler_name = low;
       return;
@@ -143,6 +145,7 @@ void apply_pair(Options& options, std::string_view pair, ParseState& state);
 void read_preset(Options& options, std::string_view value, ParseState& state) {
   std::ifstream file{std::string(value)};
   if (!file) fail("preset", value, "cannot read the file");
+  const bool saved_has_knots = state.has_knots;
   std::string text;
   for (int line = 1; std::getline(file, text); ++line) {
     const std::string_view pair = trim(text);
@@ -154,6 +157,7 @@ void read_preset(Options& options, std::string_view value, ParseState& state) {
       throw std::runtime_error(std::string(value) + ":" + std::to_string(line) + ": " + error.what());
     }
   }
+  state.has_knots = saved_has_knots;
 }
 
 // Unified precision selector: repeatable quant=<part>=<type> (case-insensitive).
@@ -173,8 +177,7 @@ void apply_quant(Options& options, std::string_view value) {
     if (type == "f16") options.overrides.dense = attn::Path::mma_int8_f16;
     else if (type == "fp8") options.overrides.dense = attn::Path::mma_fp8;
     else if (type == "int8") options.overrides.dense = attn::Path::mma_int8;
-    else if (type == "bf16") fail("quant", value, "dense=bf16 is not implemented (available: f16, fp8, int8)");
-    else fail("quant", value, "dense must be one of bf16 f16 fp8 int8");
+    else fail("quant", value, "dense must be one of f16 fp8 int8");
   } else if (part == "sparse") {
     if (type == "int8") options.overrides.sparse = attn::Path::mma_int8;
     else if (type == "fp8") options.overrides.sparse = attn::Path::mma_fp8;
@@ -184,7 +187,6 @@ void apply_quant(Options& options, std::string_view value) {
     else fail("quant", value, "vae-enc must be one of int8 fp16");
   } else if (part == "vae-dec" || part == "vae_dec") {
     if (type == "int4" || type == "int8") { options.video_vae_decode = vae_int8_file; options.is_vae_decode_int4 = (type == "int4"); }
-    else if (type == "fp16") fail("quant", value, "vae-dec=fp16 is not implemented (available: int4, int8)");
     else fail("quant", value, "vae-dec must be one of int4 int8");
   } else if (part == "text") {
     if (type == "int8" || type == "int4") options.is_text_int4 = (type == "int4");
@@ -328,20 +330,24 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
   else if (key == "dense" || key == "sparse") {
     (key == "dense" ? options.overrides.dense : options.overrides.sparse) = named(key, value, attn::path_names);
   } else if (key == "residency") options.overrides.residency = named(key, value, gpu::residency_names);
-  else if (key == "sampler") apply_sampler(options, key, value);
+  else if (key == "sampler") apply_sampler(options, key, value, state);
   else if (key == "steps") {
     options.steps = number<int>(key, value, value);
     if (options.steps < 1) fail(key, value, "must be 1 or more");
     options.pack.knots.clear();
+    state.has_knots = false;
   } else if (key == "knots") {
     options.pack.knots = parse_knots(key, value);
     options.steps = 0;
-  }
-  else if (key == "shift") {
+    state.has_knots = true;
+  } else if (key == "shift") {
     const std::vector<std::string_view> parts = split(value, '/');
     if (parts.size() != 2) fail(key, value, "wanted video/audio");
-    options.pack.shift_video = positive(key, value, parts[0]);
-    options.pack.shift_audio = positive(key, value, parts[1]);
+    const float sv = positive(key, value, parts[0]), sa = positive(key, value, parts[1]);
+    if ((sv != options.pack.shift_video || sa != options.pack.shift_audio) && !state.has_knots)
+      options.pack.knots.clear();
+    options.pack.shift_video = sv;
+    options.pack.shift_audio = sa;
   } else if (key == "megapixels") options.pack.megapixels = positive<double>(key, value, value);
   else if (key == "guide_megapixels" || key == "guide-megapixels") options.pack.guide_megapixels = positive<double>(key, value, value);
   else if (key == "sheet_megapixels" || key == "sheet-megapixels") options.pack.sheet_megapixels = positive<double>(key, value, value);
@@ -407,7 +413,7 @@ std::filesystem::path find_default_checkpoint(const std::filesystem::path& model
     const std::string name = lower(entry.path().filename().string());
     if (!name.ends_with(".safetensors")) continue;
     if (name.find("minimax") == std::string::npos || name.find("h3") == std::string::npos) continue;
-    if (name.find("w4a4") != std::string::npos) w4a4.push_back(entry.path());
+    if (name.find("w4a4") != std::string::npos || name.find("int4") != std::string::npos) w4a4.push_back(entry.path());
     else others.push_back(entry.path());
   }
   std::sort(w4a4.begin(), w4a4.end());

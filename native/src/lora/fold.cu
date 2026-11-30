@@ -18,7 +18,7 @@ constexpr int threads = lanes * lanes;
 
 __device__ float round_bf16(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
-// [Agent] One LoRA on the weight, as ComfyUI's lowvram patch does it in BF16, for INT8 and BF16 weights alike (the BF16
+// One LoRA on the weight, as ComfyUI's lowvram patch does it in BF16, for INT8 and BF16 weights alike (the BF16
 // refiner weights too: their goldens are bit-equal this way and not when the patch runs in FP32). The weight is rounded to
 // BF16 (it already is after an earlier patch), the product B.A is summed in FP32 and rounded to BF16 (what torch.mm returns),
 // scaled and rounded again, and added to the weight with a last rounding. The product is a small tiled matrix multiply
@@ -75,7 +75,7 @@ void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaSt
 }
 
 std::uint32_t seed_of(std::string_view key) {
-  // [Agent] CRC-32 as comfy.utils.string_to_seed writes it out bit by bit: reflected polynomial 0xEDB88320, start and end
+  // CRC-32 as comfy.utils.string_to_seed writes it out bit by bit: reflected polynomial 0xEDB88320, start and end
   // with all ones. The table-free loop is plenty for a few hundred short keys.
   std::uint32_t crc = 0xFFFFFFFFu;
   for (const char byte : key) {

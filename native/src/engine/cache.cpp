@@ -53,7 +53,7 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
     if (!pics[i].rgb || pics[i].width <= 0 || pics[i].height <= 0)
       throw std::runtime_error("cache: every input sheet needs RGB pixels and positive size");
 
-  // [Agent] When is_bypass (--encode-cache off), skip constructing 200+ MB byte keys altogether (saves ~380 ms on 3s
+  // When is_bypass (--encode-cache off), skip constructing 200+ MB byte keys altogether (saves ~380 ms on 3s
   // clips and ~1.3 s on 10s clips). When caching is active, share sheet/guide key buffers with PromptKey via shared_ptr
   // so prompt never duplicates the guide RGB bytes a second time.
   std::array<bool, piece_count> cached{};
@@ -105,7 +105,7 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
   std::string line;
   bool is_hit = true;
 
-  // [Agent] On GPUs with ample VRAM headroom (>= 7.5 GiB free, >= 18 GiB budget), overlap Qwen3-VL prompt encode
+  // On GPUs with ample VRAM headroom (>= 7.5 GiB free, >= 18 GiB budget), overlap Qwen3-VL prompt encode
   // on its dedicated non-blocking CUDA stream concurrently with Video/Audio VAE encode on the main stream so VAE
   // kernels fill Qwen3-VL's H2D weight-streaming idle bubbles. Only enabled when encoders_.prepare is bound (real
   // GPU codecs, never CPU mock unit tests).

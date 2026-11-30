@@ -43,7 +43,7 @@ cublasLtHandle_t blas_handle() {
   return shared.value;
 }
 
-// [Agent] cuBLASLt is column-major, so row-major y [m, n] = x [m, k] * W^T [k, n] computes column-major
+// cuBLASLt is column-major, so row-major y [m, n] = x [m, k] * W^T [k, n] computes column-major
 // y^T [n, m] = W^T_col [n, k] * x^T [k, m] with TRANSA = OP_T (row-major W [n, k] reads as column-major [k, n]).
 void dense_gemm(const DenseGemm& g, cudaStream_t stream) {
   if (g.m == 0 || g.n == 0 || g.k == 0) return;

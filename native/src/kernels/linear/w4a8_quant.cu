@@ -40,7 +40,7 @@ __device__ __forceinline__ uint2 quantize_group_s8_pack(const float (&v)[8], __h
   scale_out = s_h;
   const float inv_s = 1.f / __half2float(s_h);
 
-  // [Agent] Bit-exact CVT-free IEEE-754 round-to-nearest-even via 1.5 * 2^23 (0x4B400000): low 8 bits of
+  // Bit-exact CVT-free IEEE-754 round-to-nearest-even via 1.5 * 2^23 (0x4B400000): low 8 bits of
   // float(x + 12582912.0f) equal two's-complement s8(rint(x)) for x in [-127, 127], avoiding XU F2I stalls.
   std::uint32_t lo = 0, hi = 0;
 #pragma unroll
@@ -55,7 +55,7 @@ __device__ __forceinline__ uint2 quantize_group_s8_pack(const float (&v)[8], __h
   return make_uint2(lo, hi);
 }
 
-// [Agent] Fused 16-row g=256 (H_256 full-warp) + per-group INT8 + r=32 lora_down + single-CTA AdaLN/residual prepass.
+// Fused 16-row g=256 (H_256 full-warp) + per-group INT8 + r=32 lora_down + single-CTA AdaLN/residual prepass.
 // Matches int4::fused_q256_lora_down_r32_kernel (24.6 KB SMEM, 4 CTAs/SM, 0 spills on sm_86/sm_89), storing 8B/lane
 // coalesced int8 codes so the W4A8 GEMM reads s8 activations with zero extra cuBLASLt lora_down launch.
 template <bool HasNorm, bool HasResidual>

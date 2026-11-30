@@ -28,7 +28,7 @@ T* device(std::size_t count) {
   return p;
 }
 
-// [Agent] Activations shaped like the DiT: each row has its own size and every 97th channel is 15x larger, so the per-row
+// Activations shaped like the DiT: each row has its own size and every 97th channel is 15x larger, so the per-row
 // peak and the rotation see outliers as in the real tensors. Counter-based, so every build sees the same values.
 __device__ float uniform(std::uint64_t i) {
   i = (i ^ (i >> 33)) * 0xff51afd7ed558ccdull;
@@ -93,7 +93,7 @@ std::vector<double> sample_ms(Call&& call, double seconds) {
   }
   CUDA_CHECK(cudaEventDestroy(begin));
   CUDA_CHECK(cudaEventDestroy(end));
-  // [Agent] Keep the second half: the 3090 is power-bound and the first milliseconds run at boost clock.
+  // Keep the second half: the 3090 is power-bound and the first milliseconds run at boost clock.
   return std::vector<double>(samples.begin() + samples.size() / 2, samples.end());
 }
 

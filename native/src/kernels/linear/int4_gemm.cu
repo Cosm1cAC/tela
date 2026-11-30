@@ -12,7 +12,7 @@ namespace {
 
 using namespace detail;
 
-// [Agent] Each StageBuf is 17,408 B (>= 16,384 B for T[128,64] BF16); total SMEM is 34,816 B -> 2 CTAs/SM.
+// Each StageBuf is 17,408 B (>= 16,384 B for T[128,64] BF16); total SMEM is 34,816 B -> 2 CTAs/SM.
 struct StageBuf {
   alignas(128) std::uint8_t A[kBM * (kBK / 2)];  // 8,192 B
   alignas(128) std::uint8_t B[kBN * (kBK / 2)];  // 8,192 B
@@ -30,7 +30,7 @@ struct SmemSvd {
 };
 
 struct SmemEpilogue {
-  // [Agent] +8 BF16 row padding eliminates 4-way SMEM bank conflicts on both m16n8 bf162 stores and uint4 loads.
+  // +8 BF16 row padding eliminates 4-way SMEM bank conflicts on both m16n8 bf162 stores and uint4 loads.
   alignas(128) __nv_bfloat16 plain[kBM * (kBN + 8)];  // 34,816 B
 };
 
@@ -153,7 +153,7 @@ __global__ void __launch_bounds__(kThreads, 2)
     for (int ni = 0; ni < 8; ++ni)
       acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
 
-  // [Agent] Single-barrier double-buffered pipeline: prologue fills stage 0, each K-tile prefetches kt+1, computes kt,
+  // Single-barrier double-buffered pipeline: prologue fills stage 0, each K-tile prefetches kt+1, computes kt,
   // then waits and syncs once per K-tile.
   if (num_k_tiles > 0) {
     issue_stage(0, 0);
@@ -280,7 +280,7 @@ __global__ void __launch_bounds__(kThreads, 2)
     __syncthreads();
   }
 
-  // [Agent] Unified SVD loop keeps SASS under the 32 KB L1 I-cache budget (avoids unrolled HMMA codegen bloat).
+  // Unified SVD loop keeps SASS under the 32 KB L1 I-cache budget (avoids unrolled HMMA codegen bloat).
   if (rank > 0 && lora_t != nullptr && lora_up != nullptr) {
     std::uint8_t* sT_ptr = reinterpret_cast<std::uint8_t*>(sm.svd.T);
     std::uint8_t* sL_ptr = reinterpret_cast<std::uint8_t*>(sm.svd.Lup);
@@ -343,7 +343,7 @@ __global__ void __launch_bounds__(kThreads, 2)
     }
   }
 
-  // [Agent] launch_gemm guarantees N % 8 == 0 (N % 16 == 0 for DualSwiGLU), so every valid row segment is 16-byte
+  // launch_gemm guarantees N % 8 == 0 (N % 16 == 0 for DualSwiGLU), so every valid row segment is 16-byte
   // uint4 aligned; omitting scalar tails keeps SASS inside the 32 KB L1 I-cache.
   if constexpr (Epilogue == EpilogueKind::DualSwiGLU) {
     constexpr int kLD = 72;
@@ -423,11 +423,18 @@ __global__ void __launch_bounds__(kThreads, 2)
 }
 
 
-// [Agent] Group-256 W4A4 GEMM: BM=256, BN=128, BK=256, 8 warps (4x2 -> WM=64, WN=64), 2 stages = 99,840 B SMEM
+// Group-256 W4A4 GEMM: BM=256, BN=128, BK=256, 8 warps (4x2 -> WM=64, WN=64), 2 stages = 99,840 B SMEM
 // (<= 101,376 B on sm_86/sm_89). Accumulates 4x mma.m16n8k64 per group-256 scale (#pragma unroll 1 on ks=0..3 keeps
 // live registers <= 255 with 0 spills on both sm_86 and sm_89) while cutting L2 traffic by 25% and halving barriers.
 __device__ __forceinline__ __half2 i32x2_to_h2(std::int32_t a, std::int32_t b) {
   return __halves2half2(__int2half_rn(a), __int2half_rn(b));
+}
+
+// 64-bit row*stride+col without hoisting 64-bit strides across the 255-reg IMMA K-loop (0 spills on sm_86/sm_89).
+__device__ __forceinline__ std::size_t wide_offset(int row, int stride, std::size_t col) {
+  std::size_t out;
+  asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(out) : "r"(static_cast<std::uint32_t>(row)), "r"(static_cast<std::uint32_t>(stride)), "l"(col));
+  return out;
 }
 
 constexpr int kBM256 = 256;
@@ -457,7 +464,7 @@ union SmemUnion256 {
 constexpr std::size_t kSmemBytes256 = sizeof(SmemUnion256);
 static_assert(kSmemBytes256 == 99840 && kSmemBytes256 <= 101376);
 
-// [Agent] Pack g=256 kernel parameters into a constant-memory struct so epilogue pointers (lora_t, lora_up, bias, y,
+// Pack g=256 kernel parameters into a constant-memory struct so epilogue pointers (lora_t, lora_up, bias, y,
 // gate) consume zero live registers during the INT4 K-loop, allowing full fa[4][4][4] + fb[4][4] + __half2 acc_h2[4][8][2]
 // in <= 255 regs with 0 spills on both sm_86 and sm_89 (lifting 4090 QKV to ~1,000 TOPS / 69% IMMA).
 struct Gemm256Args {
@@ -514,36 +521,35 @@ __global__ void __launch_bounds__(256, 1)
   };
 
   auto issue_stage = [&](int kt, int st) {
-    const std::uint32_t k_byte_off = static_cast<std::uint32_t>(kt * 128);
+    const std::size_t k_byte_off = std::size_t(kt) * 128;
     StageBuf256& buf = sm.st[st];
     const int r0 = tid >> 3, c = tid & 7;
+    const std::size_t col_off = k_byte_off + std::size_t(c * 16);
 #pragma unroll 1
     for (int it = 0; it < 8; ++it) {
       const int r = r0 + it * 32;
       const int g_row = bm + r;
-      const std::uint32_t off = static_cast<std::uint32_t>(min(g_row, a.M - 1)) * static_cast<std::uint32_t>(k_bytes) + k_byte_off + static_cast<std::uint32_t>(c * 16);
-      cp_async_cg_16(buf.A + swizzle128_offset(r, c), a.q_x + off, g_row < a.M);
+      cp_async_cg_16(buf.A + swizzle128_offset(r, c), a.q_x + wide_offset(min(g_row, a.M - 1), k_bytes, col_off), g_row < a.M);
     }
 #pragma unroll 1
     for (int it = 0; it < 4; ++it) {
       const int r = r0 + it * 32;
       const int g_row = global_n_row(r);
-      const std::uint32_t off = static_cast<std::uint32_t>(min(g_row, a.N - 1)) * static_cast<std::uint32_t>(k_bytes) + k_byte_off + static_cast<std::uint32_t>(c * 16);
-      cp_async_cg_16(buf.B + swizzle128_offset(r, c), a.q_w + off, valid_n_row(r));
+      cp_async_cg_16(buf.B + swizzle128_offset(r, c), a.q_w + wide_offset(min(g_row, a.N - 1), k_bytes, col_off), valid_n_row(r));
     }
     if (tid < 32) {
       const int r = tid * 8, m_row = bm + r;
       const bool pred = (m_row < a.M);
-      cp_async_cg_16(&buf.sA[r], a.s_x + static_cast<std::uint32_t>(kt * a.s_x_stride + (pred ? m_row : 0)), pred);
+      cp_async_cg_16(&buf.sA[r], a.s_x + wide_offset(kt, a.s_x_stride, std::size_t(pred ? m_row : 0)), pred);
     } else if (tid < 48) {
       const int r = (tid - 32) * 8, n_row = global_n_row(r);
       const bool pred = valid_n_row(r);
-      cp_async_cg_16(&buf.sB[r], a.w_scale + static_cast<std::uint32_t>(kt * a.N + (pred ? n_row : 0)), pred);
+      cp_async_cg_16(&buf.sB[r], a.w_scale + wide_offset(kt, a.N, std::size_t(pred ? n_row : 0)), pred);
     }
     cp_async_commit();
   };
 
-  // [Agent] 1/64-scaled __half2 accumulator (64 regs vs 128 for FP32, range +/-4.2e6): caches full fa[4][4][4] (64 regs)
+  // 1/64-scaled __half2 accumulator (64 regs vs 128 for FP32, range +/-4.2e6): caches full fa[4][4][4] (64 regs)
   // across all 4 ni2 tiles and full fb[4][4] (16 regs) across all 4 mi tiles with 0 spills on sm_86 and sm_89.
   __half2 acc_h2[4][8][2];
   const __half2 h2_zero = __floats2half2_rn(0.f, 0.f);
@@ -582,7 +588,7 @@ __global__ void __launch_bounds__(256, 1)
       else
         b_base = wn * 64 + ni2 * 16;
       int br = b_base + (lane & 7) + ((lane & 16) >> 1);
-      // [Agent] Zero-instruction dependency prevents ptxas from hoisting all 4 ni2 fb[4][4] sets simultaneously (0 spills).
+      // Zero-instruction dependency prevents ptxas from hoisting all 4 ni2 fb[4][4] sets simultaneously (0 spills).
       if (ni2 > 0) {
         std::uint32_t dep;
         memcpy(&dep, &acc_h2[3][ni2 * 2 - 1][1], sizeof(dep));

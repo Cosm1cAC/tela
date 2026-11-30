@@ -48,7 +48,7 @@ void require_pattern(const Buffer& buffer, const std::string& when) {
     if (host[i] != std::uint32_t(i) * 2654435761u + buffer.seed) throw std::runtime_error("pattern changed " + when + " at word " + std::to_string(i));
 }
 
-// [Agent] Dirties the pages a heap just gave back: take everything free, fill it with 0xFF, release it. If restore only
+// Dirties the pages a heap just gave back: take everything free, fill it with 0xFF, release it. If restore only
 // looked right because the old pages were still holding the data, the next check fails.
 void dirty_free_pages() {
   void* memory = nullptr;

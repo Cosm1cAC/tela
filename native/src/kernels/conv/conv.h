@@ -58,7 +58,7 @@ std::size_t prepared_bytes(Format format, Shape x, Pad pad, int channels);
 Input prepare(Path path, Format format, const __half* x, Shape shape, const float* stats, const __half* gamma,
               const __half* beta, int groups, Pad pad, int channels, void* memory, cudaStream_t stream);
 
-// [Agent] Fused GroupNorm moments emitted by convolve() into FP32 [frames, groups, 2] = (sum, sum_sq), finalized into
+// Fused GroupNorm moments emitted by convolve() into FP32 [frames, groups, 2] = (sum, sum_sq), finalized into
 // the same FP32 [frames, groups, 2] = (mean, rstd) buffer that prepare() consumes, eliminating the standalone stats pass.
 std::size_t moments_bytes(int frames, int groups);
 void finalize_moments(const float* moments, int frames, int groups, int count_per_group, float eps, float* out,

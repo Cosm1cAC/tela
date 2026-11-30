@@ -36,11 +36,11 @@ constexpr int k_frame_overlap = 5;                                // 2 * 4 - 3
 constexpr int k_chunk_dec = k_tokens_chunk_size * k_vae_ratio_t;  // 20
 constexpr int k_ring_slots = 2, k_max_tile_batch = 24, k_ff_tile_slice = 24;
 constexpr int k_w4_group = 128, k_w4_out_group = 64;
-// [Agent] TileShare (arXiv:2610.32233): layers 0..5 run per-tile; layers 6..35 share unique spatial tokens with
+// TileShare (arXiv:2610.32233): layers 0..5 run per-tile; layers 6..35 share unique spatial tokens with
 // full-tile K/V and Voronoi-owned Q so attention writes directly into compact shared INT4 buffers with 0 seam drift.
 constexpr int k_tileshare_start = 6;
 
-// [Agent] On large-L2 GPUs (>= 32 MiB, e.g. RTX 4090 72 MiB L2), batching quantized decoder attention in 4-tile slices
+// On large-L2 GPUs (>= 32 MiB, e.g. RTX 4090 72 MiB L2), batching quantized decoder attention in 4-tile slices
 // keeps the ~45 MiB prepare_qkv -> attend workspace hot in L2 and cuts peak 24 GB scratch by ~215 MiB (bit-exact).
 int attn_micro_batch(int b_max) {
   int dev = 0, l2 = 0;
@@ -321,7 +321,7 @@ DecodeScratch carve_decode(Bump& b, const DecodePlan& p, std::size_t static_byte
     s.dev_tile_yx = b.alloc<int>(std::size_t(p.total_tiles) * 2);
     s.dev_mean = b.alloc<float>(k_latent_channels);
     s.dev_std = b.alloc<float>(k_latent_channels);
-    // [Agent] Hold only the active temporal chunk's latent slice (<= T_chunk frames) so GPU VRAM stays O(1) for 60s+ clips.
+    // Hold only the active temporal chunk's latent slice (<= T_chunk frames) so GPU VRAM stays O(1) for 60s+ clips.
     s.dev_latent = b.alloc<float>(std::size_t(k_latent_channels) * p.T_chunk * p.h_lat * p.w_lat);
   }
   s.dev_z = b.alloc<float>(std::size_t(p.B_max) * k_latent_channels * p.T_chunk * p.th_lat * p.tw_lat);
@@ -332,7 +332,7 @@ DecodeScratch carve_decode(Bump& b, const DecodePlan& p, std::size_t static_byte
     s.dev_ts_covers = b.alloc<TileCover>(std::size_t(p.total_tiles) * p.th_lat * p.tw_lat);
     s.dev_ts_owned_counts = b.alloc<int>(std::size_t(p.total_tiles));
     s.dev_ts_owned_lyx = b.alloc<std::int16_t>(std::size_t(p.total_tiles) * p.th_lat * p.tw_lat);
-    // [Agent] TileShare keeps unique shared activations alive across both the ViT pass (p1) and final proj_out/unpatchify (p2),
+    // TileShare keeps unique shared activations alive across both the ViT pass (p1) and final proj_out/unpatchify (p2),
     // eliminating dev_tiles_px and pixel-space blend strips. In micro-batched low-VRAM mode, buf_x (layers 0..k-1) aliases
     // buf_attn_shared (layers k..35) since their lifetimes are strictly disjoint.
     s.buf_x_shared = b.alloc<__half>(std::size_t(p.n_shared) * k_dec_dim);
@@ -347,7 +347,7 @@ DecodeScratch carve_decode(Bump& b, const DecodePlan& p, std::size_t static_byte
     std::size_t qkv_b = std::size_t(max_rows) * k_dec_qkv_dim * sizeof(__nv_bfloat16);
     const std::size_t qkv_tile_b = round_up(std::size_t(p.total_rows) * k_dec_qkv_dim * sizeof(__nv_bfloat16), std::size_t(256));
     if (micro_batch) {
-      // [Agent] Exact FP32 accumulator for micro-batched layer k-1 -> k transition lives at the unused tail of buf_qkv
+      // Exact FP32 accumulator for micro-batched layer k-1 -> k transition lives at the unused tail of buf_qkv
       // (layers 0..k-1 only touch [0, qkv_tile_b)), giving 100% bit-exact 1 GiB vs 24 GB parity at 0 extra VRAM.
       qkv_b = std::max(qkv_b, qkv_tile_b + std::size_t(p.n_shared) * k_dec_dim * sizeof(float));
     }
@@ -376,7 +376,7 @@ DecodeScratch carve_decode(Bump& b, const DecodePlan& p, std::size_t static_byte
   if (!p.single_tile)
     s.dev_tiles_px = b.alloc<__half>(std::size_t(p.total_tiles) * p.kept_max * k_rgb_channels * p.th * p.tw);
 
-  // [Agent] Fork both phase-1 (ViT batch) and phase-2 (tile stitch/finalize) from the same base offset so they overlap
+  // Fork both phase-1 (ViT batch) and phase-2 (tile stitch/finalize) from the same base offset so they overlap
   // in scratch; their GPU lifetimes are strictly serialized on `stream`. Size each buffer to the active precision only.
   Bump p1 = b.fork();
   s.buf_x = p1.alloc<__half>(std::size_t(p.total_rows) * k_dec_dim);
@@ -427,7 +427,7 @@ struct DecodeChoice {
   std::size_t bytes = 0;
 };
 
-// [Agent] Select the fastest (resident/ring, tile micro-batch B, FFN slice) configuration fitting within `limit`
+// Select the fastest (resident/ring, tile micro-batch B, FFN slice) configuration fitting within `limit`
 // (0 = unlimited 24 GB fast path). Resident weights are preferred while B >= 4; tighter budgets drop to 2-slot Ring.
 DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t static_bytes, std::size_t slot_bytes,
                                   bool is_int4, std::size_t limit, bool need_f32) {
@@ -448,7 +448,7 @@ DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t stati
 
   DecodeChoice choice{};
   if (want_ts && full.tileshare) {
-    // [Agent] Prefer TileShare across all budgets down to ~750 MiB (including 1 GiB low-VRAM) so default and 1 GiB
+    // Prefer TileShare across all budgets down to ~750 MiB (including 1 GiB low-VRAM) so default and 1 GiB
     // execute the exact same TileShare math; only ultra-tight budgets (<750 MiB, e.g. 600 MiB) fall back to standard B=1.
     const std::size_t ts_cap = (limit <= (std::size_t(1024) << 20)) ? std::min(limit, std::size_t(800) << 20) : limit;
     auto try_ts = [&](bool resident, int b_lim, int ff_lim, int proj_t) -> bool {
@@ -491,29 +491,54 @@ void proj_out(const __half* x, const __half* w, int m, float* y, void* ws, cudaS
                       .workspace = ws, .workspace_bytes = k_blas_ws_bytes}, stream);
 }
 
-void blend_tiles_inplace(const DecodePlan& p, const DecodeScratch& ws, int kept_count, cudaStream_t stream) {
-  const int FC = kept_count * k_rgb_channels;
-  const std::size_t tile_px_elems = std::size_t(FC) * p.th * p.tw;
-  __half *strip = ws.dev_strip_a, *new_strip = ws.dev_strip_b;
-  int out_y = 0;
-  for (int i = 0; i < p.ny; ++i) {
-    const int oy_prev = i > 0 ? p.ty.overlap[i - 1] : 0, oy_next = i < p.ny - 1 ? p.ty.overlap[i] : 0;
-    const int keep_h = p.th - oy_next;
-    int out_x = 0;
-    for (int j = 0; j < p.nx; ++j) {
-      const int ox_prev = j > 0 ? p.tx.overlap[j - 1] : 0, ox_next = j < p.nx - 1 ? p.tx.overlap[j] : 0;
-      const int keep_w = p.tw - ox_next;
-      __half* tile = ws.dev_tiles_px + std::size_t(i * p.nx + j) * tile_px_elems;
-      if (i > 0) launch_blend_strip_y(strip, tile, FC, p.th, p.tw, oy_prev, p.W, p.tx.start[j], stream);
-      if (j > 0) launch_blend_left_x(ws.dev_left, tile, FC, p.th, p.tw, ox_prev, stream);
-      if (j < p.nx - 1) launch_copy_rect(tile, p.th, p.tw, 0, keep_w, ws.dev_left, p.th, ox_next, 0, 0, FC, p.th, ox_next, stream);
-      if (i < p.ny - 1) launch_copy_rect(tile, p.th, p.tw, keep_h, 0, new_strip, oy_next, p.W, 0, out_x, FC, oy_next, keep_w, stream);
-      launch_copy_rect(tile, p.th, p.tw, 0, 0, ws.dev_canvas, p.H, p.W, out_y, out_x, FC, keep_h, keep_w, stream);
-      out_x += keep_w;
+void build_tileshare_tables(DecodePlan& p, const DecodeScratch& ws, cudaStream_t stream) {
+  const int hw = p.h_lat * p.w_lat, tile_hw = p.th_lat * p.tw_lat;
+  std::vector<std::vector<TileCover>> buckets(static_cast<std::size_t>(hw));
+  for (int ti = 0; ti < p.ny; ++ti) {
+    const int y0 = p.ty.start[ti] / k_vae_ratio;
+    const int oy_prev = ti > 0 ? p.ty.overlap[ti - 1] / k_vae_ratio : 0;
+    const int oy_next = ti < p.ny - 1 ? p.ty.overlap[ti] / k_vae_ratio : 0;
+    for (int tj = 0; tj < p.nx; ++tj) {
+      const int x0 = p.tx.start[tj] / k_vae_ratio;
+      const int ox_prev = tj > 0 ? p.tx.overlap[tj - 1] / k_vae_ratio : 0;
+      const int ox_next = tj < p.nx - 1 ? p.tx.overlap[tj] / k_vae_ratio : 0;
+      const int b_id = ti * p.nx + tj;
+      for (int ly = 0; ly < p.th_lat; ++ly) {
+        const float wy = tile_weight_1d(ti, p.ny, ly, p.th_lat, oy_prev, oy_next);
+        for (int lx = 0; lx < p.tw_lat; ++lx) {
+          const float wx = tile_weight_1d(tj, p.nx, lx, p.tw_lat, ox_prev, ox_next);
+          buckets[std::size_t((y0 + ly) * p.w_lat + (x0 + lx))].push_back(
+              TileCover{static_cast<std::int16_t>(b_id), static_cast<std::int16_t>(ly * p.tw_lat + lx), wy * wx});
+        }
+      }
     }
-    std::swap(strip, new_strip);
-    out_y += keep_h;
   }
+  std::vector<int> offsets(std::size_t(hw + 1), 0), owned_counts(std::size_t(p.total_tiles), 0);
+  std::vector<TileCover> covers;
+  covers.reserve(std::size_t(p.total_tiles) * tile_hw);
+  std::vector<std::int16_t> owned_lyx(std::size_t(p.total_tiles) * tile_hw, 0);
+  int max_own = 0;
+  for (int yx = 0; yx < hw; ++yx) {
+    auto& vec = buckets[std::size_t(yx)];
+    float wsum = 0.f;
+    int best_idx = 0;
+    for (int i = 0; i < int(vec.size()); ++i) {
+      wsum += vec[i].weight;
+      if (vec[i].weight > vec[best_idx].weight) best_idx = i;
+    }
+    const float inv = wsum > 0.f ? (1.f / wsum) : 0.f;
+    for (TileCover& c : vec) { c.weight *= inv; covers.push_back(c); }
+    offsets[std::size_t(yx + 1)] = int(covers.size());
+    const TileCover& best = vec[best_idx];
+    int& cnt = owned_counts[std::size_t(best.tile)];
+    owned_lyx[std::size_t(best.tile) * tile_hw + cnt] = best.local_yx;
+    max_own = std::max(max_own, ++cnt);
+  }
+  p.max_owned = max_own;
+  CUDA_CHECK(cudaMemcpyAsync(ws.dev_ts_offsets, offsets.data(), offsets.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(ws.dev_ts_covers, covers.data(), covers.size() * sizeof(TileCover), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(ws.dev_ts_owned_counts, owned_counts.data(), owned_counts.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(ws.dev_ts_owned_lyx, owned_lyx.data(), owned_lyx.size() * sizeof(std::int16_t), cudaMemcpyHostToDevice, stream));
 }
 
 void run_layer_int4(int l, const StaticWeights& sw, const LayerWeights& lw, const DecodeScratch& ws,
@@ -601,7 +626,7 @@ void run_layer_int4_tileshare(int l, const StaticWeights& sw, const LayerWeights
   const CodedInt4Buf out4 = coded_int4_at(buf_cur, n_shared, k_dec_dim, k_w4_out_group);
   const CodedInt4Buf alt4 = coded_int4_at(buf_alt, n_shared, k_dec_dim, k_w4_group);
 
-  // [Agent] TileShare layers k..35: QKV, Out-proj, Norm2, and SwiGLU run once on unique shared rows (~38.5% fewer tokens);
+  // TileShare layers k..35: QKV, Out-proj, Norm2, and SwiGLU run once on unique shared rows (~38.5% fewer tokens);
   // attention runs exact per-tile FlashAttention with direct QKV gather + lock-free overlap scatter-blend fused with H_64 quant.
   linear::int4::multiply(cur4.view(), lw.qkv, ws.buf_qkv, stream);
 
@@ -625,7 +650,7 @@ void run_layer_int4_tileshare(int l, const StaticWeights& sw, const LayerWeights
   launch_rms_norm_quant_int4(n_shared, k_w4_group, ws.buf_x_shared, sw.norm2 + vec_off,
                              cur4.codes, cur4.scale, cur4.stride, stream);
 
-  // [Agent] Round FFN row slice down to a multiple of 8 so scale slice pointers (cur4.scale + r0, alt4.scale + r0)
+  // Round FFN row slice down to a multiple of 8 so scale slice pointers (cur4.scale + r0, alt4.scale + r0)
   // remain 16-byte aligned for cp.async.cg.shared.global in decode_w4a4.cu.
   const int raw_ff = std::min(p.ff_rows, std::max(p.total_rows, p.n_shared));
   const int ff_cap = (raw_ff >= n_shared) ? n_shared : std::max(8, (raw_ff / 8) * 8);
@@ -834,6 +859,33 @@ class D2hStager {
 
 }  // namespace
 
+// Shared 2D overlap tile blender used by both Decoder (video) and ImageDecoder (2D still).
+void blend_tiles_2d(const Tiles& ty, const Tiles& tx, int th, int tw, int H, int W, int fc,
+                    __half* canvas, __half* left, __half*& strip, __half*& new_strip,
+                    int& out_y, int& out_x, __half* tiles_px, int first_tile, int batch_tiles,
+                    cudaStream_t stream) {
+  const int ny = int(ty.start.size()), nx = int(tx.start.size());
+  const std::size_t tile_elems = std::size_t(fc) * th * tw;
+  for (int bi = 0; bi < batch_tiles; ++bi) {
+    const int t_idx = first_tile + bi, i = t_idx / nx, j = t_idx % nx;
+    if (j == 0) out_x = 0;
+    const int oy_prev = i > 0 ? ty.overlap[i - 1] : 0, oy_next = i < ny - 1 ? ty.overlap[i] : 0;
+    const int ox_prev = j > 0 ? tx.overlap[j - 1] : 0, ox_next = j < nx - 1 ? tx.overlap[j] : 0;
+    const int keep_h = th - oy_next, keep_w = tw - ox_next;
+    __half* tile = tiles_px + std::size_t(bi) * tile_elems;
+    if (i > 0) launch_blend_strip_y(strip, tile, fc, th, tw, oy_prev, W, tx.start[j], stream);
+    if (j > 0) launch_blend_left_x(left, tile, fc, th, tw, ox_prev, stream);
+    if (j < nx - 1) launch_copy_rect(tile, th, tw, 0, keep_w, left, th, ox_next, 0, 0, fc, th, ox_next, stream);
+    if (i < ny - 1) launch_copy_rect(tile, th, tw, keep_h, 0, new_strip, oy_next, W, 0, out_x, fc, oy_next, keep_w, stream);
+    launch_copy_rect(tile, th, tw, 0, 0, canvas, H, W, out_y, out_x, fc, keep_h, keep_w, stream);
+    out_x += keep_w;
+    if (j == nx - 1) {
+      std::swap(strip, new_strip);
+      out_y += keep_h;
+    }
+  }
+}
+
 struct Decoder::Impl {
   bool is_int4 = false;
   std::size_t vram_budget = 0;
@@ -1017,69 +1069,7 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
     }
   CUDA_CHECK(cudaMemcpyAsync(ws.dev_tile_yx, tile_yx_host.data(), tile_yx_host.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
 
-  std::vector<int> ts_offsets_host;
-  std::vector<TileCover> ts_covers_host;
-  if (p.tileshare) {
-    const int hw = p.h_lat * p.w_lat;
-    std::vector<std::vector<TileCover>> buckets(static_cast<std::size_t>(hw));
-    for (int ti = 0; ti < p.ny; ++ti) {
-      const int y0 = p.ty.start[ti] / k_vae_ratio;
-      const int oy_prev = ti > 0 ? p.ty.overlap[ti - 1] / k_vae_ratio : 0;
-      const int oy_next = ti < p.ny - 1 ? p.ty.overlap[ti] / k_vae_ratio : 0;
-      for (int tj = 0; tj < p.nx; ++tj) {
-        const int x0 = p.tx.start[tj] / k_vae_ratio;
-        const int ox_prev = tj > 0 ? p.tx.overlap[tj - 1] / k_vae_ratio : 0;
-        const int ox_next = tj < p.nx - 1 ? p.tx.overlap[tj] / k_vae_ratio : 0;
-        const int b_id = ti * p.nx + tj;
-        for (int ly = 0; ly < p.th_lat; ++ly) {
-          const float wy = tile_weight_1d(ti, p.ny, ly, p.th_lat, oy_prev, oy_next);
-          for (int lx = 0; lx < p.tw_lat; ++lx) {
-            const float wx = tile_weight_1d(tj, p.nx, lx, p.tw_lat, ox_prev, ox_next);
-            const int yx = (y0 + ly) * p.w_lat + (x0 + lx);
-            buckets[std::size_t(yx)].push_back(
-                TileCover{static_cast<std::int16_t>(b_id), static_cast<std::int16_t>(ly * p.tw_lat + lx), wy * wx});
-          }
-        }
-      }
-    }
-    ts_offsets_host.resize(std::size_t(hw + 1), 0);
-    ts_covers_host.reserve(std::size_t(p.total_tiles) * p.th_lat * p.tw_lat);
-    for (int yx = 0; yx < hw; ++yx) {
-      auto& vec = buckets[std::size_t(yx)];
-      float wsum = 0.f;
-      for (const TileCover& c : vec) wsum += c.weight;
-      const float inv = wsum > 0.f ? (1.f / wsum) : 0.f;
-      for (TileCover& c : vec) {
-        c.weight *= inv;
-        ts_covers_host.push_back(c);
-      }
-      ts_offsets_host[std::size_t(yx + 1)] = int(ts_covers_host.size());
-    }
-    CUDA_CHECK(cudaMemcpyAsync(ws.dev_ts_offsets, ts_offsets_host.data(), ts_offsets_host.size() * sizeof(int),
-                               cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(ws.dev_ts_covers, ts_covers_host.data(), ts_covers_host.size() * sizeof(TileCover),
-                               cudaMemcpyHostToDevice, stream));
-    const int tile_hw = p.th_lat * p.tw_lat;
-    std::vector<int> owned_counts_host(static_cast<std::size_t>(p.total_tiles), 0);
-    std::vector<std::int16_t> owned_lyx_host(static_cast<std::size_t>(p.total_tiles) * tile_hw, 0);
-    int max_own = 0;
-    for (int yx = 0; yx < hw; ++yx) {
-      const auto& vec = buckets[static_cast<std::size_t>(yx)];
-      int best_idx = 0;
-      for (int i = 1; i < int(vec.size()); ++i)
-        if (vec[i].weight > vec[best_idx].weight) best_idx = i;
-      const TileCover& best = vec[best_idx];
-      int& cnt = owned_counts_host[static_cast<std::size_t>(best.tile)];
-      owned_lyx_host[static_cast<std::size_t>(best.tile) * tile_hw + cnt] = best.local_yx;
-      ++cnt;
-      max_own = std::max(max_own, cnt);
-    }
-    p.max_owned = max_own;
-    CUDA_CHECK(cudaMemcpyAsync(ws.dev_ts_owned_counts, owned_counts_host.data(),
-                               owned_counts_host.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(ws.dev_ts_owned_lyx, owned_lyx_host.data(),
-                               owned_lyx_host.size() * sizeof(std::int16_t), cudaMemcpyHostToDevice, stream));
-  }
+  if (p.tileshare) build_tileshare_tables(p, ws, stream);
 
   // Upload all 36 layers on a separate copy stream during pass 0 so chunk 0 overlaps H2D with compute and chunks 1..N-1 pay zero H2D.
   CudaEvent start_ev;
@@ -1151,7 +1141,7 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
       for (int k = 0; k < cf.part0; ++k) kept_host[kept_count++] = k_frame_pre_padding + k;
       for (int k = 0; k < cf.part1; ++k) kept_host[kept_count++] = k_chunk_dec + k_frame_pre_padding + k;
     }
-    // [Agent] Stage this chunk's [24, t_slice, h_lat, w_lat] slice and kept_frames table through a 2-slot pinned buffer
+    // Stage this chunk's [24, t_slice, h_lat, w_lat] slice and kept_frames table through a 2-slot pinned buffer
     // so both H2D transfers stay truly async and dev_latent stays O(1) across 60s+ videos.
     const int t_start = std::min(t0_lat, t - 1);
     const int t_slice = std::min(ct, t - t_start);
@@ -1186,7 +1176,11 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
                       ws.dev_tiles_px + std::size_t(tg) * tile_px_elems, nullptr, stream);
       }
       if (ch == 0) ensure_out_u8();
-      blend_tiles_inplace(p, ws, kept_count, stream);
+      __half *strip = ws.dev_strip_a, *new_strip = ws.dev_strip_b;
+      int out_y = 0, out_x = 0;
+      blend_tiles_2d(p.ty, p.tx, p.th, p.tw, p.H, p.W, kept_count * k_rgb_channels,
+                     ws.dev_canvas, ws.dev_left, strip, new_strip, out_y, out_x,
+                     ws.dev_tiles_px, 0, p.total_tiles, stream);
     }
 
     const std::size_t frame_elems = std::size_t(k_rgb_channels) * p.H * p.W;

@@ -16,7 +16,7 @@ struct Copy {
   std::size_t offset = 0, bytes = 0;
 };
 
-// [Agent] One 2 MiB-aligned anonymous region, hugepage-advised and registered with CUDA: pinned copies run at full
+// One 2 MiB-aligned anonymous region, hugepage-advised and registered with CUDA: pinned copies run at full
 // PCIe link bandwidth (more than 2x pageable memory), and registering a file mapping in place is unsupported here, so
 // weights are copied in once at open.
 class Pinned {
@@ -39,7 +39,7 @@ struct Pieces {
   std::size_t slot_bytes = 0;
 };
 
-// [Agent] Piece p lives in slot p % slots. The copy stream runs ahead by itself: the first `slots` pieces are enqueued
+// Piece p lives in slot p % slots. The copy stream runs ahead by itself: the first `slots` pieces are enqueued
 // at once, and piece q as soon as release(q - slots) has recorded on the compute stream that its slot is free (the copy
 // waits for that event). acquire(p) makes the compute stream wait for p's copy; pieces are released in order, and
 // acquiring a piece whose slot is still held throws. The link stays busy whenever a slot is free.

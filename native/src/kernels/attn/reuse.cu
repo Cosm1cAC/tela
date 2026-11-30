@@ -10,7 +10,7 @@ namespace {
 
 constexpr int warps = 8;  // one warp per (row, head), 8 heads per CTA
 
-// [Agent] Anchor step: only the reusable tail [active_rows, rows) is read and packed as post-RoPE BF16 K
+// Anchor step: only the reusable tail [active_rows, rows) is read and packed as post-RoPE BF16 K
 // and BF16 V so the live step's K-mean and V-scale quantization can be applied cleanly on reuse steps.
 __global__ void __launch_bounds__(warps * 32)
     extract_kv_kernel(const Source src, int active_rows, int heads, __nv_bfloat16* k_out,
@@ -26,7 +26,7 @@ __global__ void __launch_bounds__(warps * 32)
       *reinterpret_cast<const uint2*>(src.v + e * src.row_stride + h * src.head_stride + 4 * lane);
 }
 
-// [Agent] Reuse step: active rows have raw Q/K normed+roped in-place in qkv (V already sits there); tail rows
+// Reuse step: active rows have raw Q/K normed+roped in-place in qkv (V already sits there); tail rows
 // get zero Q (so reblock_factor never sees uninitialized memory) and cached post-RoPE K/V from reuse_kv.
 // After this pass, every row of qkv is Input::normed for reblock, dense prepare/run, and Spark.
 __global__ void __launch_bounds__(warps * 32)
@@ -50,7 +50,7 @@ __global__ void __launch_bounds__(warps * 32)
   }
 }
 
-// [Agent] One CTA per head stably partitions key_permutation[h, 0..sparse_rows) into active rows first and
+// One CTA per head stably partitions key_permutation[h, 0..sparse_rows) into active rows first and
 // inactive rows last. Two passes over ~26K int32s per head keep order within each partition so Spark query
 // tiles stay coherent and all-inactive query tiles group contiguously at the tail.
 __global__ void __launch_bounds__(256)

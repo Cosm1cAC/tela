@@ -105,7 +105,7 @@ __global__ void to_bf16_kernel(const float* h, __nv_bfloat16* out, std::size_t v
   reinterpret_cast<uint2*>(out)[i] = packed;
 }
 
-// [Agent] Coalesced group-32 NF4 -> INT8 unpack: each thread unpacks 8 consecutive weights (4B read -> 8B write);
+// Coalesced group-32 NF4 -> INT8 unpack: each thread unpacks 8 consecutive weights (4B read -> 8B write);
 // 4 consecutive threads share one uint8 amax scale in L1 cache and read kNf4Lut from constant cache.
 __global__ void __launch_bounds__(block_threads)
     unpack_w4g32_kernel(const std::uint32_t* __restrict__ codes, const std::uint16_t* __restrict__ params,
@@ -222,7 +222,7 @@ void reduce_prompt_attn(const __nv_bfloat16* clip_qkv, const __nv_bfloat16* pref
                         int prompt_begin, float* out_attn, cudaStream_t stream) {
   const int prompt_len = clip_rows - prompt_begin;
   if (prompt_len <= 0 || !out_attn) return;
-  // [Agent] Uniformly sample up to 64 prompt query tokens so saliency capture stays <15 ms even on 900-token prompts.
+  // Uniformly sample up to 64 prompt query tokens so saliency capture stays <15 ms even on 900-token prompts.
   const int q_stride = std::max(1, prompt_len / 64);
   const int q_samples = (prompt_len + q_stride - 1) / q_stride;
   dim3 grid(q_samples, q_heads);

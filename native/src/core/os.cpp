@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -37,7 +38,7 @@ namespace fs = std::filesystem;
 
 constexpr std::size_t kHugePage = std::size_t(2) << 20;
 
-// [Agent] H3_HOST_RAM_MB overrides reported host RAM so 16-32 GB low-RAM paths can be tested on 64 GB lab boxes.
+// H3_HOST_RAM_MB overrides reported host RAM so low-RAM streaming paths can be tested on larger machines.
 std::size_t host_mem_override_bytes() noexcept {
   const std::string env = env_var("H3_HOST_RAM_MB");
   if (env.empty()) return 0;
@@ -79,17 +80,33 @@ LinuxMemInfo read_proc_meminfo() noexcept {
   }
   return info;
 }
+
+bool make_cloexec_pipe(int fds[2]) noexcept {
+  if (::pipe(fds) != 0) return false;
+  if (::fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || ::fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+    ::close(fds[0]);
+    ::close(fds[1]);
+    fds[0] = fds[1] = -1;
+    return false;
+  }
+  return true;
+}
+
+void ignore_sigpipe_once() noexcept {
+  static std::once_flag once;
+  std::call_once(once, [] { std::signal(SIGPIPE, SIG_IGN); });
+}
 #else
 std::wstring utf8_to_wide(const std::string& s) {
   if (s.empty()) return {};
   const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
   if (n <= 0) throw std::runtime_error("os: MultiByteToWideChar failed");
-  std::wstring out(static_cast<std::size_t>(n), L'\0');
+  std::wstring out(static_cast<std::size_t>(n), L0);
   MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
   return out;
 }
 
-// [Agent] Windows CreateProcessW passes a single command line parsed by CommandLineToArgvW; quoting per Microsoft CRT
+// Windows CreateProcessW passes a single command line parsed by CommandLineToArgvW; quoting per Microsoft CRT
 // rules preserves spaces, tabs, quotes, and trailing backslashes without invoking cmd.exe.
 std::wstring quote_win_arg(const std::wstring& arg) {
   if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) return arg;
@@ -256,12 +273,209 @@ void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const no
 #endif
 }
 
+// ---- Process --------------------------------------------------------------------------------------------------------
+
+Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pipe_stdout, bool merge_stderr) {
+  if (args.empty()) throw std::invalid_argument("os::Process: empty argv");
+  name_ = args[0];
+#ifdef _WIN32
+  std::wstring cmdline;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (i > 0) cmdline.push_back(L' ');
+    cmdline += quote_win_arg(utf8_to_wide(args[i]));
+  }
+  SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+  HANDLE in_rd = nullptr, in_wr = nullptr, out_rd = nullptr, out_wr = nullptr;
+  auto close_all = [&] {
+    for (HANDLE h : {in_rd, in_wr, out_rd, out_wr})
+      if (h) CloseHandle(h);
+  };
+  if (pipe_stdin) {
+    if (!CreatePipe(&in_rd, &in_wr, &sa, 0)) throw std::runtime_error(name_ + ": CreatePipe(stdin) failed");
+    SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0);
+  }
+  if (pipe_stdout) {
+    if (!CreatePipe(&out_rd, &out_wr, &sa, 0)) {
+      close_all();
+      throw std::runtime_error(name_ + ": CreatePipe(stdout) failed");
+    }
+    SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0);
+  }
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = pipe_stdin ? in_rd : GetStdHandle(STD_INPUT_HANDLE);
+  si.hStdOutput = pipe_stdout ? out_wr : GetStdHandle(STD_OUTPUT_HANDLE);
+  si.hStdError = (pipe_stdout && merge_stderr) ? out_wr : GetStdHandle(STD_ERROR_HANDLE);
+
+  PROCESS_INFORMATION pi{};
+  const BOOL ok = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
+  if (in_rd) CloseHandle(in_rd), in_rd = nullptr;
+  if (out_wr) CloseHandle(out_wr), out_wr = nullptr;
+  if (!ok) {
+    const DWORD err = GetLastError();
+    close_all();
+    throw std::runtime_error(name_ + ": CreateProcessW failed (win32 error " + std::to_string(err) + ")");
+  }
+  CloseHandle(pi.hThread);
+  process_ = pi.hProcess;
+  in_ = in_wr;
+  out_ = out_rd;
+#else
+  int in[2] = {-1, -1}, out[2] = {-1, -1};
+  auto close_pipes = [&] {
+    for (int fd : {in[0], in[1], out[0], out[1]})
+      if (fd >= 0) ::close(fd);
+  };
+  if ((pipe_stdin && !make_cloexec_pipe(in)) || (pipe_stdout && !make_cloexec_pipe(out))) {
+    close_pipes();
+    throw std::runtime_error(name_ + ": pipe failed");
+  }
+  std::vector<char*> argv;
+  argv.reserve(args.size() + 1);
+  for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+  argv.push_back(nullptr);
+
+  // Use posix_spawnp (vfork-based) instead of fork() to avoid CUDA page-table COW stalls.
+  posix_spawn_file_actions_t actions;
+  if (posix_spawn_file_actions_init(&actions) != 0) {
+    close_pipes();
+    throw std::runtime_error(name_ + ": posix_spawn_file_actions_init failed");
+  }
+  if (pipe_stdin) {
+    posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO);
+    posix_spawn_file_actions_addclose(&actions, in[0]);
+    posix_spawn_file_actions_addclose(&actions, in[1]);
+  }
+  if (pipe_stdout) {
+    posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
+    if (merge_stderr) posix_spawn_file_actions_adddup2(&actions, out[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, out[0]);
+    posix_spawn_file_actions_addclose(&actions, out[1]);
+  }
+  pid_t child = -1;
+  const int rc = ::posix_spawnp(&child, argv[0], &actions, nullptr, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&actions);
+  if (rc != 0) {
+    close_pipes();
+    throw std::runtime_error(name_ + ": posix_spawnp failed: " + std::string(std::strerror(rc)));
+  }
+  pid_ = static_cast<std::int64_t>(child);
+  if (pipe_stdin) {
+    ::close(in[0]);
+    in_ = in[1];
+    ignore_sigpipe_once();
+  }
+  if (pipe_stdout) {
+    ::close(out[1]);
+    out_ = out[0];
+  }
+#endif
+}
+
+Process::~Process() {
+#ifdef _WIN32
+  if (in_) CloseHandle(static_cast<HANDLE>(in_));
+  if (out_) CloseHandle(static_cast<HANDLE>(out_));
+  if (process_) {
+    WaitForSingleObject(static_cast<HANDLE>(process_), INFINITE);
+    CloseHandle(static_cast<HANDLE>(process_));
+  }
+#else
+  if (in_ >= 0) ::close(in_);
+  if (out_ >= 0) ::close(out_);
+  while (pid_ > 0 && ::waitpid(static_cast<pid_t>(pid_), nullptr, 0) < 0 && errno == EINTR) {}
+#endif
+}
+
+void Process::write_all(const void* data, std::size_t bytes) const {
+  if (bytes == 0) return;
+  if (!data) throw std::invalid_argument(name_ + ": null write buffer");
+  const auto* p = static_cast<const std::uint8_t*>(data);
+#ifdef _WIN32
+  if (!in_) throw std::logic_error(name_ + ": stdin pipe is not open");
+  for (std::size_t sent = 0; sent < bytes;) {
+    const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(bytes - sent, std::size_t(64) << 20));
+    DWORD wrote = 0;
+    if (!WriteFile(static_cast<HANDLE>(in_), p + sent, chunk, &wrote, nullptr) || wrote == 0)
+      throw std::runtime_error(name_ + ": WriteFile failed (win32 error " + std::to_string(GetLastError()) + ")");
+    sent += wrote;
+  }
+#else
+  if (in_ < 0) throw std::logic_error(name_ + ": stdin pipe is not open");
+  for (std::size_t sent = 0; sent < bytes;) {
+    const ssize_t n = ::write(in_, p + sent, bytes - sent);
+    if (n > 0) sent += static_cast<std::size_t>(n);
+    else if (n < 0 && errno == EINTR) continue;
+    else throw std::runtime_error(name_ + " stopped reading its input");
+  }
+#endif
+}
+
+std::vector<std::uint8_t> Process::read_all() const {
+  std::vector<std::uint8_t> out;
+  std::uint8_t chunk[1 << 16];
+#ifdef _WIN32
+  if (!out_) throw std::logic_error(name_ + ": stdout pipe is not open");
+  for (;;) {
+    DWORD got = 0;
+    const BOOL ok = ReadFile(static_cast<HANDLE>(out_), chunk, sizeof(chunk), &got, nullptr);
+    if (got > 0) out.insert(out.end(), chunk, chunk + got);
+    if (!ok) {
+      const DWORD err = GetLastError();
+      if (err == ERROR_BROKEN_PIPE) break;
+      throw std::runtime_error("reading " + name_ + " failed (win32 error " + std::to_string(err) + ")");
+    }
+    if (got == 0) break;
+  }
+#else
+  if (out_ < 0) throw std::logic_error(name_ + ": stdout pipe is not open");
+  for (;;) {
+    const ssize_t n = ::read(out_, chunk, sizeof(chunk));
+    if (n == 0) break;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      throw std::runtime_error("reading " + name_ + " failed");
+    }
+    out.insert(out.end(), chunk, chunk + n);
+  }
+#endif
+  return out;
+}
+
+int Process::finish() {
+#ifdef _WIN32
+  if (in_) CloseHandle(static_cast<HANDLE>(in_)), in_ = nullptr;
+  if (!process_) return -1;
+  WaitForSingleObject(static_cast<HANDLE>(process_), INFINITE);
+  DWORD code = 1;
+  GetExitCodeProcess(static_cast<HANDLE>(process_), &code);
+  CloseHandle(static_cast<HANDLE>(process_));
+  process_ = nullptr;
+  if (out_) CloseHandle(static_cast<HANDLE>(out_)), out_ = nullptr;
+  return static_cast<int>(code);
+#else
+  if (in_ >= 0) ::close(in_), in_ = -1;
+  if (pid_ <= 0) return -1;
+  int status = 0;
+  pid_t rc = -1;
+  do {
+    rc = ::waitpid(static_cast<pid_t>(pid_), &status, 0);
+  } while (rc < 0 && errno == EINTR);
+  pid_ = 0;
+  if (out_ >= 0) ::close(out_), out_ = -1;
+  if (rc < 0) return -1;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+}
+
 // ---- Hugepage-aligned host RAM --------------------------------------------------------------------------------------
 
 void* alloc_hugepage(std::size_t bytes) {
   if (bytes == 0) throw std::invalid_argument("alloc_hugepage: size must be nonzero");
 #ifdef _WIN32
-  // [Agent] VirtualAlloc returns 64 KiB-aligned addresses; adding kHugePage (2 MiB) guarantees at least 64 KiB of
+  // VirtualAlloc returns 64 KiB-aligned addresses; adding kHugePage (2 MiB) guarantees at least 64 KiB of
   // headroom before the 2 MiB-aligned start so the original base pointer can be stashed at start[-1] for VirtualFree.
   const std::size_t span = bytes + kHugePage;
   void* raw = VirtualAlloc(nullptr, span, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -271,7 +485,7 @@ void* alloc_hugepage(std::size_t bytes) {
   reinterpret_cast<void**>(start)[-1] = raw;
   return reinterpret_cast<void*>(start);
 #else
-  // [Agent] Map one huge page more than needed and trim both page-aligned ends so the region starts on a 2 MiB
+  // Map one huge page more than needed and trim both page-aligned ends so the region starts on a 2 MiB
   // boundary and Linux transparent hugepages can back it cleanly (fewer faults and faster cudaHostRegister).
   const std::size_t mapped = round_up_page(bytes);
   const std::size_t span = mapped + kHugePage;
@@ -359,7 +573,7 @@ int terminal_cols(int fd) noexcept {
 
 fs::path executable_dir() {
 #ifdef _WIN32
-  std::wstring buf(MAX_PATH, L'\0');
+  std::wstring buf(MAX_PATH, L0);
   for (;;) {
     const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
     if (n == 0) return {};
@@ -403,6 +617,25 @@ std::string env_var(const char* name) {
 #endif
 }
 
+void set_env(const char* name, const char* value) {
+  if (!name || !*name) return;
+#ifdef _WIN32
+  _putenv_s(name, value ? value : "");
+#else
+  if (value) ::setenv(name, value, 1);
+  else ::unsetenv(name);
+#endif
+}
+
+void unset_env(const char* name) {
+  if (!name || !*name) return;
+#ifdef _WIN32
+  _putenv_s(name, "");
+#else
+  ::unsetenv(name);
+#endif
+}
+
 std::uint64_t process_id() noexcept {
 #ifdef _WIN32
   return static_cast<std::uint64_t>(GetCurrentProcessId());
@@ -442,107 +675,10 @@ int pclose_cmd(std::FILE* pipe) noexcept {
 }
 
 int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin_data, std::size_t stdin_bytes) {
-  if (args.empty()) throw std::invalid_argument("run_subprocess_stdin: empty argv");
   if (stdin_bytes > 0 && !stdin_data) throw std::invalid_argument("run_subprocess_stdin: null stdin_data");
-#ifdef _WIN32
-  std::wstring cmdline;
-  for (std::size_t i = 0; i < args.size(); ++i) {
-    if (i > 0) cmdline.push_back(L' ');
-    cmdline += quote_win_arg(utf8_to_wide(args[i]));
-  }
-  SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-  HANDLE child_rd = nullptr, parent_wr = nullptr;
-  if (!CreatePipe(&child_rd, &parent_wr, &sa, 0))
-    throw std::runtime_error("run_subprocess_stdin: CreatePipe failed");
-  SetHandleInformation(parent_wr, HANDLE_FLAG_INHERIT, 0);
-
-  STARTUPINFOW si{};
-  si.cb = sizeof(si);
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdInput = child_rd;
-  si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-  si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-
-  PROCESS_INFORMATION pi{};
-  const BOOL ok = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
-  CloseHandle(child_rd);
-  if (!ok) {
-    const DWORD err = GetLastError();
-    CloseHandle(parent_wr);
-    throw std::runtime_error("run_subprocess_stdin: CreateProcessW failed (win32 error " + std::to_string(err) + ")");
-  }
-
-  std::exception_ptr write_err;
-  try {
-    const auto* p = static_cast<const std::uint8_t*>(stdin_data);
-    for (std::size_t sent = 0; sent < stdin_bytes;) {
-      const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(stdin_bytes - sent, std::size_t(64) << 20));
-      DWORD wrote = 0;
-      if (!WriteFile(parent_wr, p + sent, chunk, &wrote, nullptr) || wrote == 0)
-        throw std::runtime_error("run_subprocess_stdin: WriteFile failed (win32 error " + std::to_string(GetLastError()) + ")");
-      sent += wrote;
-    }
-  } catch (...) {
-    write_err = std::current_exception();
-  }
-  CloseHandle(parent_wr);
-
-  WaitForSingleObject(pi.hProcess, INFINITE);
-  DWORD code = 1;
-  GetExitCodeProcess(pi.hProcess, &code);
-  CloseHandle(pi.hThread);
-  CloseHandle(pi.hProcess);
-  if (write_err) std::rethrow_exception(write_err);
-  return static_cast<int>(code);
-#else
-  std::vector<char*> argv;
-  argv.reserve(args.size() + 1);
-  for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-  argv.push_back(nullptr);
-
-  int pipefd[2];
-  if (::pipe(pipefd) != 0) throw std::runtime_error("run_subprocess_stdin: pipe() failed");
-
-  // [Agent] Use posix_spawnp (vfork-based) instead of fork() to avoid CUDA page-table COW stalls (~38 s vs <1 ms).
-  posix_spawn_file_actions_t actions;
-  posix_spawn_file_actions_init(&actions);
-  if (pipefd[0] != STDIN_FILENO) {
-    posix_spawn_file_actions_adddup2(&actions, pipefd[0], STDIN_FILENO);
-    posix_spawn_file_actions_addclose(&actions, pipefd[0]);
-  }
-  posix_spawn_file_actions_addclose(&actions, pipefd[1]);
-
-  pid_t pid = -1;
-  const int spawn_rc = ::posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
-  posix_spawn_file_actions_destroy(&actions);
-  if (spawn_rc != 0) {
-    ::close(pipefd[0]);
-    ::close(pipefd[1]);
-    throw std::runtime_error("run_subprocess_stdin: posix_spawnp failed: " + std::string(std::strerror(spawn_rc)));
-  }
-  ::close(pipefd[0]);
-  static const bool sigpipe_ignored = (std::signal(SIGPIPE, SIG_IGN), true);
-  (void)sigpipe_ignored;
-
-  std::exception_ptr write_err;
-  try {
-    const auto* p = static_cast<const std::uint8_t*>(stdin_data);
-    for (std::size_t sent = 0; sent < stdin_bytes;) {
-      const ssize_t n = ::write(pipefd[1], p + sent, stdin_bytes - sent);
-      if (n > 0) sent += static_cast<std::size_t>(n);
-      else if (n < 0 && errno == EINTR) continue;
-      else throw std::runtime_error("run_subprocess_stdin: write failed: " + std::string(std::strerror(errno)));
-    }
-  } catch (...) {
-    write_err = std::current_exception();
-  }
-  ::close(pipefd[1]);
-
-  int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-  if (write_err) std::rethrow_exception(write_err);
-  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-#endif
+  Process proc(args, true, false);
+  if (stdin_bytes > 0) proc.write_all(stdin_data, stdin_bytes);
+  return proc.finish();
 }
 
 }  // namespace h3::os

@@ -12,7 +12,7 @@ namespace h3::audio_vae {
 
 Crop reference_crop(int count) { return {(count % step_samples) / 2, count / step_samples}; }
 
-// [Agent] torchaudio's polyphase sinc: with the rates reduced by their gcd (48000 -> 32000 is 3 -> 2), output j of every
+// torchaudio's polyphase sinc: with the rates reduced by their gcd (48000 -> 32000 is 3 -> 2), output j of every
 // `neu` outputs is a dot product of 2 * width + orig input samples with its own windowed-sinc row, and the input window
 // moves by `orig` per group. The rows are built in FP32 with torchaudio's own order of operations, so their rounding
 // matches; the dot products run in double and round once.

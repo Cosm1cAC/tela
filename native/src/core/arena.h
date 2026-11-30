@@ -19,7 +19,7 @@ struct Placement {
   std::size_t peak = 0;
 };
 
-// [Agent] Largest first, ties by `first` ascending, each at the lowest aligned offset that overlaps no placed slot whose
+// Largest first, ties by `first` ascending, each at the lowest aligned offset that overlaps no placed slot whose
 // phase range intersects its own. The tie rule makes equal-size slots stack in time order, so the peak equals the most
 // bytes alive at one phase whenever all slots have one size.
 Placement place(std::span<const Slot> slots, std::size_t align = 256);

@@ -99,12 +99,8 @@ std::size_t resident_bytes() {
 }
 
 std::filesystem::path find_checkpoint() {
-  if (const char* env = std::getenv("H3_TEXT_ENCODER")) return env;
-  const std::filesystem::path cancro = "/media/zuppif/Cancro/ComfyUI/models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
-  if (std::filesystem::exists(cancro)) return cancro;
-  if (const char* home = std::getenv("HOME"))
-    return std::filesystem::path(home) / "ComfyUI/models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
-  return cancro;
+  if (const std::string env = h3::os::env_var("H3_TEXT_ENCODER"); !env.empty()) return env;
+  return check::models_dir() / "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
 }
 
 }  // namespace

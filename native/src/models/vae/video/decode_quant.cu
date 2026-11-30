@@ -9,7 +9,7 @@
 namespace h3::vae {
 namespace {
 
-// [Agent] 16-elem/lane ConvRot H=(H4/2)^x4 using 2 zero-bank-conflict smem transposes (matches kernels/linear/int8.cu),
+// 16-elem/lane ConvRot H=(H4/2)^x4 using 2 zero-bank-conflict smem transposes (matches kernels/linear/int8.cu),
 // enabling 128-bit coalesced uint4 loads/stores in add_scaled_rms_norm_quant_kernel (4 warps = 8 half-warps = 2048 cols).
 __device__ __forceinline__ void rotate_group16(float (&v)[16], float* sm, int t, unsigned half_mask) {
 #pragma unroll
@@ -59,7 +59,7 @@ __device__ __forceinline__ void load_f4x4(const float* p, float (&dst)[16]) {
   }
 }
 
-// [Agent] Vectorized fused residual add + RMSNorm + ConvRot-256 + INT8 quantize (128 threads = 8 half-warps x 16 cols).
+// Vectorized fused residual add + RMSNorm + ConvRot-256 + INT8 quantize (128 threads = 8 half-warps x 16 cols).
 __global__ void __launch_bounds__(128)
 add_scaled_rms_norm_quant_kernel(__half* __restrict__ x, const __nv_bfloat16* __restrict__ y,
                                  const float* __restrict__ scale, const float* __restrict__ next_norm,
@@ -132,7 +132,7 @@ add_scaled_rms_norm_quant_kernel(__half* __restrict__ x, const __nv_bfloat16* __
   reinterpret_cast<uint4*>(q_codes + std::size_t(row) * k_dec_dim)[tid] = packed;
 }
 
-// [Agent] Load-time weight quantization: Walsh-Hadamard H_{GroupSize} + per-group MSE-optimal clip search in registers,
+// Load-time weight quantization: Walsh-Hadamard H_{GroupSize} + per-group MSE-optimal clip search in registers,
 // writing packed uint8 [rows, cols/2] and transposed FP16 scales [cols/GroupSize, rows] for kernels/linear/int4.cu.
 template <int GroupSize>
 __global__ void __launch_bounds__(256)
