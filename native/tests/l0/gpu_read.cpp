@@ -13,10 +13,18 @@ int main() {
     const gpu::Facts facts = gpu::read(0);
 
     std::string line;
+#ifdef _WIN32
+    FILE* pipe = _popen("nvidia-smi -i 0 --query-gpu=compute_cap,memory.total --format=csv,noheader,nounits", "r");
+#else
     FILE* pipe = popen("nvidia-smi -i 0 --query-gpu=compute_cap,memory.total --format=csv,noheader,nounits", "r");
+#endif
     if (!pipe) throw check::Skip{"cannot run nvidia-smi"};
     for (int c; (c = std::fgetc(pipe)) != EOF && c != '\n';) line += static_cast<char>(c);
+#ifdef _WIN32
+    _pclose(pipe);
+#else
     pclose(pipe);
+#endif
 
     int major = 0, minor = 0;
     unsigned long long mib = 0;
