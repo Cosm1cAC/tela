@@ -27,6 +27,11 @@ struct Load {
   Heap& heap;
   cudaStream_t stream;
   PinnedUploader* uploader = nullptr;
+  std::string_view root = detail::root;
+  const std::filesystem::path* overlay_path = nullptr;
+  const Safetensors* overlay = nullptr;
+  std::string_view overlay_root = "";
+  mutable std::size_t overlay_hits = 0;
   float* values = nullptr;   // load scratch: one linear's values in FP32
   void* stage = nullptr;     // load scratch: a stored linear that is folded or converted, before it becomes FP32
   void* factors = nullptr;   // load scratch: the fold LoRA factors of one linear
@@ -46,16 +51,40 @@ struct Load {
   }
 };
 
-const TensorView& expect(const Load& l, const std::string& name, Dtype dtype, const std::vector<std::int64_t>& shape);
+struct ResolvedTensor {
+  const Safetensors* file = nullptr;
+  const std::filesystem::path* path = nullptr;
+  std::string name;
+};
+
+std::string_view detect_root(const Safetensors& file);
+std::string_view detect_overlay_root(const Safetensors& file);
+std::string strip_diffusion_prefix(std::string_view key);
+ResolvedTensor resolve_tensor(const Load& l, std::string_view rel_name, bool count_hit = true);
+
+const TensorView& expect(const Safetensors& file, const std::filesystem::path& path, const std::string& name,
+                         Dtype dtype, const std::vector<std::int64_t>& shape);
+const TensorView& expect_float(const Safetensors& file, const std::filesystem::path& path, const std::string& name,
+                               const std::vector<std::int64_t>& shape);
 void upload(const Load& l, void* to, const void* from, std::size_t bytes);
 void drain_uploader(const Load& l);
 
 template <class T>
 const T* put(const Load& l, const std::string& name, const std::vector<std::int64_t>& shape) {
-  constexpr Dtype dtype = std::is_same_v<T, float> ? Dtype::f32 : Dtype::bf16;
-  const TensorView& view = expect(l, std::string(root) + name, dtype, shape);
-  void* to = l.alloc(view.bytes);
-  upload(l, to, view.data, view.bytes);
+  constexpr Dtype target_dtype = std::is_same_v<T, float> ? Dtype::f32 : Dtype::bf16;
+  const ResolvedTensor res = resolve_tensor(l, name);
+  const TensorView& view = expect_float(*res.file, *res.path, res.name, shape);
+  std::size_t count = 1;
+  for (std::int64_t d : shape) count *= static_cast<std::size_t>(d);
+  const std::size_t bytes = count * sizeof(T);
+  void* to = l.alloc(bytes);
+  if (view.dtype == target_dtype) {
+    upload(l, to, view.data, view.bytes);
+  } else {
+    std::vector<T> converted(count);
+    read_into(*res.file, res.name, converted.data(), count);
+    upload(l, to, converted.data(), bytes);
+  }
   return static_cast<const T*>(to);
 }
 

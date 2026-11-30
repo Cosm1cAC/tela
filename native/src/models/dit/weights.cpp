@@ -183,15 +183,16 @@ std::string shape_text(const std::vector<std::int64_t>& shape) {
 
 linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format target) {
   const Format stored = check_linear(l, linear);
-  const std::string name = "model." + linear.key + ".weight";
+  const std::string rel = strip_diffusion_prefix(linear.key);
+  const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
   const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, linear.key) > 0;
   const bool is_copy = !is_patched && stored == target;
   const linear::Weight in = place(is_copy ? l.alloc(linear::weight_bytes(stored, linear.rows, linear.cols)) : l.stage,
                                   stored, linear.rows, linear.cols);
-  const TensorView& codes = l.file.at(name);
+  const TensorView& codes = res.file->at(res.name);
   upload(l, in.codes, codes.data, codes.bytes);
   if (in.scale) {
-    const TensorView& scale = l.file.at(name + "_scale");
+    const TensorView& scale = res.file->at(res.name + "_scale");
     upload(l, in.scale, scale.data, scale.bytes);
   }
   if (is_copy) return in;
@@ -228,9 +229,14 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
     return p;
   };
   auto put_host = [&](const std::string& name, const std::vector<std::int64_t>& shape) -> const bf16* {
-    const TensorView& view = expect(l, std::string(root) + name, Dtype::bf16, shape);
-    std::byte* dst = alloc_host(view.bytes);
-    std::memcpy(dst, view.data, view.bytes);
+    const ResolvedTensor res = resolve_tensor(l, name);
+    const TensorView& view = expect_float(*res.file, *res.path, res.name, shape);
+    std::size_t count = 1;
+    for (std::int64_t d : shape) count *= static_cast<std::size_t>(d);
+    const std::size_t bytes = count * sizeof(bf16);
+    std::byte* dst = alloc_host(bytes);
+    if (view.dtype == Dtype::bf16) std::memcpy(dst, view.data, view.bytes);
+    else read_into(*res.file, res.name, reinterpret_cast<bf16*>(dst), count);
     return reinterpret_cast<const bf16*>(dst);
   };
 
@@ -244,12 +250,13 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
     for (linear::Weight* weight : {&block.qkv, &block.out, &block.fc1, &block.fc2}) {
       const lora::Linear& lin = linears[refiner_idx++];
       const Format stored = check_linear(l, lin);
-      const std::string name = "model." + lin.key + ".weight";
+      const std::string rel = strip_diffusion_prefix(lin.key);
       const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, lin.key) > 0;
       const std::size_t bytes = linear::weight_bytes(Format::bf16, lin.rows, lin.cols);
       std::byte* dst = alloc_host(bytes);
       if (!is_patched && stored == Format::bf16) {
-        const TensorView& codes = l.file.at(name);
+        const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
+        const TensorView& codes = res.file->at(res.name);
         std::memcpy(dst, codes.data, codes.bytes);
       } else {
         load_folded_fp32(l, lin);
@@ -267,11 +274,51 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
 
 }  // namespace
 
-const TensorView& expect(const Load& l, const std::string& name, Dtype dtype, const std::vector<std::int64_t>& shape) {
-  const TensorView& view = l.file.at(name);
-  if (view.dtype != dtype) throw std::runtime_error(l.path.string() + ": " + name + " has another dtype than the model reads");
+std::string_view detect_root(const Safetensors& file) {
+  if (file.has("adaln_t_table")) return "";
+  return detail::root;
+}
+
+std::string_view detect_overlay_root(const Safetensors& file) {
+  for (const std::string& name : file.names()) {
+    if (name.starts_with(detail::root)) return detail::root;
+    if (name.starts_with("diffusion_model.")) return "diffusion_model.";
+  }
+  return "";
+}
+
+std::string strip_diffusion_prefix(std::string_view key) {
+  constexpr std::string_view pfx = "diffusion_model.";
+  return std::string(key.starts_with(pfx) ? key.substr(pfx.size()) : key);
+}
+
+ResolvedTensor resolve_tensor(const Load& l, std::string_view rel_name, bool count_hit) {
+  if (l.overlay != nullptr) {
+    std::string oname = std::string(l.overlay_root) + std::string(rel_name);
+    if (l.overlay->has(oname)) {
+      if (count_hit) ++l.overlay_hits;
+      return {l.overlay, l.overlay_path, std::move(oname)};
+    }
+  }
+  return {&l.file, &l.path, std::string(l.root) + std::string(rel_name)};
+}
+
+const TensorView& expect(const Safetensors& file, const std::filesystem::path& path, const std::string& name,
+                         Dtype dtype, const std::vector<std::int64_t>& shape) {
+  const TensorView& view = file.at(name);
+  if (view.dtype != dtype) throw std::runtime_error(path.string() + ": " + name + " has another dtype than the model reads");
   if (view.shape != shape)
-    throw std::runtime_error(l.path.string() + ": " + name + " is " + shape_text(view.shape) + ", the model needs " + shape_text(shape));
+    throw std::runtime_error(path.string() + ": " + name + " is " + shape_text(view.shape) + ", the model needs " + shape_text(shape));
+  return view;
+}
+
+const TensorView& expect_float(const Safetensors& file, const std::filesystem::path& path, const std::string& name,
+                               const std::vector<std::int64_t>& shape) {
+  const TensorView& view = file.at(name);
+  if (view.dtype != Dtype::f32 && view.dtype != Dtype::bf16 && view.dtype != Dtype::f16)
+    throw std::runtime_error(path.string() + ": " + name + " has non-float dtype");
+  if (view.shape != shape)
+    throw std::runtime_error(path.string() + ": " + name + " is " + shape_text(view.shape) + ", the model needs " + shape_text(shape));
   return view;
 }
 
@@ -286,15 +333,16 @@ void drain_uploader(const Load& l) {
   if (l.uploader) l.uploader->drain();
 }
 
-// [Agent] The AdaLN biases are FP16 in the checkpoint but the reference holds them as BF16, so each is rounded to BF16 and
-// then widened to FP32, which is what the projection kernel adds. The pageable copy has staged the host values on return.
+// [Agent] The AdaLN biases are FP16 in the checkpoint (or F16/BF16/F32 in overlays) and the reference holds them as BF16,
+// so each is rounded to BF16 and then widened to FP32, which is what the projection kernel adds.
 const float* put_adaln_bias(const Load& l, const std::string& name, std::int64_t count) {
-  const TensorView& view = expect(l, std::string(root) + name, Dtype::f16, {count});
-  const auto* half = reinterpret_cast<const __half*>(view.data);
-  std::vector<float> values(count);
-  for (std::int64_t i = 0; i < count; ++i) values[i] = __bfloat162float(__float2bfloat16_rn(__half2float(half[i])));
-  void* to = l.alloc(count * sizeof(float));
-  CUDA_CHECK(cudaMemcpyAsync(to, values.data(), count * sizeof(float), cudaMemcpyHostToDevice, l.stream));
+  const ResolvedTensor res = resolve_tensor(l, name);
+  expect_float(*res.file, *res.path, res.name, {count});
+  std::vector<float> values(static_cast<std::size_t>(count));
+  read_into(*res.file, res.name, values.data(), static_cast<std::size_t>(count));
+  for (std::int64_t i = 0; i < count; ++i) values[i] = __bfloat162float(__float2bfloat16_rn(values[i]));
+  void* to = l.alloc(static_cast<std::size_t>(count) * sizeof(float));
+  CUDA_CHECK(cudaMemcpyAsync(to, values.data(), static_cast<std::size_t>(count) * sizeof(float), cudaMemcpyHostToDevice, l.stream));
   return static_cast<const float*>(to);
 }
 
@@ -306,24 +354,26 @@ linear::Weight place(void* memory, Format format, int rows, int cols) {
 }
 
 Format check_linear(const Load& l, const lora::Linear& linear) {
-  const std::string name = "model." + linear.key;
+  const std::string rel = strip_diffusion_prefix(linear.key);
+  const ResolvedTensor res = resolve_tensor(l, rel + ".weight", /*count_hit=*/false);
+  const std::string stem = res.name.substr(0, res.name.size() - std::string_view(".weight").size());
   const std::vector<std::int64_t> shape{linear.rows, linear.cols};
-  if (l.file.at(name + ".weight").dtype == Dtype::bf16) {
-    expect(l, name + ".weight", Dtype::bf16, shape);
+  if (res.file->at(res.name).dtype == Dtype::bf16) {
+    expect(*res.file, *res.path, res.name, Dtype::bf16, shape);
     return Format::bf16;
   }
-  expect(l, name + ".weight", Dtype::i8, shape);
-  expect(l, name + ".weight_scale", Dtype::f32, {linear.rows, 1});
-  const TensorView& quant = l.file.at(name + ".comfy_quant");
+  expect(*res.file, *res.path, res.name, Dtype::i8, shape);
+  expect(*res.file, *res.path, stem + ".weight_scale", Dtype::f32, {linear.rows, 1});
+  const TensorView& quant = res.file->at(stem + ".comfy_quant");
   if (std::string_view(reinterpret_cast<const char*>(quant.data), quant.bytes) != quant_text)
-    throw std::runtime_error(l.path.string() + ": " + name + ".comfy_quant is not " + std::string(quant_text));
+    throw std::runtime_error(res.path->string() + ": " + stem + ".comfy_quant is not " + std::string(quant_text));
   return Format::int8;
 }
 
 void check_counts(const Load& l) {
   const std::pair<std::string_view, int> counts[] = {{"blocks.", block_count}, {"token_refiner.blocks.", refiner_block_count}};
   for (const auto& [name, count] : counts) {
-    const std::string extra = std::string(root) + std::string(name) + std::to_string(count) + ".";
+    const std::string extra = std::string(l.root) + std::string(name) + std::to_string(count) + ".";
     for (const std::string& tensor : l.file.names())
       if (tensor.starts_with(extra))
         throw std::runtime_error(l.path.string() + ": " + tensor + ": the model has " + std::to_string(count) + " of '" +
@@ -333,12 +383,13 @@ void check_counts(const Load& l) {
 
 void load_folded_fp32(const Load& l, const lora::Linear& linear) {
   const Format stored = check_linear(l, linear);
-  const std::string name = "model." + linear.key + ".weight";
+  const std::string rel = strip_diffusion_prefix(linear.key);
+  const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
   const linear::Weight in = place(l.stage, stored, linear.rows, linear.cols);
-  const TensorView& codes = l.file.at(name);
+  const TensorView& codes = res.file->at(res.name);
   upload(l, in.codes, codes.data, codes.bytes);
   if (in.scale) {
-    const TensorView& scale = l.file.at(name + "_scale");
+    const TensorView& scale = res.file->at(res.name + "_scale");
     upload(l, in.scale, scale.data, scale.bytes);
   }
   linear::dequantize_weight(stored, in, l.values, l.stream);
@@ -441,10 +492,30 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
           "use :branch instead (e.g. --lora " +
           fold_name + ":1.0:branch) or pass an unquantized INT8/BF16 base checkpoint for :fold");
     }
+    if (!w4a4.adapter_overlay.empty()) {
+      throw std::runtime_error(
+          checkpoint.string() +
+          ": adapter overlays (e.g. pi-H3 DWD) cannot be applied to a pre-quantized self-contained W4A4 checkpoint; "
+          "pass the unquantized INT8/BF16 base checkpoint (e.g. minimax_h3_fl2va_pruned_int8_convrot.safetensors)");
+    }
   }
 
+  std::optional<Safetensors> overlay_owner;
+  if (!w4a4.adapter_overlay.empty()) overlay_owner.emplace(w4a4.adapter_overlay);
+
   detail::PinnedUploader uploader;
-  detail::Load l{.path = checkpoint, .file = file, .stack = stack, .heap = model.heap, .stream = stream, .uploader = &uploader};
+  detail::Load l{
+      .path = checkpoint,
+      .file = file,
+      .stack = stack,
+      .heap = model.heap,
+      .stream = stream,
+      .uploader = &uploader,
+      .root = detail::detect_root(file),
+      .overlay_path = overlay_owner ? &w4a4.adapter_overlay : nullptr,
+      .overlay = overlay_owner ? &*overlay_owner : nullptr,
+      .overlay_root = overlay_owner ? detail::detect_overlay_root(*overlay_owner) : std::string_view(""),
+  };
   detail::check_counts(l);
   model.heap.reset();
   model.refiner_pinned.reset();
@@ -601,6 +672,10 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
                     double(effective_budget) / (1024.0 * 1024.0), offload_refiner ? "pinned" : "gpu",
                     resident, block_count, double(model.heap.mapped()) / (1024.0 * 1024.0),
                     double(model.heap.used()) / (1024.0 * 1024.0)));
+  }
+  if (overlay_owner && l.overlay_hits > 0) {
+    log("adapter_overlay", std::format("applied {} weight overrides from {}", l.overlay_hits,
+                                       w4a4.adapter_overlay.filename().string()));
   }
   uploader.drain();
   CUDA_CHECK(cudaStreamSynchronize(stream));

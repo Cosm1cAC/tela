@@ -101,7 +101,16 @@ Options resolved(Options options) {
     options.codec_opsd.lora = resolve(options.codec_opsd.lora, options.models, "loras");
   if (options.pack.knots.empty()) {
     if (options.pack.sampler == model::Sampler::piflow) {
-      options.pack.knots = piflow_sigmas(4, options.pack.shift_video);
+      const int n = options.steps > 0 ? options.steps : 4;
+      options.pack.knots = piflow_sigmas(n, options.pack.shift_video);
+    } else if (options.steps > 0) {
+      options.pack.knots.reserve(std::size_t(options.steps) + 1);
+      const float s = options.pack.shift_video;
+      for (int i = 0; i < options.steps; ++i) {
+        const float t = 1.f - float(i) / float(options.steps);
+        options.pack.knots.push_back((s * t) / (1.f + (s - 1.f) * t));
+      }
+      options.pack.knots.push_back(0.f);
     } else {
       options.pack.knots = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
     }
@@ -139,11 +148,47 @@ Options parse_options(const char* const* pairs, int count, const Options& base) 
   return resolved(parse(view, base));
 }
 
-std::vector<lora::File> loras_with(const Options& options, lora::Apply apply) {
+bool has_dit_adapter_tensors(const fs::path& path) {
+  if (path.empty() || !fs::exists(path)) return false;
+  try {
+    const Safetensors st(path);
+    for (const std::string& name : st.names()) {
+      if (name.starts_with("blocks.") || name.starts_with("diffusion_model.blocks.") ||
+          name.starts_with("model.diffusion_model.blocks.") || name.starts_with("final_layer.") ||
+          name.starts_with("model.diffusion_model.final_layer.")) {
+        return true;
+      }
+    }
+  } catch (...) {
+  }
+  return false;
+}
+
+bool same_file_path(const fs::path& a, const fs::path& b) {
+  if (a == b) return true;
+  std::error_code ec;
+  return fs::equivalent(a, b, ec) && !ec;
+}
+
+std::vector<lora::File> effective_loras(const Options& options, bool dwd_has_dit) {
+  std::vector<lora::File> files = options.loras;
+  if (dwd_has_dit) {
+    const bool already = std::any_of(files.begin(), files.end(),
+                                     [&](const lora::File& f) { return same_file_path(f.path, options.dwd_adapter); });
+    if (!already) files.push_back({.path = options.dwd_adapter, .strength = 1.f, .apply = lora::Apply::fold});
+  }
+  return files;
+}
+
+std::vector<lora::File> loras_with(std::span<const lora::File> all, lora::Apply apply) {
   std::vector<lora::File> files;
-  for (const lora::File& file : options.loras)
+  for (const lora::File& file : all)
     if (file.apply == apply) files.push_back(file);
   return files;
+}
+
+std::vector<lora::File> loras_with(const Options& options, lora::Apply apply) {
+  return loras_with(std::span<const lora::File>(options.loras), apply);
 }
 
 bool same(const std::vector<lora::File>& a, const std::vector<lora::File>& b) {
@@ -279,22 +324,30 @@ model::CalibrateProgress make_calibrate_cb(h3_progress_fn fn, void* ctx, int cc,
 void load_weights(h3_engine& e) {
   check_file(e.options.checkpoint, "checkpoint");
   for (const lora::File& file : e.options.loras) check_file(file.path, "LoRA");
+  if (!e.options.dwd_adapter.empty()) check_file(e.options.dwd_adapter, "DWD adapter");
   e.is_ready = false;
-  e.stack = lora::open(e.options.loras, model::linears());
+  const bool dwd_has_dit = has_dit_adapter_tensors(e.options.dwd_adapter);
+  const std::vector<lora::File> eff_loras = effective_loras(e.options, dwd_has_dit);
+  e.stack = lora::open(eff_loras, model::linears());
   e.model.vram_budget = e.options.vram_budget;
-  const std::vector<lora::File> fold_loras = loras_with(e.options, lora::Apply::fold);
+  const std::vector<lora::File> fold_loras = loras_with(std::span<const lora::File>(eff_loras), lora::Apply::fold);
   model::W4A4LoadOptions w4a4_opts{
       .w4a4_weights = e.options.w4a4_weights,
       .act_scales = {},
       .fold_loras = fold_loras,
+      .adapter_overlay = dwd_has_dit ? e.options.dwd_adapter : fs::path{},
       .vram_budget = e.options.vram_budget,
       .on_calibrate = {},
   };
+  if (dwd_has_dit) {
+    log("dwd_adapter", std::format("folding DiT adapter overlay + LoRA from {}", e.options.dwd_adapter.filename().string()));
+  }
   if (e.progress_fn && e.model.profile.precision.weights == linear::Format::int4 && e.options.w4a4_weights.empty()) {
     std::string cal_key;
     try {
       const fs::path act = linear::int4::find_act_scales({});
-      linear::int4::CacheKeyInputs key_in{.checkpoint = e.options.checkpoint, .fold_loras = {}, .act_scales = act};
+      linear::int4::CacheKeyInputs key_in{
+          .checkpoint = e.options.checkpoint, .fold_loras = {}, .act_scales = act, .adapter_overlay = w4a4_opts.adapter_overlay};
       for (const lora::File& lf : fold_loras) {
         std::error_code ec;
         const auto sz = fs::file_size(lf.path, ec);
@@ -480,7 +533,7 @@ void set(h3_engine& e, const char* const* pairs, int count) {
   const gpu::Profile profile = e.options.device == next.device && !e.is_ready ? e.model.profile : gpu::pick(gpu::read(next.device), next.overrides);
 
   const bool is_reload = !e.is_ready || next.checkpoint != e.options.checkpoint || next.device != e.options.device ||
-                         next.w4a4_weights != e.options.w4a4_weights ||
+                         next.w4a4_weights != e.options.w4a4_weights || next.dwd_adapter != e.options.dwd_adapter ||
                          profile.precision.weights != e.model.profile.precision.weights ||
                          !same(loras_with(next, lora::Apply::fold), loras_with(e.options, lora::Apply::fold));
   const bool is_rebranch = !same(loras_with(next, lora::Apply::branch), loras_with(e.options, lora::Apply::branch));
@@ -521,7 +574,8 @@ void set(h3_engine& e, const char* const* pairs, int count) {
       load_weights(e);
     } else {
       if (is_rebranch) {
-        e.stack = lora::open(e.options.loras, model::linears());
+        const bool dwd_has_dit = has_dit_adapter_tensors(e.options.dwd_adapter);
+        e.stack = lora::open(effective_loras(e.options, dwd_has_dit), model::linears());
         model::attach_branches(e.model, e.stack, e.stream);
       }
       if (is_ref_lora_changed) {
@@ -892,11 +946,15 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   ScopeGuard destroy_stream{[&] {
     if (stream) cudaStreamDestroy(stream);
   }};
-  const lora::Stack stack = lora::open(opts.loras, model::linears());
+  if (!opts.dwd_adapter.empty()) check_file(opts.dwd_adapter, "DWD adapter");
+  const bool dwd_has_dit = has_dit_adapter_tensors(opts.dwd_adapter);
+  const std::vector<lora::File> eff_loras = effective_loras(opts, dwd_has_dit);
+  const lora::Stack stack = lora::open(eff_loras, model::linears());
   model::W4A4LoadOptions w4a4_opts{
       .w4a4_weights = opts.w4a4_weights,
       .act_scales = {},
-      .fold_loras = loras_with(opts, lora::Apply::fold),
+      .fold_loras = loras_with(std::span<const lora::File>(eff_loras), lora::Apply::fold),
+      .adapter_overlay = dwd_has_dit ? opts.dwd_adapter : fs::path{},
       .vram_budget = opts.vram_budget,
       .on_calibrate = make_calibrate_cb(fn, ctx, cc, gpu_name, opts.vram_budget, stream,
                                         fs::path(out_path).filename().string()),

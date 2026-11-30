@@ -26,13 +26,9 @@ using bf16 = __nv_bfloat16;
 using Clock = std::chrono::steady_clock;
 using linear::Format;
 
-bool has_tensor(const Safetensors& file, std::string_view name) {
-  return std::ranges::find(file.names(), name) != file.names().end();
-}
-
 std::optional<std::string_view> w4a4_block_prefix(const Safetensors& file) {
-  if (has_tensor(file, "blocks.0.attn.qkv_proj.q_weight")) return std::string_view("");
-  if (has_tensor(file, "model.diffusion_model.blocks.0.attn.qkv_proj.q_weight")) return detail::root;
+  if (file.has("blocks.0.attn.qkv_proj.q_weight")) return std::string_view("");
+  if (file.has("model.diffusion_model.blocks.0.attn.qkv_proj.q_weight")) return detail::root;
   return std::nullopt;
 }
 
@@ -50,10 +46,7 @@ const char* dtype_name(Dtype d) {
   throw std::runtime_error("weights: unknown dtype");
 }
 
-std::string strip_diffusion_prefix(const std::string& key) {
-  constexpr std::string_view pfx = "diffusion_model.";
-  return key.starts_with(pfx) ? key.substr(pfx.size()) : key;
-}
+using detail::strip_diffusion_prefix;
 
 struct W4LayerViews {
   const TensorView* qw = nullptr;
@@ -118,35 +111,34 @@ std::vector<linear::int4::LayerSpec> build_calib_specs(const std::vector<lora::L
   return specs;
 }
 
-// Names of the 23 global + 300 block non-linear tensors copied verbatim during self-contained W4A4 export.
-std::vector<std::string> verbatim_non_block_names() {
-  const std::string r(detail::root);
+// Bare relative names of the 23 global + 300 block non-linear tensors copied during self-contained W4A4 export.
+std::vector<std::string> verbatim_non_block_rel_names() {
   std::vector<std::string> names = {
-      r + "adaln_t_table",
-      r + "rope.inv_freq",
-      r + "video_patch_proj.weight",
-      r + "video_patch_proj.bias",
-      r + "audio_patch_proj.weight",
-      r + "audio_patch_proj.bias",
-      r + "final_layer.norm.weight",
-      r + "final_layer.adaln_proj.linear.weight",
-      r + "final_layer.adaln_proj.linear.bias",
-      r + "final_layer.video_out.weight",
-      r + "final_layer.video_out.bias",
-      r + "final_layer.audio_out.weight",
-      r + "final_layer.audio_out.bias",
-      r + "token_refiner.final_norm.weight",
-      r + "condition_proj.bias",
+      "adaln_t_table",
+      "rope.inv_freq",
+      "video_patch_proj.weight",
+      "video_patch_proj.bias",
+      "audio_patch_proj.weight",
+      "audio_patch_proj.bias",
+      "final_layer.norm.weight",
+      "final_layer.adaln_proj.linear.weight",
+      "final_layer.adaln_proj.linear.bias",
+      "final_layer.video_out.weight",
+      "final_layer.video_out.bias",
+      "final_layer.audio_out.weight",
+      "final_layer.audio_out.bias",
+      "token_refiner.final_norm.weight",
+      "condition_proj.bias",
   };
   for (int i = 0; i < refiner_block_count; ++i) {
-    const std::string at = r + "token_refiner.blocks." + std::to_string(i) + ".";
+    const std::string at = "token_refiner.blocks." + std::to_string(i) + ".";
     names.push_back(at + "norm1.weight");
     names.push_back(at + "norm2.weight");
     names.push_back(at + "attn.q_norm.weight");
     names.push_back(at + "attn.k_norm.weight");
   }
   for (int i = 0; i < block_count; ++i) {
-    const std::string at = r + "blocks." + std::to_string(i) + ".";
+    const std::string at = "blocks." + std::to_string(i) + ".";
     names.push_back(at + "norm1.weight");
     names.push_back(at + "norm2.weight");
     names.push_back(at + "attn.q_norm.weight");
@@ -162,9 +154,10 @@ std::vector<std::string> verbatim_non_block_names() {
 bool has_w4a4_blocks(const Safetensors& file) { return w4a4_block_prefix(file).has_value(); }
 
 bool is_self_contained_w4a4(const Safetensors& file) {
-  return has_w4a4_blocks(file) && has_tensor(file, std::string(detail::root) + "adaln_t_table") &&
-         has_tensor(file, std::string(detail::root) + "token_refiner.final_norm.weight") &&
-         has_tensor(file, std::string(detail::root) + "condition_proj.weight");
+  const std::string r(detail::detect_root(file));
+  return has_w4a4_blocks(file) && file.has(r + "adaln_t_table") &&
+         file.has(r + "token_refiner.final_norm.weight") &&
+         file.has(r + "condition_proj.weight");
 }
 
 namespace detail {
@@ -192,7 +185,8 @@ int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem
       log("w4a4", "note: using explicit --w4a4-weights; fold --lora entries are not re-applied");
   } else {
     act_scales_path = linear::int4::find_act_scales(w4a4.act_scales);
-    linear::int4::CacheKeyInputs kin{.checkpoint = checkpoint, .act_scales = act_scales_path};
+    linear::int4::CacheKeyInputs kin{
+        .checkpoint = checkpoint, .fold_loras = {}, .act_scales = act_scales_path, .adapter_overlay = w4a4.adapter_overlay};
     for (const lora::File& lf : w4a4.fold_loras) {
       const std::uint64_t fsz = std::filesystem::exists(lf.path) ? std::filesystem::file_size(lf.path) : 0;
       kin.fold_loras.push_back({lf.path.filename().string(), lf.strength, fsz});
@@ -376,8 +370,21 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
     throw std::runtime_error(checkpoint.string() + ": checkpoint is already a self-contained W4A4 model");
   }
 
+  std::optional<Safetensors> overlay_owner;
+  if (!w4a4.adapter_overlay.empty()) overlay_owner.emplace(w4a4.adapter_overlay);
+
   Heap dummy_heap;
-  detail::Load l{.path = checkpoint, .file = file, .stack = stack, .heap = dummy_heap, .stream = stream};
+  detail::Load l{
+      .path = checkpoint,
+      .file = file,
+      .stack = stack,
+      .heap = dummy_heap,
+      .stream = stream,
+      .root = detail::detect_root(file),
+      .overlay_path = overlay_owner ? &w4a4.adapter_overlay : nullptr,
+      .overlay = overlay_owner ? &*overlay_owner : nullptr,
+      .overlay_root = overlay_owner ? detail::detect_overlay_root(*overlay_owner) : std::string_view(""),
+  };
   detail::check_counts(l);
 
   const std::vector<lora::Linear> linears = model::linears();
@@ -406,12 +413,16 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
     }
   }
 
-  const std::vector<std::string> verbatim_names = verbatim_non_block_names();
+  const std::vector<std::string> verbatim_rel = verbatim_non_block_rel_names();
+  std::vector<detail::ResolvedTensor> verbatim_resolved;
+  verbatim_resolved.reserve(verbatim_rel.size());
   std::vector<linear::int4::RawTensorSpec> prefix_specs;
-  prefix_specs.reserve(verbatim_names.size() + (linears.size() - block_linear_count));
-  for (const std::string& name : verbatim_names) {
-    const TensorView& v = file.at(name);
-    prefix_specs.push_back({name, dtype_name(v.dtype), v.shape, v.bytes});
+  prefix_specs.reserve(verbatim_rel.size() + (linears.size() - block_linear_count));
+  for (const std::string& rel : verbatim_rel) {
+    detail::ResolvedTensor res = detail::resolve_tensor(l, rel);
+    const TensorView& v = res.file->at(res.name);
+    prefix_specs.push_back({std::string(detail::root) + rel, dtype_name(v.dtype), v.shape, v.bytes});
+    verbatim_resolved.push_back(std::move(res));
   }
   for (std::size_t i = block_linear_count; i < linears.size(); ++i) {
     const lora::Linear& lin = linears[i];
@@ -457,8 +468,8 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
 
   linear::int4::W4A4StreamWriter writer(out_path, prefix_specs, specs, max_rank, group_size, "tela_w4a4_v1", true);
 
-  for (const std::string& name : verbatim_names) {
-    const TensorView& v = file.at(name);
+  for (const detail::ResolvedTensor& res : verbatim_resolved) {
+    const TensorView& v = res.file->at(res.name);
     writer.write_host(v.data, v.bytes);
   }
 
@@ -474,10 +485,11 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
   for (std::size_t i = block_linear_count; i < linears.size(); ++i) {
     const lora::Linear& lin = linears[i];
     const Format stored = detail::check_linear(l, lin);
-    const std::string name = "model." + lin.key + ".weight";
+    const std::string rel = strip_diffusion_prefix(lin.key);
     const bool is_patched = lora::factor_bytes(stack, lora::Apply::fold, lin.key) > 0;
     if (!is_patched && stored == Format::bf16) {
-      const TensorView& v = file.at(name);
+      const detail::ResolvedTensor res = detail::resolve_tensor(l, rel + ".weight");
+      const TensorView& v = res.file->at(res.name);
       writer.write_host(v.data, v.bytes);
     } else {
       detail::load_folded_fp32(l, lin);

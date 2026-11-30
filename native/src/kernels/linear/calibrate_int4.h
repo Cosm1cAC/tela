@@ -32,6 +32,7 @@ struct CacheKeyInputs {
   std::filesystem::path checkpoint;
   std::vector<CacheLoraEntry> fold_loras;
   std::filesystem::path act_scales;
+  std::filesystem::path adapter_overlay;
 };
 
 int calibration_group_size();

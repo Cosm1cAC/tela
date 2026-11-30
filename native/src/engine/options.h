@@ -44,6 +44,7 @@ struct Options {
   float cfg_scale = 0.0f;            // default CFG scale (<= 1.0 disables CFG)
   std::string prompt_neg;            // default negative prompt for CFG
   std::string sampler_name = "lcm";  // requested sampler name: lcm | euler | piflow
+  int steps = 0;                     // 0 = sampler default (4 for piflow, 6-knot default otherwise); >0 builds shifted schedule
   std::filesystem::path dwd_adapter; // optional pi-H3 DWD adapter safetensors path
   bool has_explicit_audio_mode = false;  // true if caller explicitly passed audio=...
   gpu::Overrides overrides;          // quant=, weights=, dense=, sparse=, residency=; unset fields come from gpu::pick

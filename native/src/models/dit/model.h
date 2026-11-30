@@ -189,6 +189,7 @@ struct W4A4LoadOptions {
   std::filesystem::path w4a4_weights;
   std::filesystem::path act_scales;
   std::vector<lora::File> fold_loras;
+  std::filesystem::path adapter_overlay;  // optional full-weight replacement overlay (e.g. LakonLab pi-H3 DWD adapter)
   std::size_t vram_budget = 0;  // 0 = auto (cudaMemGetInfo free - headroom); >0 = explicit VRAM ceiling in bytes
   CalibrateProgress on_calibrate;  // null = fall back to periodic stdout log lines
 };

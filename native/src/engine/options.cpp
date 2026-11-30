@@ -324,7 +324,14 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
     (key == "dense" ? options.overrides.dense : options.overrides.sparse) = named(key, value, attn::path_names);
   } else if (key == "residency") options.overrides.residency = named(key, value, gpu::residency_names);
   else if (key == "sampler") apply_sampler(options, key, value);
-  else if (key == "knots") options.pack.knots = parse_knots(key, value);
+  else if (key == "steps") {
+    options.steps = number<int>(key, value, value);
+    if (options.steps < 1) fail(key, value, "must be 1 or more");
+    options.pack.knots.clear();
+  } else if (key == "knots") {
+    options.pack.knots = parse_knots(key, value);
+    options.steps = 0;
+  }
   else if (key == "shift") {
     const std::vector<std::string_view> parts = split(value, '/');
     if (parts.size() != 2) fail(key, value, "wanted video/audio");

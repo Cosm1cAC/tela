@@ -479,6 +479,10 @@ std::string compute_cache_key(const CacheKeyInputs& in) {
     sha.update_str("|lora=");
     sha.update_str(s);
   }
+  if (!in.adapter_overlay.empty()) {
+    sha.update_str("|overlay=");
+    hash_file_head_tail(sha, in.adapter_overlay);
+  }
   sha.update_str("|act_scales=");
   hash_file_full(sha, in.act_scales);
   return sha.hex16();

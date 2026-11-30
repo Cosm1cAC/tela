@@ -106,6 +106,10 @@ Safetensors::Safetensors(Safetensors&& other) noexcept
   other.map_bytes_ = 0;
 }
 
+bool Safetensors::has(std::string_view name) const {
+  return tensors_.find(std::string(name)) != tensors_.end();
+}
+
 const TensorView& Safetensors::at(std::string_view name) const {
   const auto found = tensors_.find(std::string(name));
   if (found == tensors_.end()) fail(file_, "no tensor " + std::string(name));

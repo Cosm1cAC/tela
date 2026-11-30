@@ -49,7 +49,7 @@ constexpr int k_time_shift = 2;
 constexpr int k_ring = 2;
 constexpr int k_rope_pairs = 24;  // 8 per axis (t, y, x)
 constexpr float k_rope_theta = 100.f;
-constexpr float k_dit_norm_eps = 1e-6f;
+constexpr float k_dit_norm_eps = 1e-5f;
 constexpr float k_dec_eps = 1e-5f;
 
 // Sol's affine RGB color codec: raw * std + mean -> [-1, 1] (sol_h3.py).

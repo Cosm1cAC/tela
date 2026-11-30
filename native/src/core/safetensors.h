@@ -33,6 +33,7 @@ class Safetensors {
   Safetensors& operator=(const Safetensors&) = delete;
   Safetensors(Safetensors&& other) noexcept;
 
+  bool has(std::string_view name) const;
   const TensorView& at(std::string_view name) const;  // throws "<file>: no tensor <name>"
   const std::vector<std::string>& names() const { return names_; }
 
