@@ -44,15 +44,21 @@ jobs:
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
 
-      - name: Install Windows CUDA 12.8 Toolkit
+      - name: Install Windows CUDA 12.8.1 Toolkit
         if: runner.os == 'Windows'
-        uses: Jimver/cuda-toolkit@v0.2.25
-        with:
-          cuda: "12.8.1"
-          method: network
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvml_dev"]'
-          use-github-cache: false
-          use-local-cache: false
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = "$env:RUNNER_TEMP\cuda_12.8.1_windows_network.exe"
+          curl.exe -fsSL "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe" -o $installer
+          $p = Start-Process -FilePath $installer -ArgumentList "-s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8 nvml_dev_12.8" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA 12.8.1 installer failed with exit code $($p.ExitCode)" }
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe not found at $cudaPath\bin\nvcc.exe" }
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_PATH_V12_8=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDACXX=$cudaPath\bin\nvcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Setup MSVC 2022 environment
         if: runner.os == 'Windows'
@@ -69,6 +75,11 @@ jobs:
             EXTRA_FLAGS+=(
               -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
               -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+            )
+          else
+            EXTRA_FLAGS+=(
+              -DCMAKE_C_COMPILER=cl
+              -DCMAKE_CXX_COMPILER=cl
             )
           fi
           cmake -S native -B build -G Ninja \
