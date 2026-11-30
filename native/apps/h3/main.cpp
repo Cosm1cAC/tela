@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <ctime>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -44,13 +45,14 @@ struct QuantizeCli {
 
 std::string usage_text() {
   return
-      "usage: tela render [--ref <path>[:<size>] ...] --prompt <text|@file> [--prompt-neg <text|@file>] [--cfg <float>] [--sampler <lcm|euler|piflow>] [--size <0.92mp|WxH>] [--audio forced|generate|none] [--lora none|file[:s[:fold|branch|ref]]] [--ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]]] [--ref-mask <path>] [--dwd-adapter <path>] [--frames n] [--seed n] -o out.mp4|out.png|folder/ [--quant <part>=<type> ...] [--key value ...]\n"
+      "usage: tela render [--ref <path>[:<size>] ...] --prompt <text|@file> [--prompt-neg <text|@file>] [--cfg <float>] [--sampler <lcm|euler|piflow>] [--size <0.92mp|WxH>] [--audio forced|generate|none] [--lora none|file[:s[:fold|branch|ref]]] [--ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]]] [--ref-mask <path>] [--dwd-adapter <path>] [--frames n] [--seed n] [-o out.mp4|out.png|folder/] [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--key value ...]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
       "       tela quantize --in <checkpoint> -o <out.safetensors> [--lora ...] [--models <dir>] [--device <n>]\n"
       "       tela --version\n"
       "quant: repeatable --quant <part>=<type> (dit=bf16|int8|int4|w4a8, dense=bf16|f16|fp8|int8, sparse=fp8|int8, vae-enc=int8|fp16, vae-dec=int4|int8, text=int8|int4, audio=fp32)\n"
+      "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/)\n"
       "vram:  --vram-budget <auto|6gb|8gb|12gb|16gb|24gb|<MiB>mb|<GiB>gb> [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global]\n"
       "hud:   --preview <auto|on|off> (default auto: live monochrome Sfumato preview HUD on TTY stderr)\n"
       "env:   H3_MODELS (default ~/ComfyUI/models if present), H3_CACHE (default ~/.cache/h3 for W4A4 auto-calibration)";
@@ -149,7 +151,7 @@ Cli parse(const std::vector<std::string>& args) {
       if (const auto first = line.find_first_not_of(" \t\r"); first != std::string::npos && line[first] != '#')
         cli.guides.push_back(line.substr(first, line.find_last_not_of(" \t\r") - first + 1));
   }
-  if (cli.output.empty()) usage("-o is missing");
+  if (cli.output.empty() && !cli.request.empty()) usage("-o is missing");
   return cli;
 }
 
@@ -265,16 +267,47 @@ void render_request(const Cli& cli) {
   write_safetensors(cli.output, std::vector<std::pair<std::string, TensorView>>{{"video", latent}});
 }
 
+fs::path default_output_dir() {
+  if (const char* env = std::getenv("TELA_OUTPUT_DIR"); env && *env) return fs::path(env);
+  const fs::path home = os::home_dir();
+  return home.empty() ? fs::path("tela-output") : (home / "tela-output");
+}
+
+std::string timestamp_stem(std::uint64_t seed) {
+  const std::time_t now = std::time(nullptr);
+  std::tm tm_buf{};
+#if defined(_WIN32)
+  localtime_s(&tm_buf, &now);
+#else
+  localtime_r(&now, &tm_buf);
+#endif
+  char buf[32]{};
+  std::strftime(buf, sizeof(buf), "%Y%m%d_%H%M%S", &tm_buf);
+  return std::string("tela_") + buf + "_s" + std::to_string(seed);
+}
+
 std::vector<fs::path> outputs_of(const Cli& cli) {
-  if (cli.guides.size() <= 1) return {cli.output};
+  const fs::path out = cli.output.empty() ? default_output_dir() : cli.output;
+  if (cli.guides.size() <= 1) {
+    const std::string raw = out.string();
+    const bool trailing_sep = !raw.empty() && (raw.back() == '/' || raw.back() == '\\');
+    const bool treat_as_dir = cli.output.empty() || trailing_sep || fs::is_directory(out) || !out.has_extension();
+    if (treat_as_dir) {
+      fs::create_directories(out);
+      const char* ext = (cli.frames == 1) ? ".png" : ".mp4";
+      return {out / (timestamp_stem(cli.seed) + ext)};
+    }
+    if (const fs::path parent = out.parent_path(); !parent.empty()) fs::create_directories(parent);
+    return {out};
+  }
   std::vector<fs::path> files;
   std::set<std::string> stems;
   for (const fs::path& guide : cli.guides) {
     if (!stems.insert(guide.stem().string()).second)
       throw std::runtime_error("two guides are named " + guide.stem().string() + ": a batch names its files after them");
-    files.push_back(cli.output / (guide.stem().string() + ".mp4"));
+    files.push_back(out / (guide.stem().string() + ".mp4"));
   }
-  fs::create_directories(cli.output);
+  fs::create_directories(out);
   return files;
 }
 
