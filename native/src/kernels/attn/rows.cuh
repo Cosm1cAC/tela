@@ -32,7 +32,7 @@ __device__ __forceinline__ uint32_t pack_s8x4(float a, float b, float c, float d
 __device__ __forceinline__ void load_head_row(const __nv_bfloat16* base, const __nv_bfloat16* norm, const Source& src,
                                               int e, int h, int lane, float (&x)[4]) {
   unpack_bf16x4(*reinterpret_cast<const uint2*>(base + e * src.row_stride + h * src.head_stride + 4 * lane), x);
-  if (src.input != Input::qkv) return;
+  if (src.input != Input::qkv || (src.reuse_tail && e >= src.queries)) return;
   float ss = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3];
 #pragma unroll
   for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);

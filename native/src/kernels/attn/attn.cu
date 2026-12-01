@@ -51,7 +51,7 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
     throw std::runtime_error("attend: active_rows " + std::to_string(plan.rows.active_rows) + " outside [1, " +
                              std::to_string(args.rows) + "]");
   Source src = source(args, plan.rows.active_rows);
-  if (plan.rows.reuse == Reuse::load) src.input = Input::normed;  // reuse: plan::make filled post-RoPE qkv
+  if (plan.rows.reuse == Reuse::load) src.reuse_tail = true;  // reuse: tail [active_rows, rows) has cached post-RoPE K/V
   switch (plan.keys) {
     case Keys::routed: return attend_routed(args, plan, src, stream);
     case Keys::listed: throw std::runtime_error("attend: listed key tiles are not implemented yet");

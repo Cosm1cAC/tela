@@ -89,7 +89,7 @@ attn::Plan make_spark(const Settings& settings, const Position& at, const attn::
   auto* key_permutation = reinterpret_cast<std::int32_t*>(static_cast<char*>(scratch) + perm_stride);
   const attn::Domain domain{.rows = order, .samples = q_samples, .video_tokens = sparse, .heads = heads};
   attn::Source src = attn::source(args, rows.active_rows);
-  if (rows.reuse == attn::Reuse::load) src.input = attn::Input::normed;
+  if (rows.reuse == attn::Reuse::load) src.reuse_tail = true;
   // Cross-step reblock reuse: any computed Spark step whose previous step was cached restores key_permutation via H2D
   // (leaving cached_step unchanged so the following step recomputes & stores); survives step-cache (tea/taylor) skips.
   if (reblock_cache) reblock_cache->wait_d2h(stream);

@@ -260,8 +260,13 @@ void quantize_and_summarize_kv(const Source& src, const Dims& dims, const std::i
       else launch_summarize<true, false, false>(src, dims, key_permutation, order, b, h0, g_heads, stream);
     }
   } else {
-    if (is_fp8_v) launch_summarize<false, true, false>(src, dims, key_permutation, order, b, h0, g_heads, stream);
-    else launch_summarize<false, false, false>(src, dims, key_permutation, order, b, h0, g_heads, stream);
+    if (is_fp8_v) {
+      if (fuse_pool) launch_summarize<false, true, true>(src, dims, key_permutation, order, b, h0, g_heads, stream);
+      else launch_summarize<false, true, false>(src, dims, key_permutation, order, b, h0, g_heads, stream);
+    } else {
+      if (fuse_pool) launch_summarize<false, false, true>(src, dims, key_permutation, order, b, h0, g_heads, stream);
+      else launch_summarize<false, false, false>(src, dims, key_permutation, order, b, h0, g_heads, stream);
+    }
   }
 }
 

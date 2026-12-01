@@ -34,6 +34,7 @@ struct Source {
   const __nv_bfloat16* rope = nullptr;    // [rows, 48, 2, 2], engine row order
   float eps = 0;
   int queries = 0;                        // engine rows [0, queries) have q (Rows::active_rows)
+  bool reuse_tail = false;                // when true with Input::qkv, engine rows [queries, rows) already hold post-RoPE K
 };
 
 // The dense paths' operands in kernel row order, tile by tile (64 rows), written by prepare_dense. K is shared by every

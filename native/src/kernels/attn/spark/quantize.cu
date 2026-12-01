@@ -159,6 +159,7 @@ __global__ void quantize_pool(const float* pool_mean, const float* k_mean, std::
 // Fused production Input::qkv kernel: combines quantize_q (100% exact) + exact per-head V peak in sequential
 // engine-row order (permutation-invariant max, zero perm/order lookup!) + 32-tile sampled K center (reusing e_q &
 // L1-hot rope[e_q]). Eliminates the entire reduce_kv K read (435 MB/blk) and rope L2 miss (652 MB/blk on 3090).
+template <bool is_qkv>
 __global__ void __launch_bounds__(gather_threads)
     quantize_q_vpeak_samplek_kernel(const Source src, Buffers b, const std::int32_t* query_permutation,
                                     const std::int32_t* order, int rows, int queries, int tiles, int padded,
@@ -177,9 +178,17 @@ __global__ void __launch_bounds__(gather_threads)
   for (int t = warp; t < len; t += gather_warps) {
     const int e = map_row(t0 + t, query_permutation, order, rows, video_tokens, h);
     float x[4] = {0.f, 0.f, 0.f, 0.f};
-    if (e < queries) load_head_row(src.q, src.q_norm, src, e, h, lane, x);
-    const uint2 packed = pack_bf16x4(x);
-    unpack_bf16x4(packed, x);
+    uint2 packed;
+    if constexpr (is_qkv) {
+      if (e < queries) load_head_row(src.q, src.q_norm, src, e, h, lane, x);
+      packed = pack_bf16x4(x);
+      unpack_bf16x4(packed, x);
+    } else {
+      packed = (e < queries)
+                   ? *reinterpret_cast<const uint2*>(src.q + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane)
+                   : make_uint2(0u, 0u);
+      unpack_bf16x4(packed, x);
+    }
     *reinterpret_cast<uint2*>(staged + t * head_dim + 4 * lane) = packed;
 
     float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
@@ -200,8 +209,14 @@ __global__ void __launch_bounds__(gather_threads)
 
     if (do_k) {
       float kx[4];
-      load_head_row(src.k, src.k_norm, src, e, h, lane, kx);
-      unpack_bf16x4(pack_bf16x4(kx), kx);
+      if constexpr (is_qkv) {
+        load_head_row(src.k, src.k_norm, src, e, h, lane, kx);
+        unpack_bf16x4(pack_bf16x4(kx), kx);
+      } else {
+        unpack_bf16x4(
+            *reinterpret_cast<const uint2*>(src.k + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane),
+            kx);
+      }
 #pragma unroll
       for (int c = 0; c < 4; ++c) ksum[c] += kx[c];
     }
@@ -323,8 +338,13 @@ void quantize_qkv_fast(const Source& src, const Dims& dims, const std::int32_t* 
                        const std::int32_t* order, const Buffers& b, int h0, int g_heads, cudaStream_t stream) {
   const int k_stride = dims.tiles > k_sample_target ? std::max(1, dims.tiles / k_sample_target) : 1;
   const int n_samples = (dims.tiles + k_stride - 1) / k_stride;
-  quantize_q_vpeak_samplek_kernel<<<dim3(dims.tiles, g_heads), gather_threads, 0, stream>>>(
-      src, b, query_permutation, order, dims.rows, dims.queries, dims.tiles, dims.padded, dims.video_tokens, h0, k_stride);
+  if (src.input == Input::qkv) {
+    quantize_q_vpeak_samplek_kernel<true><<<dim3(dims.tiles, g_heads), gather_threads, 0, stream>>>(
+        src, b, query_permutation, order, dims.rows, dims.queries, dims.tiles, dims.padded, dims.video_tokens, h0, k_stride);
+  } else {
+    quantize_q_vpeak_samplek_kernel<false><<<dim3(dims.tiles, g_heads), gather_threads, 0, stream>>>(
+        src, b, query_permutation, order, dims.rows, dims.queries, dims.tiles, dims.padded, dims.video_tokens, h0, k_stride);
+  }
   CUDA_CHECK(cudaGetLastError());
   reduce_anchor_kmean_vscale<<<g_heads, threads, 0, stream>>>(b, dims.tiles, dims.video_tokens, dims.padded, h0, n_samples);
   CUDA_CHECK(cudaGetLastError());

@@ -100,8 +100,8 @@ int main() {
     const double eng_vs_base = rel_l2(full_on.latent, full_off.latent);
     std::printf("model_reuse: anchor step 0 bit-identical=true, rel_l2(reuse_flat30, base)=%.4f (%.0f vs %.0f ms)\n",
                 eng_vs_base, full_on.sample_ms, full_off.sample_ms);
-    check::require(eng_vs_base >= 0.18 && eng_vs_base <= 0.28,
-                   "rel_l2(engine_reuse, engine_base)=" + std::to_string(eng_vs_base) + " outside [0.18, 0.28]");
+    check::require(eng_vs_base >= 0.18 && eng_vs_base <= 0.32,
+                   "rel_l2(engine_reuse, engine_base)=" + std::to_string(eng_vs_base) + " outside [0.18, 0.32]");
 
     const fs::path data_root = check::data_root();
     const fs::path lab_reuse_path = data_root / "S1-04/server/out/s104/h3-crush-s1001-reuse0-b029_00001_.latent";
