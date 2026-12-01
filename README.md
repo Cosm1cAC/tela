@@ -24,7 +24,7 @@
 
 # tela
 
-**Bare-metal C++20/CUDA inference engine for the entire MiniMax-H3 family (`Ref2VA`, `FL2VA`, `MiniMax-H3-Image`, and `pi-H3`) — zero Python, zero PyTorch, zero `libtorch`.**
+**Made for the agentic era — bare-metal C++20/CUDA inference engine for the entire MiniMax-H3 family (`Ref2VA`, `FL2VA`, `MiniMax-H3-Image`, and `pi-H3`) — zero Python, zero PyTorch, zero `libtorch`.**
 Beats ComfyUI 0.45 (`SageAttention` + `comfy-aimdo`) on every modality in 100% measured apples-to-apples dense benchmarks, cuts VRAM by **27%–43%** with calibrated **11.8 GB INT4/W4A8** checkpoints, and streams the full ~54B stack cleanly down to **6 GB VRAM** with zero OOMs.
 
 | Live RTX 4090 CLI HUD · Still (35mm Flash · 411 TOPS) | Live RTX 4090 CLI HUD · Video (`W4A4` 11.9 GB) |
