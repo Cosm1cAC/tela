@@ -17,6 +17,8 @@
   &nbsp;·&nbsp;
   <a href="docs/calibration.md"><strong>Calibration</strong></a>
   &nbsp;·&nbsp;
+  <a href="docs/tricks.md"><strong>88 Engineering Tricks</strong></a>
+  &nbsp;·&nbsp;
   <a href="skills/tela/SKILL.md"><strong>Agent Skill</strong></a>
 </p>
 
@@ -393,12 +395,12 @@ tela render \
   --prompt "Handheld iPhone selfie in a sunlit room, woman speaking warmly: <d>[English] Today we finally closed our first deal.</d> || Handheld iPhone selfie in the same sunlit room, woman smiling excitedly: <d>[English] Two thousand dollars a month, all from cold outreach.</d>" \
   -o talking_2win.mp4
 
-# Example B: Structured timed-beat prompt — "(at X.X s)" beats slice & rebase automatically per window
+# Example B: Multi-window script file (@script_15s.txt with " || " delimiters) over 15 s (362 f)
 tela render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors --quant dit=int8 --lora none \
   --sampler euler --cfg 1.0 --shift 6/3 --size 736x1312 --frames 362 --audio generate \
   --window-frames 141 --window-overlap 39 --window-blend auto \
-  --prompt @timed_script_15s.txt -o timed_15s.mp4
+  --prompt @script_15s.txt -o timed_15s.mp4
 ```
 
 ### Swapping Weights, Precision & LoRAs
@@ -481,45 +483,45 @@ Want **11.77 GB** MiniMax-H3 `W4A4` & `W4A8` inside ComfyUI with **zero `nvcc` a
 
 ---
 
-## Complete Feature Inventory
+## What's Under the Hood — Engineering Tricks
 
-Everything engineered from scratch in C++20/CUDA inside `tela`:
+Everything engineered from scratch in bare-metal C++20/CUDA inside `tela`.  
+👉 **[Read the full code-verified catalog of all 88 engineering tricks (`docs/tricks.md`)](docs/tricks.md)** — every single kernel, memory/PCIe, quantization, attention, caching, VAE, text-encoder, and HUD technique linked directly to exact `file:line` in the codebase.
 
-### 1. Quantization & Calibration
-- **Full-Hessian Coupled HSVDQuant + Hadamard-Domain GPTQ (`tools/calibrate_full_hessian.py`):** 200 empirical `[K, K]` Hessians `H = E[XᵀX]` across 18 multi-domain clips × 6 timesteps (295.3M token evaluations), coupled alternating deflation (`g=256, r=32, T=3`) with Group-ActOrder — cuts Hessian error by −56.69%, free-run `rel_l2` by −29.6%, and boosts held-out OOD PSNR by +3.13 dB (+0.096 SSIM).
-- **Modality-Balanced Audio-Video Calibration (`native/assets/h3-act-scales.safetensors`):** Balances trace-normalized video + pure-audio Hessians (`lam = 0.15`) and ratio-capped `av15_c4` activation scales to eliminate 25×–52× audio SwiGLU blind spots in `blocks.41..49` — cuts `FL2VA` audio Hessian error by **−68.7% (3.19×)** and enables a 50/50-resident 11.8 GB `FL2VA` INT4/W4A8 checkpoint up to 25 s single-pass on 24 GB GPUs.
-- **Single Self-Contained 11.77 GB INT4 Format (`tela quantize`):** Packs quantized weights, per-group scales, Walsh-Hadamard `H_256` smooth vectors, and rank-32 BF16 SVD factors into one `.safetensors` file that loads in **1.02 s** (0 s calibration) and drives both `W4A4` and `W4A8`.
-- **Dual-Mode LoRA Engine (`:fold`, `:branch`, `:ref`):** Zero-overhead weight folding on INT8/custom INT4 (`:fold`), runtime BF16 branch adapters on immutable INT4 checkpoints (`:branch`), and ref-row-only streamed branches for CodecOPSD (`:ref`).
+### 1. Memory, PCIe, VMM & Zero-OOM Streaming
+- **2 MiB Hugepage-Aligned Pinned RAM + Async Double-Buffered `Ring` Streaming:** Over-maps and trims anonymous memory to 2 MiB boundaries with `MADV_HUGEPAGE` (Linux) / 2 MiB `VirtualAlloc` (Windows) + `cudaHostRegisterPortable` to eliminate 4 KiB IOTLB thrashing; streams DiT blocks (`0/50` to `50/50` resident), Qwen3-VL, Video VAE, and `:ref` LoRAs over a dedicated `cudaStreamNonBlocking` copy stream (`26.9 GB/s` 4090 / `24.0 GB/s` 3090) using pointer-rebasing (`rebase_block`) and direct-to-host unmapped tail loading — fitting the full ~54B stack inside **6 GB VRAM** (`5.44–5.56 GiB` net peak, `+0.0–0.6%` DiT overhead, `R=0/50` floor at `3.61 GiB`).
+- **CUDA Driver VMM Virtual-Address Heap (`cuMemAddressReserve`) & Instant `POST /free`:** Maps/unmaps physical VRAM pages at fixed virtual addresses so zero pointers ever rebuild on `park()`/`restore()`, snapshots read-only weights to pinned RAM only once (`host_valid_`), auto-parks DiT heaps during heavy encode/decode/DWD, and reclaims **12.69 GiB** on demand (`POST /free`) with 473 ms restore and **0 MiB drift** over 10 renders.
+- **Lifetime-Aware Interval-Coloring VRAM Arena & Disjoint-Tail Buffer Aliasing:** Packs all 7 DiT phases into one `cudaMalloc` via greedy interval coloring (`place`), aliases `b.h1` / `b.codes_qkv` / reblock / Spark scratch in `attn_workspace`'s prefix while keeping `b.qkv` disjoint in the tail, shrinks `b.y` & `b.h2` to text-only width on fused paths, reuses the idle `stream_ring` for offloaded BF16 `token_refiner` (0 MiB extra VRAM), and uses dual-mode `Bump::measure()`/`over()` so sizing and runtime layout can never diverge.
+- **Cold-Load & OS Hygiene:** 4-thread double-buffered `2×64 MiB` `PinnedUploader` (~1.02 s cold load for 11.77 GB), zero-copy `mmap` safetensors with `MADV_SEQUENTIAL`/`MADV_DONTNEED`, `posix_spawnp` (avoiding `fork()` COW stalls over pinned CUDA pages), and hardware-fact-driven GPU dispatch (`cc`, `sms`, `l2`, `has_fp8` — never GPU names).
 
-### 2. Custom Zero-Spill CUDA Kernels (0 Spills across 161 Kernels on `sm_86` & `sm_89`)
-- **Hand-Tuned PTX `W4A4` GEMM (`mma.m16n8k64.s32.s4.s4`):** Packed `__half2` epilogue accumulators, `cp.async` double-buffered shared-memory pipelines, fused rank-32 BF16 SVD residual & DualSwiGLU activation — **1,003.8 TOPS** isolated on RTX 4090.
-- **Native `W4A8` Mixed-Precision GEMM (`mma.m16n8k32.s32.s8.s8`):** 9-instruction SWAR signed `s4→s8` register unpack reading the exact same INT4 weights with 8-bit dynamic activations (408–424 TOPS on 4090, 146–158 TOPS on 3090).
-- **Fused Online Quantization + Walsh-Hadamard `H_256`:** Warp-shuffle butterfly Walsh-Hadamard transform fused directly with per-group absmax reduction and INT4/INT8 packing in a single kernel launch.
-- **Fused QKV→Attention HBM Elision & DualSwiGLU:** Eliminates intermediate global-memory round-trips across all 50 DiT blocks.
+### 2. Quantization, Calibration & Tri-Mode LoRA
+- **Full-Hessian Coupled HSVDQuant + Hadamard-Domain GPTQ + Group-ActOrder (`tools/calibrate_full_hessian.py`):** 200 empirical `[K, K]` Hessians `H = E[XᵀX]` across 18 multi-domain clips × 6 timesteps (295.3M token evaluations), coupled alternating deflation (`g=256, r=32, T=3`) with Group-ActOrder — cuts Hessian error by **−56.69%**, free-run `rel_l2` by **−29.6%**, and boosts held-out OOD PSNR by **+3.13 dB** (+0.096 SSIM).
+- **Per-Modality Audio+Video Balanced Calibration (`native/assets/h3-act-scales.safetensors`):** Balances trace-normalized video + pure-audio Hessians (`lam = 0.15`) and ratio-capped `av15_c4` activation scales to eliminate 25×–52× audio SwiGLU blind spots in `blocks.41..49` — cuts `FL2VA` audio Hessian error by **−68.7% (3.19×)** and keeps 11.78 GB `FL2VA` **50/50 resident** up to 25 s single-pass on 24 GB GPUs.
+- **Single Self-Contained `11.77–11.78 GB` Format & Zero-Python On-GPU Calibrator (`tela quantize`):** Drives **both** `W4A4` and `W4A8` with zero conversion (1.02 s load), pre-folds `1/smooth_scale` into `lora_down`, embeds a standalone FP64 Cyclic Jacobi SVD (zero `cuSOLVER`/Python) + FIPS 180-4 SHA-256 disk cache + `<200 MB` RAM atomic streaming writer.
+- **Tri-Mode LoRA Engine (`:fold`, `:branch`, `:ref`):** Zero-scratch tiled BF16-exact `:fold` with deterministic CRC-32 stochastic rounding, runtime `:branch` with a dedicated rank-1 slider fast-path & strip-mined 2048-row SwiGLU (`56 MiB` cap), and 0-VRAM-persistent 2-slot hugepage-streamed `:ref` with slice-only RMSNorm.
 
-### 3. Attention & Token Pruning
-- **Spark-H3 Block-Sparse Attention (`2d/20%`):** `<48 KB` SMEM `reblock`, pinned-host `ReblockCache` prefetch, and Stage-2 Online Softmax PV-Skip for multi-frame video; auto-gates dense below `min_rows = 12,288` (`1.5–8 MP` stills lossless dense by default; `--spark-min-rows 0` saves −11.2% DiT at 8 MP).
-- **SageAttention FP8 (`sm_89`) & Tile-Median INT8 (`sm_86`):** Full-rate `mma.m16n8k32.f16.e4m3` P·V on Ada and tile-median-centered INT8 P·V on Ampere.
-- **Opt-In Reference-Token Pruning (`--ref-tokens`, `--ref-mask`):** H.264 motion-vector & residual **CodecOPSD** (`--ref-tokens codec[:drop]`), training-free 3-tier **PCRG** (`--ref-tokens pcrg[:drop[:sigma]]`), and arbitrary foreground keep masks (`--ref-mask`).
-- **Opt-In Step Caching (`--step-cache`):** Supports `reuse` (LCM-safe reference-row KV reuse), `tea`, and `taylor` (off by default). On multi-step Euler (`steps >= 12`), `--step-cache tea --step-cache-thresh 0.30` protects 24% warmup + 20% cooldown and gates both video & audio `rel_l1` (skipping 8–9/25 steps across BF16, INT8, W4A8, and W4A4 with 0 extra VRAM).
+### 3. Custom Zero-Spill CUDA Kernels (0 Spills across 161 Kernels on `sm_86` & `sm_89`)
+- **1,004-TOPS Hand-Tuned PTX `W4A4` GEMM (`mma.m16n8k64.s32.s4.s4`):** `BM=256, BN=128, BK=256` inside aliased `99.8 KB` SMEM, **`1/64`-scaled `__half2` accumulators** (halving register pressure to cache full `fa`/`fb` with 0 spills), zero-instruction `ptxas` barrier preventing register hoisting, and fused rank-32 BF16 SVD residual + DualSwiGLU + bias + gated residual add (`multiply_gate`).
+- **Native PTX `W4A8` GEMM (`mma.m16n8k32.s32.s8.s8`):** 9-instruction SWAR signed `s4→s8` unpack hidden between `ks=0`/`ks=1` MMA bursts in a 4-stage A / 2-stage unpacked B SMEM ring (408–424 TOPS on 4090, 146–158 TOPS on 3090).
+- **Mega-Fused Quantization, SwiGLU & L2-Adaptive Swizzling:** Single-launch `AdaLN + Residual + Smooth + H_256 + Quant + r=32 lora_down` (split-K HMMA, 4 CTAs/SM), CVT-free IEEE-754 `+1.5 × 2²³` rounding, zero-HBM-roundtrip fused `FC1 → DualSwiGLU → FC2 INT4 Quant`, custom INT8 CUTLASS EVT `VisitorGateGather`, persistent resident-block AdaLN/RMSNorm, and L2-adaptive CTA swizzling (`sm_86` N-serpentine vs `sm_89` M-grouped).
+- **Custom 3D Conv & BF16 FlashAttention-2:** Full-rate FP16-acc 3D implicit-GEMM conv fusing online GroupNorm moment emission (`EmitMoments`), Welford+Chan two-stage GroupNorm + 4× strided peak scan, and custom BF16 FlashAttention-2 (`D=64, 72, 128`) with 176 B bank-free ViT stride and reverse causal tile scheduling.
 
-### 4. Video VAE, Audio VAE & Decoder-Free `pi-H3`
-- **Native 2D `MiniMaxH3ImageVAE` (`--image-vae auto|off|<path>`, Stills Only):** 24-layer 1024-dim lossless FP16 decoder (`1.11 GB`, **60.05–61.74 dB** vs PyTorch FP16; `386 MiB` Ring mode bit-exact `99.0 dB`) auto-selected for `--frames 1` stills (`0.38 s` at 8.09 MP, `0.73 s` at 16.15 MP on 4090 — **8.2–8.7× faster** than 3D Video VAE and **−68% 16 px grid** with `ostris_h3_image_vae_fp16.safetensors`; never used for video).
-- **TileShare ViT3D Video VAE Decoder (`k=6`):** Resident 1.22 GB W4A4/INT8 ViT3D decoder matching Reference PyTorch FP16 to **53.4–58.8 dB PSNR** under `--quant vae-dec=int8`, and **1.41× faster** (`1.29 s` 4090 / `3.27 s` 3090 for 73 f 0.92 MP) under `vae-dec=int4` with TileShare.
-- **Native Stanford `pi-H3` Full Adapter + `SolH3DWDHead` (`--sampler piflow --steps 2|4|8 --dwd-adapter`):** Automatically loads bare-prefix `minimax_h3_fl2va_pruned_int8_convrot.safetensors` and applies all 544 adapter tensors (97 full-rank DiT overrides across `adaln_proj`, `blocks.46..49`, and `final_layer` + 276 F16/BF16 rank-64 LoRAs + 171 `SolH3DWDHead` 8-block `NonCausalViT3DDecoder` weights, **51.72 dB PSNR** vs PyTorch) bypassing the 2.4B Video VAE Decoder completely (**1.73× faster** than PyTorch `ComfyUI-piFlow`, with full 32 kHz BigVGAN stereo audio).
-- **Chunked BigVGAN Stereo Audio VAE:** Supports `--audio forced` (pin guide soundtrack), `--audio generate` (joint DiT + BigVGAN 32 kHz stereo AAC), `--audio <path>`, or `--audio none`.
+### 4. Attention, Token Pruning & Step/Encode Caching
+- **SageAttention FP8 (`sm_89`) & Tile-Median INT8 (`sm_86`):** Signed `H_128` Q/K rotation (4× lower worst-head error), softmax-shift-invariant 31-tile K-centering, single-pass K+V quantize + bank-free `V^T`, reverse KV traversal settling softmax `m` on tile 0, SpargeAttn Stage-2 PV-Skip, CVT-free `0x4B400000` `int32→float`, `__dp4a` softmax sums, and 12-warp fused QK+EX2+pack CTAs.
+- **Spark-H3 Block-Sparse Attention (`2d/20%`) & `ReblockCache`:** Fused `quantize_qkv_fast` + `quantize_summarize_kv` (`fuse_pool`, SMEM `e_row`), zero-alloc score→index aliasing + 2-pass parallel radix top-k + unrouted bitmap, split sparse/dense-sink exact kernels with direct engine-order scatter, native GPU Landmark-Tree Reblock (`18.4 KB` packed Cholesky + warp-shuffle bitonic sort), async cross-step `ReblockCache` (halving reblock calls `4×→2×`), and `min_rows = 12,288` auto-dense gate keeping `1.5–8.09 MP` stills lossless dense.
+- **Contiguous-Tail Layout, Reference Pruning & Caching:** Stable `layout::regroup` making skipped ref rows a zero-gather `M = active_rows` slice; single-slot `176 MiB` `ReuseCache` + warp-ballot query compaction; native C++ H.264 **CodecOPSD** (`--ref-tokens codec`) & training-free 3-tier **PCRG** with 8-neighbor foreground closing (`--ref-tokens pcrg`); audio-safe multi-step **TeaCache** (split video+audio `rel_l1`, warmup/cooldown) & MMSE-damped **TaylorSeer** (`α = −0.15`); zero-copy shared-key encode disk cache + subsample-before-resize (`24→2 fps`) + concurrent high-priority Qwen3-VL / main-stream VAE GPU overlap.
 
-### 5. Memory, Streaming & Long-Video Architecture
-- **2 MiB Hugepage Async Double-Buffered `Ring` Streaming:** Streams DiT blocks (`0/50` to `50/50` resident) and 32B Qwen3-VL weights over PCIe (26.9 GB/s 4090 / 24.0 GB/s 3090), offloads `token_refiner`, and micro-batches VAE decode to fit inside **6 GB VRAM** (5.44–5.56 GiB net peak, +0.0–0.6% DiT overhead, `R=0/50` floor at 3.61 GiB).
-- **Single-Pass + Context-Window Long Video (`--window-frames`, `--window-overlap`, `--window-blend`, `--window-rope`):** Runs single-pass automatically whenever the clip fits in VRAM (no arbitrary `10.8 s` cap; up to 25 s single-pass resident on 24 GB GPUs in INT4/W4A8); for longer or VRAM-tight clips, supports both sequential `mask=0` overlap pinning (`--window-blend pin`, default for unguided T2V/I2V with 75 ms audio seam crossfade) and MultiDiffusion pyramid averaging (`--window-blend average`, default for `--ref <guide.mp4>` swaps), plus explicit `||` / `|` per-window prompt splitting on MiniMax-H3's `5k+2` latent grid at O(1) VRAM.
-- **Qwen3-VL 32B Sheet KV Prefix Cache & Async Codec Overlap:** Automatically caches `<Picture 1..N>` vision+text KV prefixes across prompts/renders (0.0 ms sheet re-encode) and overlaps Video VAE encode asynchronously with Qwen decoding.
-- **Virtual Memory Management (`cudaMallocAsync` / VMM Heap) & `POST /free`:** Zero fragmentation, 0 MiB drift across 10 consecutive renders, and 12.69 GiB instant VRAM eviction with 473 ms restore.
+### 5. Video VAE, 2D Image VAE, `pi-H3` DWD, Audio VAE & Qwen3-VL
+- **TileShare (`k=6`) ViT3D Video VAE Decoder & Outlier-Aware Encoder:** Deduplicates overlapping spatial tokens in layers 6–35 (~38.5% fewer linear tokens) with Voronoi-Q compaction and zero-extra-VRAM tail-aliased FP32 blending (bit-exact 1 GiB vs 24 GB), ~25 ms load-time ConvRot→W4A4 converter (6-ratio register MSE clip search), fused W4A4 `DualSwiGLU+H_128+Quant` & attention `H_64+Quant` with direct FP16 PV, and L2-adaptive 4-tile micro-batching; encoder keeps outlier layer `down0.block0.conv1` in FP16 while running remaining 3×3×3 convs in ConvRot INT8 with chained GroupNorm moments.
+- **Native 2D `MiniMaxH3ImageVAE` (`--image-vae`, Stills Only):** 24L × 1024d FP16 decoder (`1.11 GB`, **60.05–61.74 dB** vs PyTorch FP16; `386 MiB` Ring mode), 0 persistent VRAM, in-place `f16↔bf16` FlashAttention bridge — **8.2–8.7× faster** than 3D Video VAE and **−68% 16 px grid** (`0.38 s` at 8.09 MP, `0.73 s` at 16.15 MP on 4090).
+- **Decoder-Free Stanford `pi-H3` + `SolH3DWDHead` (`--dwd-adapter`):** Applies all 544 adapter tensors (97 full-rank DiT overrides + 276 rank-64 LoRAs + 171 `SolH3DWDHead` weights, **51.72 dB PSNR**) and decodes straight to pixels via a 2-slot temporal ring (`k_ring=2`) + unified 4-warp indexed FlashAttention-2 kernel, bypassing the 2.4B Video VAE completely (**1.73× faster** than PyTorch `ComfyUI-piFlow`).
+- **Exact-RF Halo-Chunked Audio VAE & Streamed 50-Layer Qwen3-VL 32B:** Exact-receptive-field halo chunking keeps BigVGAN decode `≤ 421 MiB` and DAC encode `≤ 550 MiB` at 60 s with 0 persistent VRAM and `[taps, out, in]` GEMM repacking; Qwen3-VL truncates at layer 50, gathers embeds directly from host `mmap`, skips vision on T2I/T2V, splits W4 vision into 5 balanced pieces (`≤ 241 MiB`), packs `w4g32` with per-32 MiB `MADV_DONTNEED` caching, guards host pinning at 60% RAM with a 2-slot pinned bounce fallback, aliases 3-phase `lm_work`, offloads `ds1`/`ds2` on 20–60 s clips, caches `<Picture 1..N>` KV prefixes, and runs a zero-dependency C++ SAX+NFC+FSM Qwen2 tokenizer.
 
-### 6. Modalities, Samplers, CLI UX & Cross-Platform Engineering
-- **All Modalities in One Binary:** Ref2VA, Multi-Ref (`<Picture 1..N>` + `<Video 1>`), I2V, FL2VA T2V + Audio, 1.5–8.09 MP Zero-Shot Ref-to-Image, T2I, and `pi-H3` DWD; supports `lcm`, `euler` + `--cfg` + `--prompt-neg` + dual-clock `--shift V/A`, and `piflow` samplers with arbitrary `--knots`.
-- **Live HUD, Looping Video Mini-GIF & Kitty Graphics Sharp Preview:** Live 24-bit TrueColor half-block terminal denoising preview (animating 5–8 video keyframes at 4.5 fps during video renders!) that snaps instantaneously on decode completion from the in-memory RGB buffer into a **razor-sharp inline photo** (max 256 px long edge, ~145 KB payload, `<3 ms` CPU, 0 disk reads) via zero-dependency **Kitty Graphics Protocol** (`a=T,f=24`, auto-detected in Ghostty / Kitty / WezTerm / Konsole, override via `TELA_PREVIEW_PROTO=kitty|ansi`, `NO_COLOR` 7-bit fallback); optional `-o` auto-naming into `$TELA_OUTPUT_DIR`, `--seed -1` cryptographic RNG, `tela doctor [--json]`, 77 ms clean `SIGINT` exit.
-- **Portable Linux + Windows C++20 & Clean C ABIs:** Zero-dependency `core/os` layer, 14-symbol `libh3` / `libtela` ABI v2 + 8-symbol standalone `libtela_w4a4.so` / `tela_w4a4.dll` (`-fvisibility=hidden`, version-scripted, `$ORIGIN` RPATH), GitHub Actions fatbin CI (`sm_86;89;120`).
-- **Verification Gates:** 29/29 CPU CTests PASS under ASan+UBSan+LSan (0 leaks) + 6/6 GPU `MiniMaxH3ImageVAE` parity tests (`60.05–61.74 dB` vs PyTorch FP16), `compute-sanitizer` (`memcheck` + `racecheck`) 0 errors / 0 hazards, 0 compiler warnings (`g++-13`, `g++-15`, MSVC 2022), 7/7 dual-GPU `h3-validate` PASS.
+### 6. Long Video, CLI UX, Warm Daemon & Verification
+- **O(1)-VRAM Temporal Context Windowing (`pin` & MultiDiffusion `average`):** Analytically estimates VRAM (running single-pass whenever it fits — up to 25 s resident on 24 GB in INT4/W4A8), enforces MiniMax-H3's `5k+2` latent grid & exact `85/170` audio tick strides, shares leading `<Picture 1..N>` uploads across windows (`shared_prefix_len`), isolates per-window `ReblockCache`s, and splits explicit `||` / `|` per-window prompts; paired with OpenCV-exact 24 fps frame clock, concurrent audio/video `ffmpeg` decode, and Pillow-exact 22-bit fixed-point Lanczos.
+- **Zero-Overhead `cudaLaunchHostFunc` Live HUD, Looping Mini-GIF & Kitty Graphics Sharp Preview:** Copies up to 8 keyframe latents via double-buffered pinned `cudaMemcpy2DAsync` to animate a 4.5 fps 24-bit TrueColor half-block mini-GIF during video denoising, then downsamples in linear light and overlays a crisp inline **Kitty Graphics (`a=T,f=24`)** photo (`<3 ms`, 0 disk reads) via a dup'd unbuffered TTY fd with signal-safe cursor restore; plus 3-stage async batch media pipelining, raw-socket POSIX+Winsock2 `tela serve`, 1-second `tela doctor [--json]`, 14-symbol `libh3` + 8-symbol `libtela_w4a4` C ABIs, and ASan+UBSan+LSan / `compute-sanitizer` verification gates.
+
+→ **Browse all 88 tricks with exact `file:line` source links in [`docs/tricks.md`](docs/tricks.md).**
 
 ---
 
