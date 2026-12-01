@@ -233,6 +233,12 @@ int main() {
             "step-cache=tea and taylor parse cleanly");
     expect_rejected("step-cache=bad", "step-cache");
     expect_rejected("step_cache=on", "step_cache");
+    require(base.window_blend == engine::WindowBlend::auto_ &&
+                parse({"window-blend=pin"}).window_blend == engine::WindowBlend::pin &&
+                parse({"window_blend=average"}).window_blend == engine::WindowBlend::average &&
+                parse({"window_blend=auto"}).window_blend == engine::WindowBlend::auto_,
+            "window-blend defaults to auto and accepts auto|average|pin");
+    expect_rejected("window-blend=bogus", "window-blend");
 
     // lora: in order, a call replaces the list it was given, and a call with no lora keeps it.
     const engine::Options two = parse({"lora=a", "lora=b:0.5:branch"});

@@ -372,6 +372,7 @@ inline RenderJob parse_render_json(std::string_view json_body) {
   if (auto v = opt_int("window_frames", 0, INT_MAX)) job.options.push_back("window_frames=" + std::to_string(*v));
   if (auto v = opt_int("window_overlap", 0, INT_MAX)) job.options.push_back("window_overlap=" + std::to_string(*v));
   fwd_str("window_rope", "\"local\" or \"global\"", job.options);
+  fwd_str("window_blend", "\"auto\", \"average\", or \"pin\"", job.options);
 
   std::vector<std::string> extra;
   read_str_array("options", extra);

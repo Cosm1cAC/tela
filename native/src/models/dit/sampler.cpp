@@ -414,10 +414,6 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
                            : detail::text_rows(request);
   const int steps = int(request.sigmas.size()) - 1;
   const std::size_t video_floats = request.video.size(), floats = video_floats + request.audio.size();
-  const bool audio_forced = !request.mask_audio.empty() && detail::is_all(request.mask_audio, 0.f);
-  const bool audio_gen = request.mask_audio.empty() || detail::is_all(request.mask_audio, 1.f);
-  if ((!audio_forced && !audio_gen) || !(request.mask_video.empty() || detail::is_all(request.mask_video, 1.f)))
-    throw std::runtime_error("request: audio mask must be all 0 (forced) or empty/all 1 (generate), video mask none or all 1");
   if (request.video_h % 2 || request.video_w % 2) throw std::runtime_error("request: the video latent's h and w must be even");
 
   int timesteps = 0, range_count = 0;

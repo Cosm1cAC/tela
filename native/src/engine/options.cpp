@@ -302,6 +302,12 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
     if (mode == "local") options.is_window_rope_global = false;
     else if (mode == "global") options.is_window_rope_global = true;
     else fail(key, value, "wanted local or global");
+  } else if (key == "window_blend" || key == "window-blend") {
+    const std::string mode = lower(value);
+    if (mode == "auto") options.window_blend = WindowBlend::auto_;
+    else if (mode == "average") options.window_blend = WindowBlend::average;
+    else if (mode == "pin") options.window_blend = WindowBlend::pin;
+    else fail(key, value, "wanted auto, average, or pin");
   } else if (key == "preview") {
     const std::string mode = lower(value);
     if (mode == "auto") options.preview = PreviewMode::auto_;

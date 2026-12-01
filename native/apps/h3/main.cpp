@@ -54,7 +54,7 @@ std::string usage_text() {
       "       tela --version\n"
       "quant: repeatable --quant <part>=<type> (dit=bf16|int8|int4|w4a8, dense=f16|fp8|int8, sparse=fp8|int8, vae-enc=int8|fp16, vae-dec=int4|int8, text=int8|int4, audio=fp32)\n"
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/)\n"
-      "vram:  --vram-budget <auto|6gb|8gb|12gb|16gb|24gb|<MiB>mb|<GiB>gb> [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global]\n"
+      "vram:  --vram-budget <auto|6gb|8gb|12gb|16gb|24gb|<MiB>mb|<GiB>gb> [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin]\n"
       "hud:   --preview <auto|on|off> (default auto: live monochrome Sfumato preview HUD on TTY stderr)\n"
       "env:   H3_MODELS (default ~/ComfyUI/models if present), H3_CACHE (default ~/.cache/h3 for W4A4 auto-calibration)";
 }

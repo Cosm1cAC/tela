@@ -237,12 +237,26 @@ tela render \
   -o /abs/fast_2mp.png
 ```
 
-### 8. Long-Video MultiDiffusion (`10 s–60 s+` · Constant O(1) VRAM)
+### 8. Long-Video Context Windows & Per-Window Prompt Splitting (`15 s–60 s+`)
 
-Add these three flags to any video recipe (e.g., Recipe 1):
+- **Single-pass by default:** Omit `--window-frames` for clips up to ~15 s on 24 GB GPUs — `tela` computes single-pass VRAM fit directly (no artificial `10.8 s` cap) and only auto-windows if the single-pass arena would overflow VRAM (logging why + suggesting `--quant dit=w4a8` to `stderr`).
+- **Explicit windowing & blend mode (`--window-blend auto|average|pin`):**
+  - `auto` *(default)*: uses **`pin`** (sequential `mask=0` overlap pinning + 75 ms audio crossfade, zero speech/mouth ghosting) for unguided T2V/I2V, and **`average`** (MultiDiffusion pyramid averaging) for `--ref <guide.mp4>` V2V swaps.
+  - Override explicitly with `--window-blend pin` or `--window-blend average`.
+- **Per-window prompt splitting (prevents repeating dialogue/actions in Window 2+):**
+  - Use **` || `** (or **` | `** in plain prompts) to pass explicit per-window prompts directly, **or** use structured **`(at X.X s)`** beat timestamps — `tela` keeps global headers (`subject_definitions:`, `summary:`, `retention_analysis:`, pre-anchor scene setup) and global audio footers (`overall_soundscape:`, `non_diegetic_music:`) across every window while assigning each `(at X.X s)` beat only to its matching window and rebasing timestamps to each window's local clock.
 
 ```bash
---window-frames 141 --window-overlap 39 --window-rope local
+# Guided V2V long swap (auto selects average)
+--window-frames 141 --window-overlap 39 --window-blend auto --window-rope local
+
+# Unguided T2V talking-head with explicit per-window split (auto selects pin)
+tela render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors --quant dit=int8 --lora none \
+  --sampler euler --cfg 1.0 --shift 6/3 --size 576x1024 --frames 141 --audio generate \
+  --window-frames 90 --window-overlap 22 --window-blend pin \
+  --prompt "Beat 1 visual + <d>[English] First line of speech.</d> || Beat 2 visual + <d>[English] Second line of speech.</d>" \
+  -o /abs/long_talking.mp4
 ```
 
 ### 9. 6–8 GB VRAM Zero-OOM Streaming
@@ -312,7 +326,7 @@ curl -fsS -X POST http://127.0.0.1:8765/render \
 curl -fsS -X POST http://127.0.0.1:8765/free
 ```
 
-**Optional top-level JSON fields:** `refs`, `prompt_neg`, `cfg`, `sampler`, `steps`, `size`, `width`, `height`, `frames`, `seed`, `audio`, `vram_budget`, `image_vae` (`"auto"` | `"off"` | path, stills only), `dwd_adapter`, `ref_mask`, `window_frames`, `window_overlap`, `window_rope` (`"local"` | `"global"`), `options` (`["quant=dit=int4", "spark=on", "lora=none", "knots=...", "shift=..."]`).
+**Optional top-level JSON fields:** `refs`, `prompt_neg`, `cfg`, `sampler`, `steps`, `size`, `width`, `height`, `frames`, `seed`, `audio`, `vram_budget`, `image_vae` (`"auto"` | `"off"` | path, stills only), `dwd_adapter`, `ref_mask`, `window_frames`, `window_overlap`, `window_rope` (`"local"` | `"global"`), `window_blend` (`"auto"` | `"average"` | `"pin"`), `options` (`["quant=dit=int4", "spark=on", "lora=none", "knots=...", "shift=..."]`).
 
 **Responses:**
 - `200 OK`: `{"ok": true, "out", "wall_ms", "dit_ms", "encode_ms", "pack_ms", "restore_ms", "sample_ms", "decode_ms", "io_ms", "cache_hit", "frames", "width", "height", "audio_samples", "audio_rate"}`
@@ -326,4 +340,5 @@ curl -fsS -X POST http://127.0.0.1:8765/free
 - **Dimensions:** Explicit `WxH` dimensions must be multiples of 32 (prefer `--size 0.92mp` to preserve input aspect ratio).
 - **Frame counts:** Valid counts are `1` (stills) or `17k + 5` (`22`, `39`, `56`, `73`, `90`, `124`, `141`, `243`).
 - **Interrupts:** `tela render` exits cleanly in `< 100 ms` on `SIGINT` (exit `130`) and `SIGTERM` (exit `143` on POSIX); `tela serve` drains cleanly on `SIGINT` / `SIGTERM`.
+- **Checkpoint choice:** Use `minimax_h3_fl2va_pruned_int8_convrot.safetensors` for pure zero-ref T2V / talking-head (`--audio generate`); reserve `ref2va` checkpoints for `--ref` identity/character swaps.
 - **Fast failure diagnosis:** Always run `tela doctor --json` first to verify `$H3_MODELS`, free VRAM, and `ffmpeg`.

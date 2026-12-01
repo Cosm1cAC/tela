@@ -58,10 +58,14 @@ struct ContextWindow {
   int audio_begin = 0, audio_len = 0;
   std::vector<float> video_weights;  // [video_len]
   std::vector<float> audio_weights;  // [audio_len]
+  std::vector<__nv_bfloat16> text;   // optional per-window prompt states [win_text_rows * text_dim]; empty = use base.text
+  int pin_video_t = 0;               // >0: sequential overlap pinning (pin [0, pin_video_t) to prev window's prediction)
+  int pin_audio_t = 0;               // >0: sequential audio overlap pinning when audio is generated
 };
 
-// Build a single-window Request template suitable for prepare(model, win0, ...) so model.arena sizes strictly O(1).
+// Build a single-window Request template suitable for prepare(model, win, ...) so model.arena sizes strictly O(1).
 Request make_window_request(const Request& base, const ContextWindow& win);
+Request make_window_request(const Request& base, std::span<const ContextWindow> windows);
 
 // Run per-step overlapping MultiDiffusion across `windows` using the single-window arena prepared for `windows[0]`.
 Result render_windowed(Model& model, const Request& base, std::span<const ContextWindow> windows,

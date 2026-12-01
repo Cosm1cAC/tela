@@ -70,7 +70,30 @@ int main() {
     const auto audio_range = std::find_if(free_audio.ranges.begin(), free_audio.ranges.end(), [&](const norm::Range& range) { return range.end - range.begin == audio->end - audio->begin; });
     check::require(free_audio.audio_t == 1 && audio_range->mod == 1 * 3 + 2, "an unmasked audio stream is on its own timestep");
 
-    // A mask of different levels per row cannot be one modulation row.
+    // A frame-uniform prefix mask (frames [0, pin_t) pinned at 0.0, frames [pin_t, T) active at 1.0) splits the video
+    // segment into exactly 2 contiguous modulation ranges while keeping mod.video_t on the active generated timestep.
+    const int pin_t = 2;
+    const std::size_t spatial = std::size_t(r.video_h) * std::size_t(r.video_w);
+    r.mask_video.assign(std::size_t(model::latent_channels) * r.video_t * spatial, 1.f);
+    for (int c = 0; c < model::latent_channels; ++c)
+      for (int t = 0; t < pin_t; ++t)
+        std::fill_n(r.mask_video.data() + (std::size_t(c) * r.video_t + t) * spatial, spatial, 0.f);
+    const model::Modulation prefix_mod = model::assign_modulation(r, r.sigmas[1]);
+    const int patches = (r.video_h / 2) * (r.video_w / 2);
+    const int v_first = r.layout.engine_row[video->begin];
+    const auto r_pin = std::find_if(prefix_mod.ranges.begin(), prefix_mod.ranges.end(),
+                                    [&](const norm::Range& rng) { return rng.begin == v_first; });
+    const auto r_act = std::find_if(prefix_mod.ranges.begin(), prefix_mod.ranges.end(),
+                                    [&](const norm::Range& rng) { return rng.begin == v_first + pin_t * patches; });
+    check::require(r_pin != prefix_mod.ranges.end() && r_pin->end == v_first + pin_t * patches,
+                   "pinned prefix video range covers [0, pin_t)");
+    check::require(r_act != prefix_mod.ranges.end() && r_act->end == v_first + r.video_t * patches,
+                   "active suffix video range covers [pin_t, T)");
+    check::require(r_pin->mod != r_act->mod && r_act->mod == prefix_mod.video_t * 3 + 0,
+                   "pinned prefix and active suffix use distinct video modulation rows");
+
+    // A spatially non-uniform mask inside a frame still throws.
+    r.mask_video.assign(r.mask_video.size(), 1.f);
     r.mask_video[0] = 0.5f;
     const std::string error = check::error_of([&] { model::assign_modulation(r, r.sigmas[1]); });
     check::require(error.find("per-row") != std::string::npos, "a per-row video mask throws, got \"" + error + "\"");

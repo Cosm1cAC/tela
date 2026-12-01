@@ -28,17 +28,40 @@ int tag_of(layout::Kind kind) {
   throw std::runtime_error("modulation: unknown segment kind");
 }
 
-// A denoise mask value m puts a row at sigma m * stream sigma, labelled 1 - that, clamped at the pin. The rows
-// of one stream share a modulation row only if they share the label, so every value must give the same one (forced
-// audio: all zero, the label is the pin). A mask that makes the labels differ per row would need per-row modulation,
-// which the engine does not have. No mask, or one that generates everything, leaves the stream on its own timestep.
-std::optional<float> masked_timestep(std::span<const float> mask, float sigma, float pin) {
-  if (std::all_of(mask.begin(), mask.end(), [](float m) { return m >= 1.f - 1e-3f; })) return std::nullopt;
-  const auto label = [&](float m) { return std::min(1.f - m * sigma, pin); };
-  const float first = label(mask.front());
-  if (!std::all_of(mask.begin(), mask.end(), [&](float m) { return label(m) == first; }))
+// A denoise mask value m puts a frame at sigma m * stream_sigma, labelled 1 - that, clamped at the pin.
+// Within any single latent frame (video [C, T, H, W] or audio [C, T]), every channel/pixel must produce the same
+// timestep label (spatial per-pixel masks are not supported); distinct contiguous temporal runs (e.g., pinned prefix
+// mask=0 followed by denoised suffix mask=1) split cleanly into separate modulation ranges.
+std::vector<float> frame_timesteps(std::span<const float> mask, int frames, std::size_t channels, float stream_t,
+                                   float sigma, float pin) {
+  if (frames <= 0 || mask.empty()) return {};
+  if (std::all_of(mask.begin(), mask.end(), [](float m) { return m >= 1.f - 1e-3f; })) return {};
+  const std::size_t total = mask.size();
+  const std::size_t denom = channels * std::size_t(frames);
+  if (denom == 0 || total % denom != 0)
     throw std::runtime_error("request: per-row denoise mask levels are not supported");
-  return first;
+  const std::size_t spatial = total / denom;
+  const auto label = [&](float m) { return m >= 1.f - 1e-3f ? stream_t : std::min(1.f - m * sigma, pin); };
+  std::vector<float> out(std::size_t(frames), stream_t);
+  for (int t = 0; t < frames; ++t) {
+    const float first = label(mask[std::size_t(t) * spatial]);
+    for (std::size_t c = 0; c < channels; ++c) {
+      const std::size_t base = (c * std::size_t(frames) + std::size_t(t)) * spatial;
+      for (std::size_t s = 0; s < spatial; ++s) {
+        if (label(mask[base + s]) != first)
+          throw std::runtime_error("request: per-row denoise mask levels are not supported");
+      }
+    }
+    out[std::size_t(t)] = first;
+  }
+  return out;
+}
+
+float active_stream_timestep(std::span<const float> per_frame, float stream_t) {
+  if (per_frame.empty()) return stream_t;
+  for (float t : per_frame)
+    if (t == stream_t) return stream_t;
+  return per_frame.front();
 }
 
 }  // namespace
@@ -52,8 +75,13 @@ Modulation assign_modulation(const Request& request, float sigma) {
   const float sigma_v = std::max(sigma, 1e-6f);
   const float t_v = 1.f - sigma_v;
   const float t_a = 1.f - shift_sigma(sigma_v, request.shift_video, request.shift_audio);
-  const float video = masked_timestep(request.mask_video, sigma_v, std::max(t_v, visual_pin)).value_or(t_v);
-  const float audio = masked_timestep(request.mask_audio, 1.f - t_a, std::max(t_a, audio_pin)).value_or(t_a);
+  const std::vector<float> video_frames_t =
+      frame_timesteps(request.mask_video, request.video_t, latent_channels, t_v, sigma_v, std::max(t_v, visual_pin));
+  const std::vector<float> audio_frames_t =
+      frame_timesteps(request.mask_audio, request.audio_t, std::size_t(audio_in) * audio_streams, t_a, 1.f - t_a,
+                      std::max(t_a, audio_pin));
+  const float video = active_stream_timestep(video_frames_t, t_v);
+  const float audio = active_stream_timestep(audio_frames_t, t_a);
 
   const auto timestep_of = [&](layout::Kind kind) {
     switch (kind) {
@@ -72,6 +100,8 @@ Modulation assign_modulation(const Request& request, float sigma) {
   Modulation mod;
   mod.timesteps = {t_v, t_a};
   for (const layout::Segment& segment : layout.segments) mod.timesteps.push_back(timestep_of(segment.kind));
+  for (float ft : video_frames_t) mod.timesteps.push_back(ft);
+  for (float ft : audio_frames_t) mod.timesteps.push_back(ft);
   std::sort(mod.timesteps.begin(), mod.timesteps.end());
   mod.timesteps.erase(std::unique(mod.timesteps.begin(), mod.timesteps.end()), mod.timesteps.end());
   const auto row_of = [&](float timestep) {
@@ -80,16 +110,36 @@ Modulation assign_modulation(const Request& request, float sigma) {
   mod.video_t = row_of(video);
   mod.audio_t = row_of(audio);
 
-  // One range per segment, in engine rows; the text splits wherever its tag changes (vision pads carry the
-  // video tag). Modulation row = timestep row * 3 + tag. Sorting by begin puts the ranges in row order.
+  // One range per contiguous timestep/tag run, in engine rows. Sorting by begin puts the ranges in row order.
+  auto emit_frame_runs = [&](int first, int total_rows, std::span<const float> per_frame, int tag) {
+    const int frames = int(per_frame.size());
+    const int rows_per_frame = total_rows / frames;
+    for (int f = 0, run = 0; f < frames; ++f) {
+      if (f + 1 == frames || per_frame[f + 1] != per_frame[run]) {
+        const int base = row_of(per_frame[run]) * modalities;
+        mod.ranges.push_back({first + run * rows_per_frame, first + (f + 1) * rows_per_frame, base + tag});
+        run = f + 1;
+      }
+    }
+  };
   for (const layout::Segment& segment : layout.segments) {
-    const int first = layout.engine_row[segment.begin], base = row_of(timestep_of(segment.kind)) * modalities;
-    if (segment.kind != layout::Kind::text) {
-      mod.ranges.push_back({first, first + segment.end - segment.begin, base + tag_of(segment.kind)});
+    const int first = layout.engine_row[segment.begin];
+    const int count = segment.end - segment.begin;
+    if (segment.kind == layout::Kind::video && !video_frames_t.empty()) {
+      emit_frame_runs(first, count, video_frames_t, tag_of(segment.kind));
       continue;
     }
-    for (int row = 0, run = 0; row < segment.end - segment.begin; ++row)
-      if (row + 1 == segment.end - segment.begin || layout.tags[row + 1] != layout.tags[run]) {
+    if (segment.kind == layout::Kind::audio && !audio_frames_t.empty()) {
+      emit_frame_runs(first, count, audio_frames_t, tag_of(segment.kind));
+      continue;
+    }
+    const int base = row_of(timestep_of(segment.kind)) * modalities;
+    if (segment.kind != layout::Kind::text) {
+      mod.ranges.push_back({first, first + count, base + tag_of(segment.kind)});
+      continue;
+    }
+    for (int row = 0, run = 0; row < count; ++row)
+      if (row + 1 == count || layout.tags[row + 1] != layout.tags[run]) {
         mod.ranges.push_back({first + run, first + row + 1, base + layout.tags[run]});
         run = row + 1;
       }
