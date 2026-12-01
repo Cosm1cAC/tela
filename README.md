@@ -148,6 +148,30 @@ Drop every reference image — and then drop the entire **2.4B Video VAE Decoder
 | **2 · Espresso** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/t2v_espresso_macro_fl2va.gif" width="160">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/t2v_espresso_macro_fl2va.mp4)<br>DiT 65.9 s · 32 kHz audio | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/2687e70958b9824daa314cb2d9acd38a8ea95b07/gifs/pih3_espresso_2step.gif" width="160">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/2687e70958b9824daa314cb2d9acd38a8ea95b07/videos/pih3_espresso_2step.mp4)<br>DiT **13.9 s** + DWD **5.0 s** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/2687e70958b9824daa314cb2d9acd38a8ea95b07/gifs/pih3_espresso_4step.gif" width="160">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/2687e70958b9824daa314cb2d9acd38a8ea95b07/videos/pih3_espresso_4step.mp4)<br>DiT **24.9 s** + DWD **5.1 s** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/2687e70958b9824daa314cb2d9acd38a8ea95b07/gifs/pih3_espresso_8step.gif" width="160">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/2687e70958b9824daa314cb2d9acd38a8ea95b07/videos/pih3_espresso_8step.mp4)<br>DiT **50.5 s** + DWD **5.1 s** |
 | **3 · Amalfi Cliffs** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/gifs/t2v_amalfi_cliffs_fl2va.gif" width="160">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/videos/t2v_amalfi_cliffs_fl2va.mp4)<br>DiT 65.9 s · 32 kHz audio | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/2687e70958b9824daa314cb2d9acd38a8ea95b07/gifs/pih3_amalfi_2step.gif" width="160">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/2687e70958b9824daa314cb2d9acd38a8ea95b07/videos/pih3_amalfi_2step.mp4)<br>DiT **14.2 s** + DWD **5.2 s** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/2687e70958b9824daa314cb2d9acd38a8ea95b07/gifs/pih3_amalfi_4step.gif" width="160">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/2687e70958b9824daa314cb2d9acd38a8ea95b07/videos/pih3_amalfi_4step.mp4)<br>DiT **25.3 s** + DWD **5.1 s** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/2687e70958b9824daa314cb2d9acd38a8ea95b07/gifs/pih3_amalfi_8step.gif" width="160">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/2687e70958b9824daa314cb2d9acd38a8ea95b07/videos/pih3_amalfi_8step.mp4)<br>DiT **50.5 s** + DWD **5.1 s** |
 
+#### 4B · 25-Step Base `FL2VA` T2V + Speech Speedups (`--step-cache tea` + `--spark-topk` · RTX 4090)
+
+`--step-cache tea --step-cache-thresh 0.30` (audio-safe `x0`-space step skipping: protects 24% warmup + 20% cooldown and gates both video & audio `rel_l1`, skipping 8–9/25 steps with **0 extra VRAM**) and `--spark-topk 0.15 --spark-warmup 0.12` work across **BF16, INT8 (`dit=int8`), W4A8 (`dit=w4a8`), and W4A4 (`dit=int4`)**:
+
+**3.0 s (`736×1312` · `0.92 MP` · 73 frames · 25-step Euler · RTX 4090):**
+
+| Config | Model Size | End-to-End Time | Breakdown (DiT / Enc / Dec) | vs W4A8 Base | vs INT8 Base |
+|---|---:|---:|---|---:|---:|
+| `INT8` baseline (`dit=int8`) | `21.0 GB` | `~82 s` | `63.8 s / ~15 s / 2.8 s` | `1.24×` | `1.00×` |
+| `W4A8` baseline (`dit=w4a8`) | `11.8 GB` | `~102 s` | `82.8 s / ~15 s / 2.8 s` | `1.00×` | `0.80×` |
+| `W4A8` + `tea 0.30` (default Spark `0.20`) | `11.8 GB` | **`74.4 s`** | `55.3 s / 14.5 s / 2.8 s` | `1.37×` | `1.10×` (`31.6 dB`) |
+| `W4A8` + Spark `0.15/0.12` + `tea 0.30` | `11.8 GB` | **`75.7 s`** | **`51.9 s`** `/ 18.5 s / 2.8 s` | **`1.35×`** | **`1.08×`** (`26.2 dB`) |
+| `W4A4 (dit=int4)` + Spark `0.15/0.12` + `tea 0.30` | `11.8 GB` | **`55.5 s`** | **`35.5 s`** `/ 15.7 s / 2.8 s` | **`1.84×`** | **`1.48×`** |
+
+*(Why is raw `W4A8` slower than `INT8` on a 3 s clip? At 3 s, `21 GB` INT8 still fits in VRAM while `W4A8` unpacks 4-bit weights to FP8 per step. On longer 15–25 s renders, `21 GB` INT8 must stream blocks over PCIe whereas `11.8 GB` W4A8/W4A4 stays 50/50 resident.)*
+
+**15.1 s Single-Pass (`736×1312` · `0.97 MP` · 362 frames · 25-step Euler · 50/50 Resident · RTX 4090):**
+
+| Config | Skips | End-to-End Time | Breakdown (DiT / Enc / Dec) | End-to-End Speedup | Quality (`audit_video`) |
+|---|---:|---:|---|---:|---|
+| `W4A8` baseline (`dit=w4a8`) | `0/25` | `11m 56s` (`715.7 s`) | `678.6 s / 21.2 s / 14.1 s` | `1.00×` | `51/51` words · `0` repeats · Sharp `88.6` |
+| `W4A8` + Spark `0.15/0.12` + `tea 0.30` | `9/25` | **`7m 21s`** (`441.3 s`) | `410.4 s / 14.5 s / 14.1 s` | **`1.62×`** | **`27.85 dB`** PSNR · `51/51` words · Sharp `86.5` |
+| `W4A4 (dit=int4)` + Spark `0.15/0.12` + `tea 0.30` | `8/25` | **`6m 05s`** (`365.7 s`) | `337.6 s / 12.8 s / 14.1 s` | **`1.96×`** | `51/51` words · `0` repeats · AV corr `0.378` |
+
 ---
 
 ## Installation
@@ -290,6 +314,17 @@ tela render \
   --knots 1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0 \
   --size 1280x704 --frames 73 --audio generate \
   --prompt @t2v_prompt.txt -o t2v.mp4
+
+# 4b. Fast 25-Step Base FL2VA T2V + Synchronized Speech (1.62× W4A8 / 1.96× W4A4; also works on INT8/BF16, 0 extra VRAM)
+#     Swap --checkpoint + --quant dit=int8 for INT8, dit=w4a8 for 11.8 GB HQ, or dit=int4 for fastest W4A4.
+tela render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors --quant dit=int8 --quant vae-dec=int8 \
+  --spark on --spark-topk 0.15 --spark-warmup 0.12 \
+  --step-cache tea --step-cache-thresh 0.30 \
+  --lora none --sampler euler --cfg 1.0 --shift 6/3 \
+  --knots 1.0,0.986,0.972,0.957,0.940,0.923,0.905,0.885,0.864,0.842,0.818,0.792,0.765,0.735,0.702,0.667,0.628,0.585,0.538,0.486,0.429,0.364,0.290,0.207,0.111,0.0 \
+  --size 736x1312 --frames 362 --audio generate --seed 2026 \
+  --prompt @speech_15s_prompt.txt -o t2v_15s_fast.mp4
 
 # 5. Zero-Shot Ref-to-Image at Native 4 MP, 8.09 MP, or 16.15 MP (zero LoRA · 25 steps · --image-vae auto)
 #    29.6 s warm at 8.09 MP (0.38 s decode) / 54.8 s at 16.15 MP (0.73 s decode) on RTX 4090
