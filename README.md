@@ -42,10 +42,6 @@ Beats ComfyUI 0.45 (`SageAttention` + `comfy-aimdo`) on every modality in 100% m
   <img src="docs/assets/fig_speedup_vs_comfyui.png" alt="ComfyUI 0.45 vs tela v0.3.1 Speed and Peak VRAM Across Modalities (INT8 and Calibrated W4A8, RTX 4090)" width="100%">
 </p>
 
-<p align="center">
-  <img src="docs/assets/fig_ref2va_scaling.png" alt="Long-Clip Duration Scaling 3s 5s 10s on RTX 4090 (ComfyUI 0.45 INT8 vs tela v0.3.1 INT8 vs tela v0.3.1 Calibrated W4A8)" width="100%">
-</p>
-
 ---
 
 ## Visual Proof of Work — The *La Dama* Stress-Test Story
