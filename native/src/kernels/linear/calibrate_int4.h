@@ -43,7 +43,7 @@ int calibration_rank_for_block(int block_idx, int total_blocks);
 // act_scales hash, and active calibration contract.
 std::string compute_cache_key(const CacheKeyInputs& in);
 
-// Resolves $H3_CACHE/w4a4/<key>.safetensors (default ~/.cache/h3/w4a4/<key>.safetensors).
+// Resolves $TELA_CACHE/$H3_CACHE/w4a4/<key>.safetensors (default ~/.cache/h3/w4a4/<key>.safetensors).
 std::filesystem::path default_cache_path(std::string_view key);
 
 // Discovers native/assets/h3-act-scales.safetensors from preferred path or standard fallbacks.

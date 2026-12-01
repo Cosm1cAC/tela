@@ -113,7 +113,7 @@ The `8.09 MP` and `16.15 MP` renders below use `tela`'s native 2D **`--image-vae
 | Single-pass 25-step base Euler · `ostris_h3_image_vae` · Spark auto-ON | Zero `16×16` grid — crisp irises, lashes, natural pores, and ermine whiskers |
 
 > **Recommended for stills — 2D Image VAE (`MiniMax-H3-Image` or `Ostris`):**
-> Drop `ostris_h3_image_vae_fp16.safetensors` or `minimax_h3_image_vae_fp16.safetensors` (`1.11 GB`) into `$H3_MODELS/vae/` and `tela` picks it up automatically for `--frames 1` (preferring Ostris if both exist, or official H3-Image; video always stays on the 3D Video VAE). It decodes **8× faster** (`0.38 s` at 8 MP, `0.73 s` at 16 MP on RTX 4090) and eliminates the **`16×16` grid artifacts** the 3D Video VAE leaves on smooth skin and bokeh (**−68% 16 px FFT peak**).
+> Drop `ostris_h3_image_vae_fp16.safetensors` or `minimax_h3_image_vae_fp16.safetensors` (`1.11 GB`) into `~/.tela/models/vae/` (or `$TELA_MODELS/vae/` / `~/ComfyUI/models/vae/`) and `tela` picks it up automatically for `--frames 1` (preferring Ostris if both exist, or official H3-Image; video always stays on the 3D Video VAE). It decodes **8× faster** (`0.38 s` at 8 MP, `0.73 s` at 16 MP on RTX 4090) and eliminates the **`16×16` grid artifacts** the 3D Video VAE leaves on smooth skin and bokeh (**−68% 16 px FFT peak**).
 >
 > <p align="center"><a href="https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/stills/dama_image_vae_4x.png"><img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/previews/dama_image_vae_4x.jpg" width="760" alt="4x pixel-true comparison: Stock 3D Video VAE vs Official H3-Image VAE vs Ostris H3-Image VAE"></a></p>
 
@@ -211,10 +211,10 @@ ctest --test-dir build -L cpu --output-on-failure
 
 ### 2. Model Directory & Weights
 
-`tela` shares your existing ComfyUI folder (`export H3_MODELS=~/ComfyUI/models`) so you never duplicate Qwen3-VL or VAE weights:
+`tela` uses **`~/.tela/models`** as its canonical default model directory — and automatically falls back to **`~/ComfyUI/models`** if `~/.tela/models` does not exist yet (full resolution order: `--models <dir>` → `$TELA_MODELS` → `$H3_MODELS` → `~/.tela/models` → `~/ComfyUI/models`). Existing ComfyUI users can also symlink zero-copy (`mkdir -p ~/.tela && ln -s ~/ComfyUI/models ~/.tela/models`):
 
 ```text
-$H3_MODELS/
+~/.tela/models/
 ├── diffusion_models/
 │   ├── minimax-h3-ref2va-int4.safetensors                    # 11.77 GB Sfumato INT4 Ref2VA (W4A8 + W4A4)
 │   ├── minimax-h3-fl2va-int4.safetensors                       # 11.78 GB Sfumato INT4 FL2VA Audio+Video balanced (W4A8 + W4A4)
@@ -234,11 +234,11 @@ $H3_MODELS/
     └── pi_h3_{2,4}step_dwd_adapter_int8_convrot.safetensors       # optional Stanford pi-H3 DWD adapters
 ```
 
-**Download Weights** (`tela` does **not** auto-download weights — share your existing ComfyUI folder or run these verified Hugging Face commands):
+**Download Weights** (`tela` does **not** auto-download weights — share your existing ComfyUI folder or populate `~/.tela/models` with these verified Hugging Face commands):
 
 ```bash
-export H3_MODELS=~/ComfyUI/models
-mkdir -p "$H3_MODELS"/{diffusion_models,text_encoders,vae,loras}
+export TELA_MODELS="${TELA_MODELS:-$HOME/.tela/models}"
+mkdir -p "$TELA_MODELS"/{diffusion_models,text_encoders,vae,loras}
 
 # 1. Required base stack (Qwen3-VL 32B + Video VAE + BigVGAN Audio VAE)
 huggingface-cli download Comfy-Org/MiniMax-H3 \
@@ -246,7 +246,7 @@ huggingface-cli download Comfy-Org/MiniMax-H3 \
   vae/minimax_h3_video_vae_fp16.safetensors \
   vae/minimax_h3_video_vae_int8_convrot.safetensors \
   vae/minimax_h3_audio_vae_fp32.safetensors \
-  --local-dir "$H3_MODELS"
+  --local-dir "$TELA_MODELS"
 
 # 2. Flagship Sfumato INT4/W4A8 DiT checkpoints (each drives BOTH --quant dit=w4a8 & dit=int4; 0 s calib, 1.02 s load)
 #    - Ref2VA 6-step (11.77 GB): dit/minimax-h3-ref2va-int4.safetensors
@@ -255,28 +255,28 @@ huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
   dit/minimax-h3-ref2va-int4.safetensors \
   dit/minimax-h3-fl2va-int4.safetensors \
   --local-dir /tmp/h3-dl
-mv /tmp/h3-dl/dit/minimax-h3-*.safetensors "$H3_MODELS/diffusion_models/"
+mv /tmp/h3-dl/dit/minimax-h3-*.safetensors "$TELA_MODELS/diffusion_models/"
 
 # 2b. Optional 21 GB FL2VA INT8 oracle & LightX2V 8-step LoRA (also used as base for decoder-free pi-H3)
 huggingface-cli download Comfy-Org/MiniMax-H3 \
   diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   loras/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors \
-  --local-dir "$H3_MODELS"
+  --local-dir "$TELA_MODELS"
 
-# 3. Optional 1.11 GB 2D Image VAE (auto-used for --frames 1 stills: 8x faster, -68% grid)
-huggingface-cli download ostris/ostris_h3_image_vae \
-  ostris_h3_image_vae_fp16.safetensors \
-  --local-dir "$H3_MODELS/vae"
-# Or official MiniMax 2D Image VAE (max sharpness stills):
+# 3. 2D Image VAE (1.11 GB — required for MiniMax-H3-Image & strongly recommended for --frames 1 stills: 8x faster, crisp detail)
 huggingface-cli download Comfy-Org/MiniMax-H3-Image \
   vae/minimax_h3_image_vae_fp16.safetensors \
-  --local-dir "$H3_MODELS"
+  --local-dir "$TELA_MODELS"
+# Optional Ostris 2D Image VAE (lowest 16 px grid on Ref2VA --frames 1 stills):
+huggingface-cli download ostris/ostris_h3_image_vae \
+  ostris_h3_image_vae_fp16.safetensors \
+  --local-dir "$TELA_MODELS/vae"
 
 # 4. Optional decoder-free Stanford pi-H3 DWD adapters (uses FL2VA INT8 from step 2b)
 huggingface-cli download Lakonik/pi-H3 \
   pi_h3_4step_dwd_adapter_int8_convrot.safetensors \
   pi_h3_2step_dwd_adapter_int8_convrot.safetensors \
-  --local-dir "$H3_MODELS/loras"
+  --local-dir "$TELA_MODELS/loras"
 
 # 5. Verify GPU, sm_arch, 6-24 GB residency plan, models, cache, and ffmpeg
 tela doctor
@@ -540,7 +540,7 @@ Everything engineered from scratch in bare-metal C++20/CUDA inside `tela`.
 
 | Flag | Default | Values / Purpose |
 |---|---|---|
-| `--models <dir>` | `$H3_MODELS` or `~/ComfyUI/models` | Model root (`diffusion_models/`, `text_encoders/`, `vae/`, `loras/`) |
+| `--models <dir>` | `$TELA_MODELS` → `$H3_MODELS` → `~/.tela/models` → `~/ComfyUI/models` | Model root (`diffusion_models/`, `text_encoders/`, `vae/`, `loras/`) |
 | `--checkpoint <file>` | preset default | DiT `.safetensors` checkpoint (INT4 or INT8) |
 | `--ref <path[:size]>` | none (repeatable) | Reference image `<Picture 1..N>` (`:WxH` or `:Xmp`), guide `<Video 1>`, or audio |
 | `--prompt <text\|@file>` | required | Positive prompt string or `@path/to/prompt.txt` |
@@ -573,11 +573,37 @@ Everything engineered from scratch in bare-metal C++20/CUDA inside `tela`.
 | `--device <idx>` | `0` | CUDA GPU index |
 
 ### Environment Variables
-- `H3_MODELS` — Model root directory (default `~/ComfyUI/models`).
-- `H3_CACHE` — W4A4 quantized cache directory (default `~/.cache/h3`).
-- `TELA_OUTPUT_DIR` — Auto-output directory when `-o` is omitted (default `~/tela-output`).
-- `TELA_PREVIEW_PROTO` — Force inline preview protocol: `auto` (default), `kitty` (Kitty Graphics Protocol), or `ansi` (TrueColor half-blocks).
-- `NO_COLOR` — Disable ANSI color & Kitty graphics (7-bit ASCII HUD fallback).
+
+All `TELA_*` variables take precedence over their legacy `H3_*` aliases; explicit CLI flags always override environment variables.
+
+#### Core Runtime & CLI
+| Variable | Legacy Alias | Default | Description |
+|---|---|---|---|
+| `TELA_MODELS` | `H3_MODELS` | `~/.tela/models` (fallback `~/ComfyUI/models`) | Model root containing `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`. Overridden by `--models`. |
+| `TELA_CACHE` | `H3_CACHE` | `~/.cache/h3` (fallback `<tmp>/h3`) | Cache root for auto-calibrated W4A4 DiT (`w4a4/`) and packed W4A16 text encoder (`text-w4a16/`) weights. |
+| `TELA_OUTPUT_DIR` | — | `~/tela-output` | Output folder used when `-o` is omitted on `tela render`. |
+| `TELA_VRAM_BUDGET` | `H3_VRAM_BUDGET` | `auto` (`0`) | VRAM ceiling for DiT, text encoder, and VAEs (e.g. `6gb`, `8gb`, `12gb`, `16gb`, `7230mb`). Overridden by `--vram-budget`. |
+| `TELA_PRELOAD_CODECS` | `H3_PRELOAD_CODECS` | `off` (`0`) | Set `1`/`true`/`on` to eagerly load and keep Qwen3-VL + VAEs resident in host RAM (when host RAM `> 40 GB` and VRAM budget `> 12 GB`). Overridden by `--preload-codecs`. |
+| `TELA_ENCODE_OVERLAP` | `H3_ENCODE_OVERLAP` | `on` (auto) | Set `0`/`false`/`off` to disable concurrent Qwen3-VL + VAE encode overlap on >= 18 GB GPUs. |
+| `TELA_PREVIEW_PROTO` | — | `auto` | Force terminal preview protocol: `auto`, `kitty` (Kitty Graphics Protocol), or `ansi` (TrueColor half-blocks). |
+| `NO_COLOR` | — | unset | Any non-empty value disables ANSI color and Kitty Graphics (7-bit monochrome ASCII HUD fallback). |
+| `TERM`, `TERM_PROGRAM`, `KITTY_WINDOW_ID`, `TMUX`, `STY` | — | OS terminal | Standard terminal capability probes used by `--preview auto` and Kitty Graphics detection. |
+| `TMPDIR` | — | OS temp dir | Temp directory for transient CodecOPSD MP4 motion-vector extraction. |
+
+#### Advanced Kernel, Calibration & Testing Overrides
+| Variable | Legacy Alias | Default | Description |
+|---|---|---|---|
+| `TELA_TEXT_QUANT` | `H3_TEXT_QUANT` | `int8` | Default standalone Qwen3-VL precision (`int8`, `int4`/`w4`/`w4a16`); CLI uses `--quant text=...`. |
+| `H3_TEXT_RING_SLOTS` | — | auto (`2` or `3`) | Force Qwen3-VL H2D weight-streaming ring slots (`2..3`; auto uses `2` for W4 or `<= 12 GB` VRAM, else `3`). |
+| `H3_HOST_RAM_MB` | — | physical RAM | Override reported host RAM (in MiB) to test low-RAM streaming paths on larger machines. |
+| `H3_HOST_PIN_LIMIT_MB` | — | 60% RAM (`>= 2 GB` free) | Override pinned host-memory ceiling (in MiB) for Qwen3-VL weights. |
+| `H3_CODEC_FFMPEG` | — | `$H3_DATA/tools/ffmpeg-7.0.2` → `ffmpeg` | Explicit path to pinned FFmpeg 7.0.2 binary for reproducible CodecOPSD x264 motion vectors. |
+| `H3_DATA` | — | unset | Optional auxiliary tools/fixtures root (`$H3_DATA/tools/ffmpeg-7.0.2` and test suites). |
+| `H3_ATTN_PV_TAU` | — | `-11.0` (Spark/FP8/INT8) | Stage-2 online-softmax PV-skip `log2` threshold in dense & Spark attention kernels. |
+| `H3_SPARK_FP8` | — | `1` (`sm_89+`), `0` (`sm_86`) | Force Spark attention MMA path (`1` = FP8, `0` = INT8). |
+| `H3_SPARK_GROUP` | — | all heads | Head-group chunk size for Spark attention dispatch. |
+| `H3_REBLOCK_GROUP` | — | all heads | Head-group chunk size for Spark spatial reblock tree. |
+| `H3_HSVD_RANK`, `H3_HSVD_BOUNDARY_RANK`, `H3_HSVD_BOUNDARY_BLOCKS`, `H3_HSVD_GAMMA`, `H3_HSVD_ITERS`, `H3_HSVD_CLIP`, `H3_HSVD_GROUP` | — | `32`, `rank`, `4`, `0.0`, `0`, `0.90`, `256` | W4A4 SVDQuant / H-SVD calibration hyperparameters used by `tela quantize` and auto-calibration. |
 
 </details>
 

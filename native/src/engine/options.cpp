@@ -289,8 +289,10 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
     options.is_vae_encode_int8 = parse_toggle(key, value);
   } else if (key == "preload_codecs" || key == "preload-codecs") {
     options.is_preload_codecs = parse_toggle(key, value);
+    options.has_explicit_preload_codecs = true;
   } else if (key == "vram_budget" || key == "vram-budget") {
     options.vram_budget = parse_vram_budget(key, value);
+    options.has_explicit_vram_budget = true;
   } else if (key == "window_frames" || key == "window-frames") {
     options.window_frames = parse_nonneg_int(key, value);
   } else if (key == "window_overlap" || key == "window-overlap") {
@@ -444,6 +446,12 @@ std::filesystem::path find_default_image_vae(const std::filesystem::path& models
     if (fs::is_regular_file(cand, ec)) return cand;
   }
   return {};
+}
+
+void apply_env_defaults(Options& options) {
+  options.models = parse::resolve_models_dir(options.models);
+  if (!options.has_explicit_vram_budget) options.vram_budget = parse::default_vram_budget();
+  if (!options.has_explicit_preload_codecs) options.is_preload_codecs = parse::default_preload_codecs();
 }
 
 Options parse(std::span<const std::string_view> pairs, Options options) {

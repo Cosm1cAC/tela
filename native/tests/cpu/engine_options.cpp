@@ -2,6 +2,7 @@
 // usage and backward compatibility). No CUDA call is made.
 #include "check.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "doctor.h"
 #include "engine/options.h"
 #include "h3/engine.h" 
@@ -545,6 +546,94 @@ int main() {
           h.has_video_vae_enc = true; h.has_video_vae_dec = false;
           require(!h.is_healthy(), "missing video_vae_dec is unhealthy");
         }
+      }
+
+      // Round 14: model-dir resolution order (--models > $TELA_MODELS > $H3_MODELS > ~/.tela/models > ~/ComfyUI/models),
+      // cache resolution ($TELA_CACHE > $H3_CACHE > ~/.cache/h3), and TELA_/H3_ VRAM budget & preload precedence.
+      {
+        struct EnvGuard {
+          const char* name;
+          std::string prev;
+          bool had;
+          explicit EnvGuard(const char* n) : name(n), prev(h3::os::env_var(n)), had(!prev.empty()) {}
+          ~EnvGuard() {
+            if (had) h3::os::set_env(name, prev.c_str());
+            else h3::os::unset_env(name);
+          }
+        };
+        const fs::path fake_home = scratch / "fake_home";
+        fs::create_directories(fake_home);
+        EnvGuard g_home("HOME"), g_up("USERPROFILE"), g_tm("TELA_MODELS"), g_hm("H3_MODELS"),
+                 g_tc("TELA_CACHE"), g_hc("H3_CACHE"), g_tv("TELA_VRAM_BUDGET"), g_hv("H3_VRAM_BUDGET"),
+                 g_tp("TELA_PRELOAD_CODECS"), g_hp("H3_PRELOAD_CODECS");
+        h3::os::set_env("HOME", fake_home.string().c_str());
+        h3::os::set_env("USERPROFILE", fake_home.string().c_str());
+        for (const char* k : {"TELA_MODELS", "H3_MODELS", "TELA_CACHE", "H3_CACHE",
+                              "TELA_VRAM_BUDGET", "H3_VRAM_BUDGET", "TELA_PRELOAD_CODECS", "H3_PRELOAD_CODECS"})
+          h3::os::unset_env(k);
+
+        // 1. Neither ~/.tela/models nor ~/ComfyUI/models exists -> empty + doctor hints ~/.tela/models layout.
+        require(h3::parse::resolve_models_dir().empty(), "empty models dir when none exist");
+        const std::string miss_doc = cli::format_doctor_text(cli::DoctorReport{}, false);
+        require(miss_doc.find("~/.tela/models") != std::string::npos, "doctor missing-models hints ~/.tela/models: " + miss_doc);
+
+        // 2. Fallback to ~/ComfyUI/models when ~/.tela/models is absent.
+        const fs::path comfy = fake_home / "ComfyUI" / "models";
+        fs::create_directories(comfy);
+        require(h3::parse::resolve_models_dir() == comfy, "fallback to ~/ComfyUI/models");
+
+        // 3. Canonical ~/.tela/models wins over ~/ComfyUI/models.
+        const fs::path tela = fake_home / ".tela" / "models";
+        fs::create_directories(tela);
+        require(h3::parse::resolve_models_dir() == tela, "~/.tela/models beats ~/ComfyUI/models");
+
+        // 4. $H3_MODELS beats ~/.tela/models.
+        const fs::path h3_dir = scratch / "env_h3_models";
+        h3::os::set_env("H3_MODELS", h3_dir.string().c_str());
+        require(h3::parse::resolve_models_dir() == h3_dir, "$H3_MODELS beats ~/.tela/models");
+
+        // 5. $TELA_MODELS beats $H3_MODELS.
+        const fs::path tela_dir = scratch / "env_tela_models";
+        h3::os::set_env("TELA_MODELS", tela_dir.string().c_str());
+        require(h3::parse::resolve_models_dir() == tela_dir, "$TELA_MODELS beats $H3_MODELS");
+
+        // 6. Explicit --models beats $TELA_MODELS.
+        const fs::path cli_dir = scratch / "cli_models";
+        require(h3::parse::resolve_models_dir(cli_dir) == cli_dir, "--models beats $TELA_MODELS");
+        engine::Options opt_cli = parse({"models=" + cli_dir.string()});
+        engine::apply_env_defaults(opt_cli);
+        require(opt_cli.models == cli_dir, "apply_env_defaults preserves explicit --models");
+        engine::Options opt_env = parse({});
+        engine::apply_env_defaults(opt_env);
+        require(opt_env.models == tela_dir, "apply_env_defaults picks $TELA_MODELS when unset");
+
+        // Cache precedence: $TELA_CACHE > $H3_CACHE > ~/.cache/h3.
+        require(h3::parse::default_cache_dir() == fake_home / ".cache" / "h3", "default cache dir is ~/.cache/h3");
+        h3::os::set_env("H3_CACHE", "/tmp/h3_cache_test");
+        require(h3::parse::default_cache_dir() == fs::path("/tmp/h3_cache_test"), "$H3_CACHE overrides default");
+        h3::os::set_env("TELA_CACHE", "/tmp/tela_cache_test");
+        require(h3::parse::default_cache_dir() == fs::path("/tmp/tela_cache_test"), "$TELA_CACHE beats $H3_CACHE");
+
+        // VRAM budget & preload_codecs env defaults + explicit CLI override (guards against configure(0, false) clobber).
+        h3::os::set_env("H3_VRAM_BUDGET", "8gb");
+        h3::os::set_env("H3_PRELOAD_CODECS", "1");
+        engine::Options env_h3 = parse({});
+        engine::apply_env_defaults(env_h3);
+        require(env_h3.vram_budget == (std::size_t(8) << 30) && env_h3.is_preload_codecs,
+                "H3_VRAM_BUDGET and H3_PRELOAD_CODECS propagate into Options");
+
+        h3::os::set_env("TELA_VRAM_BUDGET", "12gb");
+        h3::os::set_env("TELA_PRELOAD_CODECS", "off");
+        engine::Options env_tela = parse({});
+        engine::apply_env_defaults(env_tela);
+        require(env_tela.vram_budget == (std::size_t(12) << 30) && !env_tela.is_preload_codecs,
+                "TELA_VRAM_BUDGET and TELA_PRELOAD_CODECS override H3_*");
+
+        h3::os::set_env("TELA_PRELOAD_CODECS", "on");
+        engine::Options cli_override = parse({"vram_budget=auto", "preload_codecs=off"});
+        engine::apply_env_defaults(cli_override);
+        require(cli_override.vram_budget == 0 && !cli_override.is_preload_codecs,
+                "explicit --vram-budget auto and --preload-codecs off beat env vars");
       }
       cleanup();
     } catch (...) {

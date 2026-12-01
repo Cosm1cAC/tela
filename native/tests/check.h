@@ -54,10 +54,16 @@ inline std::filesystem::path data(const std::filesystem::path& relative) {
   return path;
 }
 
-// Model root: $H3_MODELS, else ~/ComfyUI/models.
+// Model root: $TELA_MODELS -> $H3_MODELS -> ~/.tela/models -> ~/ComfyUI/models.
 inline std::filesystem::path models_dir() {
-  if (const std::string env = h3::os::env_var("H3_MODELS"); !env.empty()) return std::filesystem::path(env);
-  if (const std::filesystem::path home = h3::os::home_dir(); !home.empty()) return home / "ComfyUI/models";
+  namespace fs = std::filesystem;
+  if (const std::string env = h3::os::env_var("TELA_MODELS"); !env.empty()) return fs::path(env);
+  if (const std::string env = h3::os::env_var("H3_MODELS"); !env.empty()) return fs::path(env);
+  if (const fs::path home = h3::os::home_dir(); !home.empty()) {
+    std::error_code ec;
+    if (const fs::path tela = home / ".tela" / "models"; fs::is_directory(tela, ec)) return tela;
+    if (const fs::path comfy = home / "ComfyUI" / "models"; fs::is_directory(comfy, ec)) return comfy;
+  }
   return {};
 }
 

@@ -53,8 +53,7 @@ constexpr std::size_t k_w4_layer_slot_bytes = 274600000ULL;
 constexpr std::size_t k_i8_layer_slot_bytes = 487920000ULL;
 
 std::size_t effective_budget(std::size_t explicit_budget) {
-  if (explicit_budget > 0) return explicit_budget;
-  return parse::parse_byte_env("H3_VRAM_BUDGET");
+  return explicit_budget > 0 ? explicit_budget : parse::default_vram_budget();
 }
 
 struct PassPlan {
@@ -77,8 +76,8 @@ PassPlan make_pass_plan(WeightPrecision precision, int rows, int vision_rows, in
   if (precision == WeightPrecision::int4) p.ring_slots = 2;
   else p.ring_slots = is_tight ? 2 : slots;
 
-  if (const char* env = std::getenv("H3_TEXT_RING_SLOTS"); env && *env) {
-    const int forced = std::atoi(env);
+  if (const std::string env = os::env_var("H3_TEXT_RING_SLOTS"); !env.empty()) {
+    const int forced = std::atoi(env.c_str());
     if (forced >= 2 && forced <= slots) p.ring_slots = forced;
   }
 
@@ -577,11 +576,8 @@ std::size_t clips_per_pass(const Encoder& e, int prefix_rows, int clip_rows, std
 }  // namespace
 
 WeightPrecision default_precision() {
-  if (const char* env = std::getenv("H3_TEXT_QUANT"); env && *env) {
-    if (std::strcmp(env, "int8") == 0 || std::strcmp(env, "INT8") == 0) return WeightPrecision::int8;
-    if (std::strcmp(env, "int4") == 0 || std::strcmp(env, "INT4") == 0 || std::strcmp(env, "w4") == 0 || std::strcmp(env, "w4a16") == 0)
-      return WeightPrecision::int4;
-  }
+  const std::string env = parse::ascii_lower(parse::env_var_any("TELA_TEXT_QUANT", "H3_TEXT_QUANT"));
+  if (env == "int4" || env == "w4" || env == "w4a16") return WeightPrecision::int4;
   return WeightPrecision::int8;
 }
 

@@ -49,9 +49,11 @@ $H3_MODELS/
 └── loras/              # Ref2VA 6-step LoRA, FL2VA 8-step Turbo LoRA, optional pi-H3 DWD adapters
 ```
 
+`tela` resolves models in order: `--models <dir>` → `$TELA_MODELS` → `$H3_MODELS` → **`~/.tela/models`** (default) → **`~/ComfyUI/models`** (auto-fallback). Existing ComfyUI users can also symlink `mkdir -p ~/.tela && ln -s ~/ComfyUI/models ~/.tela/models`:
+
 ```bash
-export H3_MODELS="${H3_MODELS:-$HOME/ComfyUI/models}"
-mkdir -p "$H3_MODELS"/{diffusion_models,text_encoders,vae,loras}
+export TELA_MODELS="${TELA_MODELS:-${H3_MODELS:-$HOME/.tela/models}}"
+mkdir -p "$TELA_MODELS"/{diffusion_models,text_encoders,vae,loras}
 
 # 1. Required base stack (Qwen3-VL 32B + Video VAE FP16/INT8 + BigVGAN Audio VAE)
 huggingface-cli download Comfy-Org/MiniMax-H3 \
@@ -59,7 +61,7 @@ huggingface-cli download Comfy-Org/MiniMax-H3 \
   vae/minimax_h3_video_vae_fp16.safetensors \
   vae/minimax_h3_video_vae_int8_convrot.safetensors \
   vae/minimax_h3_audio_vae_fp32.safetensors \
-  --local-dir "$H3_MODELS"
+  --local-dir "$TELA_MODELS"
 
 # 2. Flagship Sfumato INT4/W4A8 DiT checkpoints (each drives BOTH --quant dit=w4a8 & dit=int4; ~1 s load, 0 s calib)
 #    - Ref2VA 6-step (11.77 GB): dit/minimax-h3-ref2va-int4.safetensors
@@ -68,22 +70,24 @@ huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
   dit/minimax-h3-ref2va-int4.safetensors \
   dit/minimax-h3-fl2va-int4.safetensors \
   --local-dir /tmp/h3-dl
-mv /tmp/h3-dl/dit/minimax-h3-*.safetensors "$H3_MODELS/diffusion_models/"
+mv /tmp/h3-dl/dit/minimax-h3-*.safetensors "$TELA_MODELS/diffusion_models/"
 
-# 3. Recommended for stills: 1.11 GB 2D Image VAE (8x faster decode, eliminates 16x16 grid)
+# 3. 2D Image VAE (1.11 GB — required for MiniMax-H3-Image & strongly recommended for --frames 1 stills: 8x faster decode)
+huggingface-cli download Comfy-Org/MiniMax-H3-Image \
+  vae/minimax_h3_image_vae_fp16.safetensors --local-dir "$TELA_MODELS"
+# Optional Ostris 2D Image VAE (lowest 16 px grid on Ref2VA --frames 1 stills):
 huggingface-cli download ostris/ostris_h3_image_vae \
-  ostris_h3_image_vae_fp16.safetensors --local-dir "$H3_MODELS/vae"
-# (Or official Comfy-Org/MiniMax-H3-Image -> vae/minimax_h3_image_vae_fp16.safetensors)
+  ostris_h3_image_vae_fp16.safetensors --local-dir "$TELA_MODELS/vae"
 
 # 4. Optional: FL2VA base + 8-step Turbo LoRA (pure T2V) and Stanford pi-H3 DWD adapters (2/4/8-step)
 huggingface-cli download Comfy-Org/MiniMax-H3 \
   diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   loras/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors \
-  --local-dir "$H3_MODELS"
+  --local-dir "$TELA_MODELS"
 huggingface-cli download Lakonik/pi-H3 \
   pi_h3_4step_dwd_adapter_int8_convrot.safetensors \
   pi_h3_2step_dwd_adapter_int8_convrot.safetensors \
-  --local-dir "$H3_MODELS/loras"
+  --local-dir "$TELA_MODELS/loras"
 ```
 
 Place community Ref2VA LoRA `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$H3_MODELS/loras/` for 6-step Ref2VA/I2V/T2I (if absent, run undistilled 25-step Euler with `--lora none --sampler euler` per Recipe 6). Optional 21 GB INT8 oracle (`Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors`) goes in `$H3_MODELS/diffusion_models/`. *(ComfyUI drop-in node `ComfyUI-Tela` is coming soon.)*
@@ -121,7 +125,7 @@ Place community Ref2VA LoRA `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$H3_MO
 
 ### Choosing `--image-vae` (Stills Only · `--frames 1`)
 
-- **`--image-vae auto` (default):** Automatically loads `ostris_h3_image_vae_fp16.safetensors` (preferred) or `minimax_h3_image_vae_fp16.safetensors` from `$H3_MODELS/vae/` **only when `--frames 1`**, falling back to the 3D Video VAE if neither exists. Decodes 8× faster (`0.38 s` at 8 MP, `0.73 s` at 16 MP on 4090) and eliminates `16×16` grid artifacts.
+- **`--image-vae auto` (default):** Automatically picks `~/.tela/models/vae/minimax_h3_image_vae_fp16.safetensors` first for `MiniMax-H3-Image` checkpoints (or `ostris_h3_image_vae_fp16.safetensors` → `minimax_h3_image_vae_fp16.safetensors` for `Ref2VA`/`FL2VA` `--frames 1` stills), falling back to the 3D Video VAE if neither file exists. Decodes 8× faster (`0.38 s` at 8 MP, `0.79 s` at 16 MP on 4090) and eliminates `16×16` grid artifacts.
 - Pass `--image-vae <filename>` to pick a specific file, or `--image-vae off` to force the 3D Video VAE.
 - Video (`--frames > 1`) always uses the 3D Video VAE.
 
@@ -231,7 +235,7 @@ tela render \
 
 ### 6. Native `4 MP / 8.09 MP / 16.15 MP` Stills (25-Step Base Euler · Zero Upscaler)
 
-Omit `--ref` for pure T2I, or pass `--ref /abs/face.png:640x768` for zero-shot identity lock (`1728x2368` = 4 MP, `2432x3328` = 8.09 MP, `3456x4672` = 16.15 MP). Always keep `--frames 1` (safe even if `-o` is omitted) and `--spark on` for `≥ 8 MP`. On 6–16 GB GPUs (or if only INT4 is downloaded), swap to `--checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8`:
+Omit `--ref` for pure T2I, or pass `--ref /abs/face.png:640x768` for zero-shot identity lock (`1728x2368` = 4 MP). Image extensions (`.png`, `.jpg`, `.webp`) auto-set `--frames 1 --audio none` and automatically use `MiniMaxH3ImageVAE` FP16 if present in `~/.tela/models/vae/` (or `$TELA_MODELS`/`$H3_MODELS`/`~/ComfyUI/models`). For native **16 MP** stills (`3552x4736` / `4096x4096`), dedicated `MiniMax-H3-Image` (`minimax-h3-image-int4.safetensors` / `minimax_h3_image_pruned_int8_convrot.safetensors`) is **~4× faster** and defaults to 16 MP + 6-step PDD automatically:
 
 ```bash
 tela render \
@@ -359,6 +363,6 @@ curl -fsS -X POST http://127.0.0.1:8765/free
 - **Dimensions:** Explicit `WxH` dimensions must be multiples of 32 (prefer `--size 0.92mp` to preserve input aspect ratio).
 - **Frame counts:** Valid counts are `1` (stills) or `17k + 5` (`22`, `39`, `56`, `73`, `90`, `124`, `141`, `243`).
 - **Interrupts:** `tela render` exits cleanly in `< 100 ms` on `SIGINT` (exit `130`) and `SIGTERM` (exit `143` on POSIX); `tela serve` drains cleanly on `SIGINT` / `SIGTERM`.
-- **Checkpoint choice:** Use `minimax-h3-fl2va-int4.safetensors` (`--quant dit=w4a8` or `dit=int4`) or `minimax_h3_fl2va_pruned_int8_convrot.safetensors` (`--quant dit=int8`) for pure zero-ref T2V / talking-head (`--audio generate`); reserve `minimax-h3-ref2va-int4.safetensors` / `ref2va` checkpoints for `--ref` identity/character swaps.
+- **Checkpoint choice:** Use `minimax-h3-fl2va-int4.safetensors` (`--quant dit=w4a8` or `dit=int4`) or `minimax_h3_fl2va_pruned_int8_convrot.safetensors` (`--quant dit=int8`) for pure zero-ref T2V / talking-head (`--audio generate`); reserve `minimax-h3-ref2va-int4.safetensors` / `ref2va` checkpoints for `--ref` identity/character swaps; use `minimax-h3-image-int4.safetensors` / `minimax_h3_image_pruned_int8_convrot.safetensors` for native 16 MP stills.
 - **Fast 25-step Euler `FL2VA` speedup (`0` extra VRAM):** Add `--step-cache tea --step-cache-thresh 0.30 --spark-topk 0.15 --spark-warmup 0.12` on 25-step Euler renders (`steps >= 12`). Protects 24% warmup + 20% cooldown (A/V lip-sync lock) and gates both video & audio `rel_l1` (`~1.60×–1.65×` faster W4A8 at `26–28 dB` PSNR; `~2.0×–2.5×` faster with `--quant dit=int4`).
-- **Fast failure diagnosis:** Always run `tela doctor --json` first to verify `$H3_MODELS`, free VRAM, and `ffmpeg`.
+- **Fast failure diagnosis:** Always run `tela doctor --json` first to verify `~/.tela/models` (`$TELA_MODELS` / `$H3_MODELS` / `~/ComfyUI/models` fallback), free VRAM, and `ffmpeg`.

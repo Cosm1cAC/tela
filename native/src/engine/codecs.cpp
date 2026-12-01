@@ -97,11 +97,6 @@ void drain_future(std::optional<std::future<T>>& fut) {
   fut.reset();
 }
 
-bool parse_bool_env(const char* name) {
-  const std::string s = os::env_var(name);
-  return s == "1" || s == "true" || s == "on";
-}
-
 }  // namespace
 
 struct Codecs::Impl {
@@ -136,8 +131,8 @@ struct Codecs::Impl {
   explicit Impl(const CodecPaths& p)
       : paths(p),
         tokenizer_dir(find_tokenizer(p)),
-        vram_budget(p.vram_budget ? p.vram_budget : parse::parse_byte_env("H3_VRAM_BUDGET")),
-        is_preload_codecs(parse_bool_env("H3_PRELOAD_CODECS")) {
+        vram_budget(p.vram_budget.value_or(parse::default_vram_budget())),
+        is_preload_codecs(p.is_preload_codecs.value_or(parse::default_preload_codecs())) {
     if (should_keep_resident()) preload_all();
   }
 
@@ -279,10 +274,7 @@ struct Codecs::Impl {
 };
 
 bool should_overlap_encode() {
-  if (const std::string env = parse::ascii_lower(os::env_var("H3_ENCODE_OVERLAP"));
-      env == "0" || env == "false" || env == "off") {
-    return false;
-  }
+  if (parse::parse_bool_env("TELA_ENCODE_OVERLAP", "H3_ENCODE_OVERLAP") == false) return false;
   const std::size_t budget = g_active_vram_budget.load(std::memory_order_acquire);
   if (budget > 0 && budget < k_overlap_min_budget_bytes) return false;
   std::size_t free_b = 0, total_b = 0;

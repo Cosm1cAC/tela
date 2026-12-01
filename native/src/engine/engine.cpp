@@ -77,7 +77,7 @@ bool is_ref_lora_active(const CodecOpsdSettings& co) {
 }
 
 Options resolved(Options options) {
-  if (options.models.empty()) options.models = parse::default_models_dir();
+  apply_env_defaults(options);
   if (options.checkpoint.empty()) options.checkpoint = find_default_checkpoint(options.models);
   if (options.checkpoint.empty()) throw std::runtime_error("the checkpoint is not set (--checkpoint, or a preset that names it)");
   options.checkpoint = resolve(options.checkpoint, options.models, "diffusion_models");
@@ -240,8 +240,8 @@ Codecs& ensure_codecs(h3_engine& e) {
         .audio_vae = e.options.audio_vae, .tokenizer = e.options.tokenizer, .models = e.options.models,
         .is_vae_encode_int8 = e.options.is_vae_encode_int8, .is_vae_decode_int4 = e.options.is_vae_decode_int4,
         .is_text_int4 = e.options.is_text_int4, .vram_budget = e.options.vram_budget,
+        .is_preload_codecs = e.options.is_preload_codecs,
     });
-    e.codecs->configure(e.options.vram_budget, e.options.is_preload_codecs);
   }
   return *e.codecs;
 }

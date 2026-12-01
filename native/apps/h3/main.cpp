@@ -56,7 +56,7 @@ std::string usage_text() {
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/)\n"
       "vram:  --vram-budget <auto|6gb|8gb|12gb|16gb|24gb|<MiB>mb|<GiB>gb> [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin]\n"
       "hud:   --preview <auto|on|off> (default auto: live monochrome Sfumato preview HUD on TTY stderr)\n"
-      "env:   H3_MODELS (default ~/ComfyUI/models if present), H3_CACHE (default ~/.cache/h3 for W4A4 auto-calibration)";
+      "env:   TELA_MODELS / H3_MODELS (default ~/.tela/models, fallback ~/ComfyUI/models), TELA_CACHE / H3_CACHE (default ~/.cache/h3), TELA_OUTPUT_DIR (default ~/tela-output), TELA_VRAM_BUDGET / H3_VRAM_BUDGET, TELA_PRELOAD_CODECS / H3_PRELOAD_CODECS, TELA_PREVIEW_PROTO";
 }
 
 [[noreturn]] void usage(const std::string& problem) { throw std::runtime_error(problem + "\n" + usage_text()); }

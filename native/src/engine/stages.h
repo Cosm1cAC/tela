@@ -124,8 +124,9 @@ struct CodecPaths {
   std::filesystem::path models;     // fallback search root for qwen2-tokenizer
   bool is_vae_encode_int8 = true;   // ConvRot INT8 video VAE encoder for levels 0-1
   bool is_vae_decode_int4 = true;   // W4A4 + quantized-attn video VAE decoder (--quant vae-dec=int4|int8)
-  bool is_text_int4 = false;        // Qwen3-VL 32B group-32 W4 streaming (--quant text=int4)
-  std::size_t vram_budget = 0;      // 0 = auto; explicit VRAM ceiling in bytes
+  bool is_text_int4 = false;              // Qwen3-VL 32B group-32 W4 streaming (--quant text=int4)
+  std::optional<std::size_t> vram_budget; // nullopt = TELA_VRAM_BUDGET/H3_VRAM_BUDGET; 0 = auto
+  std::optional<bool> is_preload_codecs;  // nullopt = TELA_PRELOAD_CODECS/H3_PRELOAD_CODECS
 };
 
 // The standalone codecs (Qwen3-VL text encoder, video VAE encoder/decoder, audio VAE): opened lazily on the first

@@ -131,7 +131,7 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
     std::sort(dst.begin(), dst.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
   };
 
-  r.models_dir = models_override.empty() ? parse::default_models_dir() : models_override;
+  r.models_dir = parse::resolve_models_dir(models_override);
   if (!r.models_dir.empty()) {
     scan_dir(r.models_dir / "diffusion_models",
              [](const fs::path& p, std::uint64_t sz) -> std::optional<DoctorFileEntry> {
@@ -214,7 +214,7 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
   out += row(3, "host", r.ram_total_bytes > 0 ? std::format("{} / {} free RAM", fmt_gb(r.ram_avail_bytes), fmt_gb(r.ram_total_bytes)) : "unknown");
   out += row(4, "models",
              r.models_dir.empty()
-                 ? std::string("not found (set H3_MODELS or pass --models <dir>)")
+                 ? std::string("not found (create ~/.tela/models/{diffusion_models,text_encoders,vae,loras}, set TELA_MODELS/H3_MODELS, or pass --models <dir>)")
                  : std::format("{}{}{} H3 checkpoints{}text={} vae_enc={} vae_dec={} image_vae={} audio={}",
                                r.models_dir.string(), sep, r.checkpoints.size(), sep,
                                r.has_text_encoder ? "ok" : "missing", r.has_video_vae_enc ? "ok" : "missing",
