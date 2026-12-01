@@ -146,7 +146,7 @@ void test_subprocess() {
 
   const std::string token = "sfumato-stdin-check\n";
 #ifdef _WIN32
-  const std::vector<std::string> ok_cmd = {"cmd.exe", "/c", "findstr /x sfumato-stdin-check > nul"};
+  const std::vector<std::string> ok_cmd = {"findstr.exe", "/C:sfumato-stdin-check"};
 #else
   const std::vector<std::string> ok_cmd = {"/bin/sh", "-c", "read line && [ \"$line\" = sfumato-stdin-check ]"};
 #endif

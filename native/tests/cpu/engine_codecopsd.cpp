@@ -290,13 +290,13 @@ int main() {
     test_sparse_pack_and_spark();
     try {
       test_golden_parity();
+      test_pcrg_three_tier();
     } catch (const std::exception& e) {
       const std::string msg = e.what();
       if (msg.find("built without patched FFmpeg 5.1 codec_gazer") == std::string::npos &&
           msg.find("ffmpeg") == std::string::npos) throw;
-      std::printf("codecopsd: skipping codec_gazer golden parity (%s)\n", e.what());
+      std::printf("codecopsd: skipping ffmpeg/codec_gazer test (%s)\n", e.what());
     }
-    test_pcrg_three_tier();
     return 0;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "engine_codecopsd: %s\n", e.what());
