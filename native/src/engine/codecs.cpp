@@ -130,6 +130,7 @@ struct Codecs::Impl {
   };
   std::vector<PrefixSheet> prefix_sheets;
   std::vector<std::vector<std::uint8_t>> prefix_vkeep;
+  std::string prefix_picture_label;
   std::optional<text_encoder::Prefix> prefix;
 
   explicit Impl(const CodecPaths& p)
@@ -353,7 +354,8 @@ GazeSet Codecs::gaze(const h3_inputs& in, const Geometry& g, const CodecOpsdSett
 }
 
 Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream,
-                             bool use_prefix_cache, const GazeSet* gazes, bool capture_saliency) {
+                             bool use_prefix_cache, const GazeSet* gazes, bool capture_saliency,
+                             std::string_view picture_label) {
   // When overlapped with Video/Audio VAE encode, DiT arena belongs to the VAE thread and text_encoder
   // runs on its own non-blocking stream with its own internal temporary arena (~1.22 GiB).
   const bool overlapped = g_encode_overlap_count.load(std::memory_order_acquire) > 0;
@@ -364,8 +366,9 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
   std::vector<Impl::PrefixSheet> fitted;
   fitted.reserve(pics.size());
   for (std::size_t i = 0; i < pics.size(); ++i) {
-    fitted.push_back({g.sheets[i].width, g.sheets[i].height,
-                      vae::fit_sheet(pics[i].rgb, pics[i].width, pics[i].height, g.sheets[i].width, g.sheets[i].height)});
+    const int qw = g.sheets[i].vision_width > 0 ? g.sheets[i].vision_width : g.sheets[i].width;
+    const int qh = g.sheets[i].vision_height > 0 ? g.sheets[i].vision_height : g.sheets[i].height;
+    fitted.push_back({qw, qh, vae::fit_sheet(pics[i].rgb, pics[i].width, pics[i].height, qw, qh)});
   }
 
   std::vector<std::uint8_t> guide_rgb;
@@ -406,7 +409,7 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     }
   }
 
-  const bool is_prefix_hit = use_prefix_cache && impl_->prefix && impl_->prefix_sheets == fitted && impl_->prefix_vkeep == cur_vkeep;
+  const bool is_prefix_hit = use_prefix_cache && impl_->prefix && impl_->prefix_sheets == fitted && impl_->prefix_vkeep == cur_vkeep && impl_->prefix_picture_label == picture_label;
   std::optional<text_encoder::Prefix> cached;
   if (is_prefix_hit) {
     cached = std::move(*impl_->prefix);
@@ -421,11 +424,12 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
 
   text_encoder::Encoder& enc = impl_->ensure_text();
   text_encoder::Batch batch =
-      text_encoder::encode(enc, sheet_pics, std::span(&clip, 1), std::move(cached), run_stream, use_prefix_cache);
+      text_encoder::encode(enc, sheet_pics, std::span(&clip, 1), std::move(cached), run_stream, use_prefix_cache, picture_label);
   if (use_prefix_cache) {
     impl_->prefix = std::move(batch.prefix);
     impl_->prefix_sheets = std::move(fitted);
     impl_->prefix_vkeep = std::move(cur_vkeep);
+    impl_->prefix_picture_label = std::string(picture_label);
   }
   if (!impl_->should_keep_resident()) {
     std::lock_guard<std::mutex> lock(impl_->state_mu);
@@ -511,7 +515,11 @@ std::size_t Codecs::guide_scratch_bytes(const Geometry& g) const {
     for (const SheetGeometry& s : g.sheets) need = std::max(need, enc.scratch_bytes(1, s.height, s.width));
   }
   int sheet_vtokens = 0;
-  for (const SheetGeometry& s : g.sheets) sheet_vtokens += (s.height / 32) * (s.width / 32);
+  for (const SheetGeometry& s : g.sheets) {
+    const int qw = s.vision_width > 0 ? s.vision_width : s.width;
+    const int qh = s.vision_height > 0 ? s.vision_height : s.height;
+    sheet_vtokens += (qh / 32) * (qw / 32);
+  }
   const int sampled = g.guide_frames > 0 ? (g.guide_frames + 11) / 12 : 0;
   const int guide_vtokens = ((sampled + 1) / 2) * (g.guide_height / 32) * (g.guide_width / 32);
   const int vision_rows = sheet_vtokens + guide_vtokens;

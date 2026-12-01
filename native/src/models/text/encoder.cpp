@@ -623,10 +623,10 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
 }
 
 Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> clips, std::optional<Prefix> cached,
-             cudaStream_t stream, bool save_prefix) {
+             cudaStream_t stream, bool save_prefix, std::string_view picture_label) {
   if (clips.empty()) throw std::invalid_argument("text_encoder::encode: clips must not be empty");
 
-  const Tokens head = sheets.empty() ? Tokens{} : present(e.tokenizer, sheets);
+  const Tokens head = sheets.empty() ? Tokens{} : present(e.tokenizer, sheets, picture_label);
   const std::vector<std::uint8_t> prefix_vkeep = sheets.empty() ? std::vector<std::uint8_t>{} : build_prefix_vkeep(sheets, head);
   const std::vector<std::uint8_t> prefix_tags = filter_tags(head, prefix_vkeep);
   std::vector<std::int32_t> prefix_vrows;
@@ -713,8 +713,8 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
 }
 
 Batch encode(Encoder& e, const Picture& sheet, std::span<const Clip> clips, std::optional<Prefix> cached,
-             cudaStream_t stream, bool save_prefix) {
-  return encode(e, std::span(&sheet, 1), clips, std::move(cached), stream, save_prefix);
+             cudaStream_t stream, bool save_prefix, std::string_view picture_label) {
+  return encode(e, std::span(&sheet, 1), clips, std::move(cached), stream, save_prefix, picture_label);
 }
 
 }  // namespace h3::text_encoder

@@ -131,19 +131,22 @@ void fill_positions(Tokens& out, const std::vector<std::pair<int, int>>& spans, 
 
 }  // namespace
 
-Tokens present(const Tokenizer& tokenizer, std::span<const Picture> sheets) {
+Tokens present(const Tokenizer& tokenizer, std::span<const Picture> sheets, std::string_view picture_label) {
   Tokens out;
   std::vector<std::pair<int, int>> spans;
   for (std::size_t i = 0; i < sheets.size(); ++i) {
-    append_text(out, tokenizer, "<Picture " + std::to_string(i + 1) + ">: ");
+    std::string label(picture_label);
+    if (const std::size_t at = label.find("%d"); at != std::string::npos)
+      label.replace(at, 2, std::to_string(i + 1));
+    append_text(out, tokenizer, label);
     append_vision(out, sheets[i], spans);
   }
   fill_positions(out, spans, 0, 0.f);
   return out;
 }
 
-Tokens present(const Tokenizer& tokenizer, const Picture& sheet) {
-  return present(tokenizer, std::span(&sheet, 1));
+Tokens present(const Tokenizer& tokenizer, const Picture& sheet, std::string_view picture_label) {
+  return present(tokenizer, std::span(&sheet, 1), picture_label);
 }
 
 Tokens present(const Tokenizer& tokenizer, const Clip& clip, int prefix_rows, float prefix_position) {

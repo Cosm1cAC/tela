@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -87,8 +88,10 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
                                 std::size_t vram_budget = 0, bool save_prefix = true);
 
 Batch encode(Encoder& encoder, std::span<const Picture> sheets, std::span<const Clip> clips,
-             std::optional<Prefix> cached, cudaStream_t stream, bool save_prefix = true);
+             std::optional<Prefix> cached, cudaStream_t stream, bool save_prefix = true,
+             std::string_view picture_label = "<Picture %d>: ");
 Batch encode(Encoder& encoder, const Picture& sheet, std::span<const Clip> clips, std::optional<Prefix> cached,
-             cudaStream_t stream, bool save_prefix = true);
+             cudaStream_t stream, bool save_prefix = true,
+             std::string_view picture_label = "<Picture %d>: ");
 
 }  // namespace h3::text_encoder

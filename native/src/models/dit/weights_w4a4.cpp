@@ -354,6 +354,9 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
   prefix_specs.reserve(verbatim_rel.size() + (linears.size() - block_linear_count));
   for (const std::string& rel : verbatim_rel) {
     detail::ResolvedTensor res = detail::resolve_tensor(l, rel);
+    if (!res.file->has(res.name) &&
+        (rel.starts_with("audio_patch_proj.") || rel.starts_with("final_layer.audio_out.")))
+      continue;
     const TensorView& v = res.file->at(res.name);
     prefix_specs.push_back({std::string(detail::root) + rel, dtype_name(v.dtype), v.shape, v.bytes});
     verbatim_resolved.push_back(std::move(res));
@@ -402,7 +405,11 @@ void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const l
     specs = build_calib_specs(linears, max_n, max_k, max_rank);
   }
 
-  linear::int4::W4A4StreamWriter writer(out_path, prefix_specs, specs, max_rank, group_size, "tela_w4a4_v1", true);
+  std::vector<std::pair<std::string, std::string>> extra_meta;
+  if (const auto it = file.metadata().find("config"); it != file.metadata().end())
+    extra_meta.emplace_back("config", it->second);
+  linear::int4::W4A4StreamWriter writer(out_path, prefix_specs, specs, max_rank, group_size, "tela_w4a4_v1", true,
+                                        extra_meta);
 
   for (const detail::ResolvedTensor& res : verbatim_resolved) {
     const TensorView& v = res.file->at(res.name);

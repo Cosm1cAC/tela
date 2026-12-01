@@ -68,6 +68,10 @@ fs::path resolve(const fs::path& file, const fs::path& models, const char* folde
   return file.is_relative() && !models.empty() ? models / folder / file : file;
 }
 
+std::string_view picture_label_of(const h3_engine& e) {
+  return e.model.weights.has_audio ? "<Picture %d>: " : "Picture %d: ";
+}
+
 bool is_ref_lora_active(const CodecOpsdSettings& co) {
   return !co.lora.empty() && (co.is_enabled || co.lora.filename() != k_default_ref_lora);
 }
@@ -249,7 +253,7 @@ Cache make_cache(h3_engine& e) {
         const bool cap = (e.active_prompt_frames == 0) && (e.options.codec_opsd.mode == RefTokensMode::pcrg);
         Geometry pg = g;
         if (e.active_prompt_frames > 0 && pg.guide_frames > e.active_prompt_frames) pg.guide_frames = e.active_prompt_frames;
-        return ensure_codecs(e).encode_prompt(in, pg, e.model.arena, e.stream, e.options.is_cache, e.active_gazes, cap);
+        return ensure_codecs(e).encode_prompt(in, pg, e.model.arena, e.stream, e.options.is_cache, e.active_gazes, cap, picture_label_of(e));
       },
       .sheets = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_sheets(in, g, e.model.arena, e.stream); },
       .guide = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_guide(in, g, e.model.arena, e.stream); },
@@ -304,6 +308,19 @@ void load_weights(h3_engine& e) {
                                                e.options.vram_budget, e.stream, {});
   }
   model::load(e.model, e.options.checkpoint, e.stack, e.stream, w4a4_opts);
+  apply_pdd_defaults(e.options, e.model.weights.pdd_steps, e.model.weights.pdd_sigmas, e.model.weights.has_audio);
+  if (e.model.weights.pdd_steps > 1) {
+    log("pdd", std::format("active config: steps={} sampler={} cfg={:.1f} mp={:.2f} audio={} image_vae={}",
+                           e.options.pack.knots.size() > 1 ? int(e.options.pack.knots.size()) - 1 : 0,
+                           e.options.sampler_name, e.options.cfg_scale, e.options.pack.megapixels,
+                           e.options.pack.audio_mode == AudioMode::none ? "none" : "on",
+                           e.options.image_vae.empty() ? "off" : e.options.image_vae.filename().string()));
+    if (!e.model.weights.has_audio && e.options.image_vae.empty() && !e.options.has_explicit_image_vae) {
+      write_text("tela: hint: no 2D Image VAE found in models/vae/ (falling back to 3D video VAE); "
+                 "download minimax_h3_image_vae_fp16.safetensors from Comfy-Org/MiniMax-H3-Image "
+                 "(vae/minimax_h3_image_vae_fp16.safetensors)");
+    }
+  }
   if (!loras_with(eff, lora::Apply::branch).empty()) model::attach_branches(e.model, e.stack, e.stream);
   else e.model.branch_heap.reset();
   load_ref_lora(e);
@@ -526,7 +543,8 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     enc_cfg = encoded.encoded;
     enc_cfg->prompt_neg = codecs.encode_prompt(
         neg_in, neg_geom, e.model.arena, e.stream, /*use_prefix_cache=*/e.options.is_cache,
-        (gazes && e.options.codec_opsd.is_vlm_drop) ? &*gazes : nullptr, /*capture_saliency=*/false);
+        (gazes && e.options.codec_opsd.is_vlm_drop) ? &*gazes : nullptr, /*capture_saliency=*/false,
+        picture_label_of(e));
     const double neg_ms = since_ms(neg_t0);
     s.prompt_ms += neg_ms, out.encode_ms += neg_ms, pack_src = &*enc_cfg;
   }
@@ -574,7 +592,8 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
           wp_in.prompt = wp_str.c_str();
           win_prompts.push_back(codecs.encode_prompt(
               wp_in, wp_geom, e.model.arena, e.stream, /*use_prefix_cache=*/e.options.is_cache,
-              (gazes && e.options.codec_opsd.is_vlm_drop) ? &*gazes : nullptr, /*capture_saliency=*/false));
+              (gazes && e.options.codec_opsd.is_vlm_drop) ? &*gazes : nullptr, /*capture_saliency=*/false,
+              picture_label_of(e)));
         }
         const double sp_ms = since_ms(sp_t0);
         s.prompt_ms += sp_ms, out.encode_ms += sp_ms;
@@ -788,6 +807,7 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
 
   RenderState s;
   s.eff = in, s.eff_pack = e.options.pack, s.eff_attn = effective_attention(e.options);
+  if (s.eff.frames == 0 && (e.model.weights.pdd_steps > 1 || !e.model.weights.has_audio)) s.eff.frames = 1;
   if (s.eff.cfg_scale <= 0.f && e.options.cfg_scale > 0.f) s.eff.cfg_scale = e.options.cfg_scale;
   if (!s.eff.prompt_neg && !e.options.prompt_neg.empty()) s.eff.prompt_neg = e.options.prompt_neg.c_str();
   if (s.eff_pack.audio_mode == AudioMode::forced && !s.eff.audio && !e.options.has_explicit_audio_mode) s.eff_pack.audio_mode = AudioMode::generate;

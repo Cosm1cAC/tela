@@ -14,8 +14,15 @@ namespace h3::lora {
 namespace {
 
 constexpr std::size_t alignment = 256;  // every factor starts on a 256-byte boundary, as the heap hands memory out
-constexpr std::string_view down_suffix = ".lora_A.weight", up_suffix = ".lora_B.weight", alpha_suffix = ".alpha";
-constexpr std::string_view model_prefix = "model.", dm_prefix = "diffusion_model.";
+struct SuffixPair {
+  std::string_view down, up;
+};
+constexpr SuffixPair suffix_pairs[] = {
+    {".lora_A.weight", ".lora_B.weight"},
+    {".lora_down.weight", ".lora_up.weight"},
+};
+constexpr std::string_view alpha_suffix = ".alpha";
+constexpr std::string_view model_prefix = "model.", dm_prefix = "diffusion_model.", kohya_prefix = "lora_unet_";
 
 std::string shape_text(const TensorView& view) {
   std::string text = "[";
@@ -72,16 +79,41 @@ bool is_adapter_overlay_tensor(std::string_view name, const std::unordered_map<s
   return false;
 }
 
-// Resolve canonical `diffusion_model.*` against keys stored as `diffusion_model.*`, `model.diffusion_model.*`, or bare `blocks.*`.
-std::optional<std::string> find_file_key(const Safetensors& map, std::string_view key) {
-  if (map.has(std::string(key) + std::string(down_suffix))) return std::string(key);
-  const std::string with_model = std::string(model_prefix) + std::string(key);
-  if (map.has(with_model + std::string(down_suffix))) return with_model;
-  if (key.starts_with(dm_prefix)) {
-    const std::string_view bare = key.substr(dm_prefix.size());
-    if (map.has(std::string(bare) + std::string(down_suffix))) return std::string(bare);
+// Converts canonical "diffusion_model.blocks.0.attn.qkv_proj" -> Kohya "lora_unet_blocks_0_attn_qkv_proj".
+std::string kohya_key(std::string_view key) {
+  const std::string_view bare = key.starts_with(dm_prefix) ? key.substr(dm_prefix.size()) : key;
+  std::string out(kohya_prefix);
+  out.reserve(out.size() + bare.size());
+  for (char c : bare) out.push_back(c == '.' ? '_' : c);
+  return out;
+}
+
+struct FileKey {
+  std::string stem;
+  SuffixPair suffixes;
+};
+
+// Resolve canonical `diffusion_model.*` against `diffusion_model.*`, `model.diffusion_model.*`, bare `blocks.*`,
+// or Civitai Kohya `lora_unet_*` keys using either `.lora_A/.lora_B` or `.lora_down/.lora_up` suffixes.
+std::optional<FileKey> find_file_key(const Safetensors& map, std::string_view key) {
+  const std::string candidates[4] = {
+      std::string(key),
+      std::string(model_prefix) + std::string(key),
+      std::string(key.starts_with(dm_prefix) ? key.substr(dm_prefix.size()) : key),
+      kohya_key(key),
+  };
+  for (const std::string& stem : candidates) {
+    for (const SuffixPair& pair : suffix_pairs) {
+      if (map.has(stem + std::string(pair.down))) return FileKey{stem, pair};
+    }
   }
   return std::nullopt;
+}
+
+bool has_any_down(const Safetensors& map, std::string_view raw_key) {
+  for (const SuffixPair& pair : suffix_pairs)
+    if (map.has(std::string(raw_key) + std::string(pair.down))) return true;
+  return false;
 }
 
 std::size_t bf16_bytes(const TensorView& v) {
@@ -89,12 +121,13 @@ std::size_t bf16_bytes(const TensorView& v) {
 }
 
 // What one file says about one linear: A [rank, cols] and B [rows, rank], BF16, F16 or F32.
-void check_factors(const File& file, const Safetensors& map, const Linear& linear, std::string_view file_key) {
+void check_factors(const File& file, const Safetensors& map, const Linear& linear, std::string_view file_key,
+                   const SuffixPair& pair) {
   const std::string where = file.path.string() + ": key '" + std::string(file_key) + "': ";
   const std::string need = "the linear is " + std::to_string(linear.rows) + " x " + std::to_string(linear.cols);
-  const std::string up_name = std::string(file_key) + std::string(up_suffix);
-  if (!map.has(up_name)) throw std::runtime_error(where + "lora_A has no lora_B");
-  const TensorView& a = map.at(std::string(file_key) + std::string(down_suffix));
+  const std::string up_name = std::string(file_key) + std::string(pair.up);
+  if (!map.has(up_name)) throw std::runtime_error(where + std::string(pair.down) + " has no " + std::string(pair.up));
+  const TensorView& a = map.at(std::string(file_key) + std::string(pair.down));
   const TensorView& b = map.at(up_name);
   if (!is_factor_dtype(a.dtype) || !is_factor_dtype(b.dtype))
     throw std::runtime_error(where + "the factors are not BF16, F16 or F32");
@@ -109,31 +142,47 @@ void check_factors(const File& file, const Safetensors& map, const Linear& linea
 
 Stack open(std::span<const File> files, std::span<const Linear> linears) {
   std::unordered_map<std::string, const Linear*> by_key;
-  for (const Linear& linear : linears) by_key.emplace(linear.key, &linear);
+  for (const Linear& linear : linears) {
+    by_key.emplace(linear.key, &linear);
+    by_key.emplace(kohya_key(linear.key), &linear);
+  }
   Stack stack{.files = {files.begin(), files.end()}};
   for (const File& file : files) {
     const Safetensors& map = stack.maps.emplace_back(file.path);
     (void)metadata_alpha(map, file.path);
     for (const std::string& name : map.names()) {
       const std::string_view sv(name);
-      const std::string_view suffix = sv.ends_with(down_suffix) ? down_suffix : sv.ends_with(up_suffix) ? up_suffix
-                                    : sv.ends_with(alpha_suffix) ? alpha_suffix : std::string_view();
-      if (suffix.empty()) {
+      enum class Kind { none, down, up, alpha } kind = Kind::none;
+      std::string_view suffix;
+      SuffixPair pair{};
+      for (const SuffixPair& sp : suffix_pairs) {
+        if (sv.ends_with(sp.down)) { kind = Kind::down; suffix = sp.down; pair = sp; break; }
+        if (sv.ends_with(sp.up)) { kind = Kind::up; suffix = sp.up; pair = sp; break; }
+      }
+      if (kind == Kind::none && sv.ends_with(alpha_suffix)) { kind = Kind::alpha; suffix = alpha_suffix; }
+      if (kind == Kind::none) {
         if (is_adapter_overlay_tensor(sv, by_key)) continue;
-        throw std::runtime_error(file.path.string() + ": tensor '" + name + "' is not <key>.lora_A.weight, <key>.lora_B.weight or <key>.alpha");
+        throw std::runtime_error(file.path.string() + ": tensor '" + name +
+                                 "' is not <key>.lora_A/.lora_B.weight, <key>.lora_down/.lora_up.weight or <key>.alpha");
       }
       const std::string_view raw_key = sv.substr(0, sv.size() - suffix.size());
       std::string_view canonical = raw_key;
       if (canonical.starts_with(model_prefix)) canonical.remove_prefix(model_prefix.size());
       auto linear = by_key.find(std::string(canonical));
-      if (linear == by_key.end() && !canonical.starts_with(dm_prefix))
+      if (linear == by_key.end() && !canonical.starts_with(dm_prefix) && !canonical.starts_with(kohya_prefix))
         linear = by_key.find(std::string(dm_prefix) + std::string(canonical));
       if (linear == by_key.end())
-        throw std::runtime_error(file.path.string() + ": key '" + std::string(raw_key) + "' names no linear of the model");
-      if (suffix == down_suffix) check_factors(file, map, *linear->second, raw_key);
-      else if (!map.has(std::string(raw_key) + std::string(down_suffix)))
-        throw std::runtime_error(file.path.string() + ": key '" + std::string(raw_key) + "': '" + name + "' has no lora_A");
-      if (suffix == alpha_suffix) read_alpha(map, name);
+        throw std::runtime_error(file.path.string() + ": tensor '" + name + "' (key '" + std::string(raw_key) + "') names no linear of the model");
+      if (kind == Kind::down) {
+        check_factors(file, map, *linear->second, raw_key, pair);
+      } else if (kind == Kind::up) {
+        if (!map.has(std::string(raw_key) + std::string(pair.down)))
+          throw std::runtime_error(file.path.string() + ": key '" + std::string(raw_key) + "': '" + name + "' has no " + std::string(pair.down));
+      } else {
+        if (!has_any_down(map, raw_key))
+          throw std::runtime_error(file.path.string() + ": key '" + std::string(raw_key) + "': '" + name + "' has no lora_A or lora_down");
+        read_alpha(map, name);
+      }
     }
   }
   return stack;
@@ -145,8 +194,8 @@ std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key) 
     if (stack.files[i].apply != apply) continue;
     const auto fkey = find_file_key(stack.maps[i], key);
     if (!fkey) continue;
-    bytes += round_up(bf16_bytes(stack.maps[i].at(*fkey + std::string(down_suffix))), alignment) +
-             round_up(bf16_bytes(stack.maps[i].at(*fkey + std::string(up_suffix))), alignment);
+    bytes += round_up(bf16_bytes(stack.maps[i].at(fkey->stem + std::string(fkey->suffixes.down))), alignment) +
+             round_up(bf16_bytes(stack.maps[i].at(fkey->stem + std::string(fkey->suffixes.up))), alignment);
   }
   return bytes;
 }
@@ -175,9 +224,9 @@ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_v
     if (stack.files[i].apply != apply) continue;
     const auto fkey = find_file_key(map, key);
     if (!fkey) continue;
-    const std::string a_name = *fkey + std::string(down_suffix);
-    const std::string b_name = *fkey + std::string(up_suffix);
-    const std::string alpha_name = *fkey + std::string(alpha_suffix);
+    const std::string a_name = fkey->stem + std::string(fkey->suffixes.down);
+    const std::string b_name = fkey->stem + std::string(fkey->suffixes.up);
+    const std::string alpha_name = fkey->stem + std::string(alpha_suffix);
     const TensorView& a = map.at(a_name);
     const TensorView& b = map.at(b_name);
     const int rank = int(a.shape[0]);

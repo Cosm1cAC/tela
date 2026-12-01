@@ -126,6 +126,7 @@ void apply_sampler(Options& options, std::string_view key, std::string_view valu
       if (val != options.pack.sampler && !state.has_knots) options.pack.knots.clear();
       options.pack.sampler = val;
       options.sampler_name = low;
+      options.has_explicit_sampler = true;
       return;
     }
   }
@@ -260,7 +261,11 @@ void apply_lora(Options& options, std::string_view key, std::string_view value, 
 
 void apply(Options& options, std::string_view key, std::string_view value, ParseState& state) {
   if (key == "preset") return read_preset(options, value, state);
-  if (key == "checkpoint") set_path(options.checkpoint, key, value);
+  if (key == "checkpoint") {
+    const std::filesystem::path prev = options.checkpoint;
+    set_path(options.checkpoint, key, value);
+    if (options.checkpoint != prev && !state.has_knots) options.pack.knots.clear();
+  }
   else if (key == "models") set_path(options.models, key, value);
   else if (key == "text_encoder" || key == "text-encoder") set_path(options.text_encoder, key, value);
   else if (key == "video_vae" || key == "video-vae") set_path(options.video_vae, key, value);
@@ -270,6 +275,7 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
     if (low == "off" || low == "none" || low == "0" || low == "false") options.image_vae.clear();
     else if (low.empty() || low == "auto") options.image_vae = "auto";
     else set_path(options.image_vae, key, value);
+    options.has_explicit_image_vae = true;
   } else if (key == "audio_vae" || key == "audio-vae") set_path(options.audio_vae, key, value);
   else if (key == "tokenizer") set_path(options.tokenizer, key, value);
   else if (key == "w4a4_weights" || key == "w4a4-weights") set_path(options.w4a4_weights, key, value);
@@ -310,6 +316,7 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
     const float cfg = number<float>(key, value, value);
     if (cfg < 0.f) fail(key, value, "must be 0 or more");
     options.cfg_scale = cfg;
+    options.has_explicit_cfg = true;
   } else if (key == "prompt_neg" || key == "prompt-neg") {
     options.prompt_neg = std::string(value);
   } else if (key == "dwd_adapter" || key == "dwd-adapter") {
@@ -334,10 +341,12 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
     if (options.steps < 1) fail(key, value, "must be 1 or more");
     options.pack.knots.clear();
     state.has_knots = false;
+    options.has_explicit_knots = true;
   } else if (key == "knots") {
     options.pack.knots = parse_knots(key, value);
     options.steps = 0;
     state.has_knots = true;
+    options.has_explicit_knots = true;
   } else if (key == "shift") {
     const std::vector<std::string_view> parts = split(value, '/');
     if (parts.size() != 2) fail(key, value, "wanted video/audio");
@@ -346,7 +355,7 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
       options.pack.knots.clear();
     options.pack.shift_video = sv;
     options.pack.shift_audio = sa;
-  } else if (key == "megapixels") options.pack.megapixels = positive<double>(key, value, value);
+  } else if (key == "megapixels") { options.pack.megapixels = positive<double>(key, value, value); options.has_explicit_megapixels = true; }
   else if (key == "guide_megapixels" || key == "guide-megapixels") options.pack.guide_megapixels = positive<double>(key, value, value);
   else if (key == "sheet_megapixels" || key == "sheet-megapixels") options.pack.sheet_megapixels = positive<double>(key, value, value);
   else if (key == "ref_tokens" || key == "ref-tokens") apply_ref_tokens(options, key, value, state);
@@ -421,12 +430,16 @@ std::filesystem::path find_default_checkpoint(const std::filesystem::path& model
   return {};
 }
 
-std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir) {
+std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir, bool prefer_official) {
   namespace fs = std::filesystem;
   if (models_dir.empty()) return {};
   const fs::path dir = models_dir / "vae";
   std::error_code ec;
-  for (const std::string_view name : {ostris_image_vae_file, minimax_image_vae_file}) {
+  const std::string_view order[2] = {
+      prefer_official ? minimax_image_vae_file : ostris_image_vae_file,
+      prefer_official ? ostris_image_vae_file : minimax_image_vae_file,
+  };
+  for (const std::string_view name : order) {
     const fs::path cand = dir / name;
     if (fs::is_regular_file(cand, ec)) return cand;
   }
@@ -437,6 +450,27 @@ Options parse(std::span<const std::string_view> pairs, Options options) {
   ParseState state;
   for (const std::string_view pair : pairs) apply_pair(options, pair, state);
   return options;
+}
+
+void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> pdd_sigmas, bool has_audio) {
+  if (!has_audio && !options.has_explicit_audio_mode) options.pack.audio_mode = AudioMode::none;
+  if (pdd_steps <= 1) return;
+  if (!options.has_explicit_knots && options.steps == 0 && !pdd_sigmas.empty()) {
+    options.pack.knots.assign(pdd_sigmas.begin(), pdd_sigmas.end());
+    if (!options.has_explicit_sampler) {
+      options.pack.sampler = model::Sampler::euler;
+      options.sampler_name = "euler";
+    }
+  }
+  if (!options.has_explicit_cfg) options.cfg_scale = 1.0f;
+  if (!options.has_explicit_audio_mode) options.pack.audio_mode = AudioMode::none;
+  if (!options.has_explicit_image_vae) {
+    if (!has_audio) options.image_vae = find_default_image_vae(options.models, /*prefer_official=*/true);
+    else if (options.image_vae.empty() || options.image_vae == "auto")
+      options.image_vae = find_default_image_vae(options.models, /*prefer_official=*/false);
+  }
+  options.pack.is_image_model = !has_audio;
+  if (!has_audio && !options.has_explicit_megapixels) options.pack.megapixels = 16.0;
 }
 
 }  // namespace h3::engine

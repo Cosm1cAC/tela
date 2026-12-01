@@ -95,6 +95,11 @@ class Reader {
   template <class T>
   T scalar(const char* name, Dtype dtype) const { return take<T>(name, dtype, {})[0]; }
 
+  std::int64_t shape0(const char* name) const {
+    const TensorView& view = tensors_.at(name);
+    return view.shape.empty() ? 0 : view.shape[0];
+  }
+
   [[noreturn]] void fail(const char* name, const std::string& what) const {
     throw std::runtime_error(file_.string() + ": " + name + " " + what);
   }
@@ -121,6 +126,7 @@ std::vector<std::vector<float>> read_step_noise(const Reader& in, const char* na
   expected.insert(expected.begin(), any);
   const auto stacked = in.take<float>(name, Dtype::f32, expected);
   const std::size_t each = floats_of(latent);
+  if (each == 0) return std::vector<std::vector<float>>(std::size_t(in.shape0(name)));
   std::vector<std::vector<float>> noises;
   for (std::size_t at = 0; at < stacked.size(); at += each) noises.emplace_back(stacked.begin() + at, stacked.begin() + at + each);
   return noises;
@@ -163,7 +169,7 @@ model::Request read_request(const std::filesystem::path& file) {
   r.video_h = in.scalar<std::int32_t>("video_h", Dtype::i32);
   r.video_w = in.scalar<std::int32_t>("video_w", Dtype::i32);
   r.audio_t = in.scalar<std::int32_t>("audio_t", Dtype::i32);
-  if (std::min({r.video_t, r.video_h, r.video_w, r.audio_t}) <= 0) in.fail("video_t", "and video_h, video_w, audio_t must be positive");
+  if (std::min({r.video_t, r.video_h, r.video_w}) <= 0 || r.audio_t < 0) in.fail("video_t", "and video_h, video_w must be positive and audio_t non-negative");
   r.audio_scale = in.scalar<float>("audio_scale", Dtype::f32);
   const Shape video = video_shape(r), audio = audio_shape(r);
   r.video = in.take<float>("video", Dtype::f32, video);

@@ -98,8 +98,15 @@ struct Weights {
   const float* inv_freq = nullptr;     // [rope_freqs]
   const __nv_bfloat16 *head_norm = nullptr, *head_adaln = nullptr;
   const float* head_adaln_bias = nullptr;  // FP16 in the checkpoint, rounded to BF16 at load, held in FP32
+  bool has_audio = true;
+  int pdd_steps = 1;
+  std::vector<float> pdd_sigmas;
+  std::vector<float> video_head_raw_w;
+  std::vector<float> video_head_raw_b;
   const __nv_bfloat16 *video_head = nullptr, *audio_head = nullptr;
   const float *video_head_bias = nullptr, *audio_head_bias = nullptr;
+  __nv_bfloat16* video_head_dyn = nullptr;
+  float* video_head_dyn_bias = nullptr;
   std::vector<lora::Factors> branch_factors;  // what the branch spans point into (device data in the branch heap)
   std::array<std::size_t, block_count> block_offset{};  // byte offset of each block inside model.heap
   std::array<std::size_t, block_count> block_bytes{};   // byte size of each block inside model.heap
@@ -192,6 +199,20 @@ struct W4A4LoadOptions {
   std::size_t vram_budget = 0;  // 0 = auto (cudaMemGetInfo free - headroom); >0 = explicit VRAM ceiling in bytes
   CalibrateProgress on_calibrate;  // null = fall back to periodic stdout log lines
 };
+
+// PDD stacked output head config and exact ComfyUI _pdd_head span/blend math.
+struct PddConfig {
+  int steps = 1;
+  std::vector<float> sigmas;
+};
+struct PddSpan {
+  int start = 0;
+  int stop = 1;
+};
+PddConfig parse_pdd_config(std::string_view config_json, std::int64_t video_out_rows = 0);
+PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float sigma_next);
+void blend_pdd_head(std::span<const float> raw, std::size_t stride, std::span<const float> grid,
+                    int start, int stop, float* out);
 
 // Inspects an opened checkpoint safetensors without touching GPU memory.
 bool has_w4a4_blocks(const Safetensors& file);

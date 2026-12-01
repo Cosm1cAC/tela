@@ -76,10 +76,12 @@ struct PackSettings {
   std::optional<double> sheet_megapixels;  // optional sheet pixel area cap; unset = output's pixel area
   float visual_aug = 0.999f, audio_aug = 1.f;  // condition timesteps (VISUAL/AUDIO_COND_TIMESTEP)
   AudioMode audio_mode = AudioMode::forced;
+  bool is_image_model = false;  // MiniMax-H3-Image: short-edge ref scaling (1024 vision, [1024, 2048] VAE)
 };
 
 struct SheetGeometry {
-  int width = 0, height = 0;
+  int width = 0, height = 0;                // VAE reference latent size (pixels, multiple of 32)
+  int vision_width = 0, vision_height = 0;  // Qwen3-VL vision input size (0 = same as width/height)
 };
 
 // What a render's inputs resolve to: the output's size and length, the grids the encoders must produce, and the sound the
@@ -98,6 +100,8 @@ struct Geometry {
 std::vector<h3_picture> input_sheets(const h3_inputs& inputs);
 // Throws on inputs no render can run: the guide not at 24 fps, a size that is not a multiple of 32, too few guide frames.
 Geometry geometry(const h3_inputs& inputs, const PackSettings& settings);
+// Exact ComfyUI MiniMax-H3-Image _size_short_edge: scales so min(w, h) lands in [low, high], rounded to 32.
+std::pair<int, int> size_short_edge(int width, int height, int low, int high);
 // The latent frames of a clip of `frames` frames (17n + 5): the video VAE packs 4 frames per latent after the first.
 int latent_frames(int frames);
 
@@ -141,7 +145,8 @@ class Codecs {
   void start_prep(const h3_inputs& inputs, const Geometry& geometry, bool need_guide, bool need_sound);
   void clear_prep();
   Prompt encode_prompt(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream,
-                       bool use_prefix_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false);
+                       bool use_prefix_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false,
+                       std::string_view picture_label = "<Picture %d>: ");
   std::vector<Sheet> encode_sheets(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   Sheet encode_sheet(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   Guide encode_guide(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);

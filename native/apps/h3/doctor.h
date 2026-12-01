@@ -219,7 +219,7 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
                                r.models_dir.string(), sep, r.checkpoints.size(), sep,
                                r.has_text_encoder ? "ok" : "missing", r.has_video_vae_enc ? "ok" : "missing",
                                r.has_video_vae_dec ? (r.video_vae_dec_file.empty() ? "ok" : r.video_vae_dec_file) : "missing",
-                               r.image_vae_file.empty() ? "none" : r.image_vae_file, r.has_audio_vae ? "ok" : "missing"));
+                               r.image_vae_file.empty() ? "none (download Comfy-Org/MiniMax-H3-Image vae/minimax_h3_image_vae_fp16.safetensors for H3-Image)" : r.image_vae_file, r.has_audio_vae ? "ok" : "missing"));
   if (!r.checkpoints.empty()) {
     std::string list;
     const std::size_t show = std::min<std::size_t>(r.checkpoints.size(), 4);

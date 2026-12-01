@@ -93,6 +93,7 @@ target_include_directories(h3_lora SYSTEM PRIVATE third_party)  # nlohmann/json,
 
 h3_library(h3_model src/models/dit/*.cpp src/models/dit/*.cu)
 target_link_libraries(h3_model PUBLIC h3_gpu h3_plan h3_lora)
+target_include_directories(h3_model SYSTEM PRIVATE third_party)  # nlohmann/json, for PDD config metadata
 
 h3_library(h3_engine src/engine/*.cpp)
 target_link_libraries(h3_engine PUBLIC h3_model)

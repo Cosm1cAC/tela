@@ -47,6 +47,15 @@ int clip_frames(int count) { return (count - 5) / 17 * 17 + 5; }
 
 }  // namespace
 
+std::pair<int, int> size_short_edge(int width, int height, int low, int high) {
+  if (width <= 0 || height <= 0 || low <= 0 || high < low)
+    throw std::runtime_error("geometry: size_short_edge needs positive dimensions and low <= high");
+  const int short_edge = std::min(width, height);
+  const double scale = double(std::clamp(short_edge, low, high)) / double(short_edge);
+  return {std::max(canvas_multiple, round_to(width * scale, canvas_multiple)),
+          std::max(canvas_multiple, round_to(height * scale, canvas_multiple))};
+}
+
 int latent_frames(int frames) {
   if (frames <= 0) return 0;
   if (frames == 1) return 1;
@@ -118,10 +127,19 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings) {
   const double default_pixels = settings.sheet_megapixels ? *settings.sheet_megapixels * 1024 * 1024 : double(g.width) * g.height;
   g.sheets.reserve(pics.size());
   for (const h3_picture& pic : pics) {
-    const double sheet_pixels = pic.megapixels > 0 ? pic.megapixels * 1024 * 1024 : default_pixels;
-    const double scale = std::min(1.0, std::sqrt(sheet_pixels / (double(pic.width) * pic.height)));
-    g.sheets.push_back({std::max(canvas_multiple, round_to(pic.width * scale, canvas_multiple)),
-                        std::max(canvas_multiple, round_to(pic.height * scale, canvas_multiple))});
+    if (settings.is_image_model && pic.megapixels <= 0 && !settings.sheet_megapixels) {
+      // [Agent] ComfyUI MiniMaxH3ImageConditioning (nodes_minimax_h3.py:39-41, 736-739):
+      // Qwen3-VL sees short edge = 1024; Image VAE sees short edge clamped to [1024, 2048].
+      const auto [vw, vh] = size_short_edge(pic.width, pic.height, 1024, 2048);
+      const auto [qw, qh] = size_short_edge(pic.width, pic.height, 1024, 1024);
+      g.sheets.push_back({vw, vh, qw, qh});
+    } else {
+      const double sheet_pixels = pic.megapixels > 0 ? pic.megapixels * 1024 * 1024 : default_pixels;
+      const double scale = std::min(1.0, std::sqrt(sheet_pixels / (double(pic.width) * pic.height)));
+      const int sw = std::max(canvas_multiple, round_to(pic.width * scale, canvas_multiple));
+      const int sh = std::max(canvas_multiple, round_to(pic.height * scale, canvas_multiple));
+      g.sheets.push_back({sw, sh, sw, sh});
+    }
   }
   g.sheet_width = g.sheets.empty() ? 0 : g.sheets[0].width;
   g.sheet_height = g.sheets.empty() ? 0 : g.sheets[0].height;

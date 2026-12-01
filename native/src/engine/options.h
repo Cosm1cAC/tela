@@ -52,6 +52,11 @@ struct Options {
   int steps = 0;                     // 0 = sampler default (4 for piflow, 6-knot default otherwise); >0 builds shifted schedule
   std::filesystem::path dwd_adapter; // optional pi-H3 DWD adapter safetensors path
   bool has_explicit_audio_mode = false;  // true if caller explicitly passed audio=...
+  bool has_explicit_knots = false;       // true if caller explicitly passed knots=... or steps=...
+  bool has_explicit_sampler = false;     // true if caller explicitly passed sampler=...
+  bool has_explicit_cfg = false;         // true if caller explicitly passed cfg=...
+  bool has_explicit_image_vae = false;   // true if caller explicitly passed image_vae=...
+  bool has_explicit_megapixels = false;  // true if caller explicitly passed megapixels=... (or --size <N>mp)
   gpu::Overrides overrides;          // quant=, weights=, linear=, dense=, sparse=, residency=; unset fields come from gpu::pick
   plan::Settings attention;
   PackSettings pack;
@@ -64,12 +69,16 @@ std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir =
 // Auto-discover a MiniMax-H3 checkpoint in models_dir/diffusion_models (prefers self-contained W4A4 over INT8/BF16).
 std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir);
 
-// Auto-discover a 2D MiniMaxH3ImageVAE checkpoint in models_dir/vae (prefers Ostris over official MiniMax).
-std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir);
+// Auto-discover a 2D MiniMaxH3ImageVAE checkpoint in models_dir/vae (prefer_official=true for MiniMax-H3-Image).
+std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir, bool prefer_official = false);
 
 // parse() owns checkpoint, models, codec paths, lora, device, encode_cache (alias: cache), quant=<part>=<type>,
 // ref_tokens=full|codec[:drop]|pcrg[:drop[:sigma]], cfg, prompt_neg, sampler, the overrides, pack's keys (knots, shift,
 // megapixels) and preset (a file of such lines), and offers every other key to plan::set.
 Options parse(std::span<const std::string_view> pairs, Options options = {});
+
+// Applies zero-boilerplate defaults for PDD checkpoints (pdd_steps > 1) without overriding explicit caller flags.
+// Image-only PDD checkpoints (!has_audio) also default target resolution to 16 MP (4096x4096 T2I, 3552x4736 at 3:4).
+void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> pdd_sigmas, bool has_audio);
 
 }  // namespace h3::engine

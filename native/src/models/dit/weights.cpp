@@ -7,11 +7,13 @@
 #include "models/dit/weights_internal.h"
 
 #include <cuda_fp16.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <condition_variable>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <memory>
@@ -315,6 +317,11 @@ ResolvedTensor resolve_tensor(const Load& l, std::string_view rel_name, bool cou
   return {&l.file, &l.path, std::string(l.root) + std::string(rel_name)};
 }
 
+bool has_tensor(const Load& l, std::string_view rel_name) {
+  if (l.overlay != nullptr && l.overlay->has(std::string(l.overlay_root) + std::string(rel_name))) return true;
+  return l.file.has(std::string(l.root) + std::string(rel_name));
+}
+
 const TensorView& expect(const Safetensors& file, const std::filesystem::path& path, const std::string& name,
                          Dtype dtype, const std::vector<std::int64_t>& shape) {
   const TensorView& view = file.at(name);
@@ -462,6 +469,87 @@ int pick_resident_blocks(std::size_t effective_budget, std::size_t non_block_byt
 
 }  // namespace detail
 
+PddConfig parse_pdd_config(std::string_view config_json, std::int64_t video_out_rows) {
+  PddConfig out;
+  if (!config_json.empty()) {
+    const nlohmann::json root = nlohmann::json::parse(config_json);
+    const nlohmann::json* node = &root;
+    if (root.is_object() && root.contains("transformer") && root.at("transformer").is_object())
+      node = &root.at("transformer");
+    if (node->is_object()) {
+      if (node->contains("pdd_steps") && !node->at("pdd_steps").is_null())
+        out.steps = node->at("pdd_steps").get<int>();
+      if (node->contains("pdd_sigmas") && node->at("pdd_sigmas").is_array()) {
+        for (const auto& v : node->at("pdd_sigmas")) out.sigmas.push_back(v.get<float>());
+      }
+    }
+  }
+  if (out.steps < 1) throw std::runtime_error("pdd: pdd_steps must be at least 1");
+  if (out.steps == 1 && out.sigmas.size() >= 3) out.steps = int(out.sigmas.size()) - 1;
+  if (video_out_rows > 0) {
+    if (video_out_rows % video_in != 0)
+      throw std::runtime_error("pdd: final_layer.video_out rows (" + std::to_string(video_out_rows) +
+                               ") is not a multiple of " + std::to_string(video_in));
+    const int inferred = int(video_out_rows / video_in);
+    if (out.steps == 1 && inferred > 1) out.steps = inferred;
+    else if (inferred != out.steps)
+      throw std::runtime_error("pdd: metadata pdd_steps (" + std::to_string(out.steps) +
+                               ") disagrees with final_layer.video_out rows (" + std::to_string(video_out_rows) + ")");
+  }
+  if (!out.sigmas.empty()) {
+    if (int(out.sigmas.size()) != out.steps + 1)
+      throw std::runtime_error("pdd: pdd_sigmas has " + std::to_string(out.sigmas.size()) +
+                               " values, need pdd_steps + 1 (" + std::to_string(out.steps + 1) + ")");
+    for (std::size_t i = 1; i < out.sigmas.size(); ++i)
+      if (!(out.sigmas[i] < out.sigmas[i - 1]))
+        throw std::runtime_error("pdd: pdd_sigmas must strictly decrease");
+  }
+  return out;
+}
+
+PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float sigma_next) {
+  if (pdd_steps < 1) throw std::runtime_error("pdd_span: pdd_steps must be positive");
+  const int gsz = std::min(pdd_steps + 1, int(grid.size()));
+  if (gsz < 2) throw std::runtime_error("pdd_span: grid needs at least 2 sigmas");
+  auto nearest = [&](float s) {
+    int best = 0;
+    float best_d = std::fabs(grid[0] - s);
+    for (int k = 1; k < gsz; ++k) {
+      const float d = std::fabs(grid[k] - s);
+      if (d < best_d) { best_d = d; best = k; }
+    }
+    return best;
+  };
+  const int start = std::min(nearest(sigma), pdd_steps - 1);
+  const int stop = std::min(std::max(nearest(sigma_next), start + 1), pdd_steps);
+  return {start, stop};
+}
+
+// [Agent] ComfyUI _pdd_head: block 0 is a full head and blocks 1..n-1 are offsets from block 0, so the dt-weighted
+// mean over [start, stop) simplifies to rows[0] + sum_{k=max(start,1)}^{stop-1} (dt_k / sum_dt) * rows[k].
+void blend_pdd_head(std::span<const float> raw, std::size_t stride, std::span<const float> grid,
+                    int start, int stop, float* out) {
+  if (start < 0 || stop <= start || stride == 0 || std::size_t(stop) * stride > raw.size() ||
+      std::size_t(stop) >= grid.size())
+    throw std::runtime_error("blend_pdd_head: invalid span or buffer size");
+  std::vector<float> weights(static_cast<std::size_t>(stop - start));
+  float dt_sum = 0.f;
+  for (int k = start; k < stop; ++k) {
+    const float dt = grid[k] - grid[k + 1];
+    weights[std::size_t(k - start)] = dt;
+    dt_sum += dt;
+  }
+  if (!(dt_sum > 0.f)) throw std::runtime_error("blend_pdd_head: non-positive dt span");
+  for (float& w : weights) w /= dt_sum;
+  const int first = std::max(start, 1);
+  for (std::size_t i = 0; i < stride; ++i) {
+    float acc = raw[i];
+    for (int k = first; k < stop; ++k)
+      acc += weights[std::size_t(k - start)] * raw[std::size_t(k) * stride + i];
+    out[i] = acc;
+  }
+}
+
 void load(Model& model, const std::filesystem::path& checkpoint, const lora::Stack& stack, cudaStream_t stream,
           const W4A4LoadOptions& w4a4) {
   using Clock = std::chrono::steady_clock;
@@ -537,17 +625,71 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
 
   w.curve_table = detail::put<float>(l, "adaln_t_table", {curve_rows, curve_dim});
   w.inv_freq = detail::put<float>(l, "rope.inv_freq", {rope_freqs});
+  w.has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
+  {
+    const auto cfg_it = file.metadata().find("config");
+    const std::string_view cfg_json = (cfg_it != file.metadata().end()) ? std::string_view(cfg_it->second) : std::string_view{};
+    const detail::ResolvedTensor vh_res = detail::resolve_tensor(l, "final_layer.video_out.weight", false);
+    const TensorView& vh_v = vh_res.file->at(vh_res.name);
+    const std::int64_t vh_rows = vh_v.shape.size() == 2 ? vh_v.shape[0] : 0;
+    const PddConfig pdd = parse_pdd_config(cfg_json, vh_rows);
+    w.pdd_steps = pdd.steps;
+    w.pdd_sigmas = pdd.sigmas;
+  }
   w.video_patch = detail::put<bf16>(l, "video_patch_proj.weight", {hidden, video_in});
   w.video_patch_bias = detail::put<float>(l, "video_patch_proj.bias", {hidden});
-  w.audio_patch = detail::put<bf16>(l, "audio_patch_proj.weight", {hidden, audio_in});
-  w.audio_patch_bias = detail::put<float>(l, "audio_patch_proj.bias", {hidden});
+  if (w.has_audio) {
+    w.audio_patch = detail::put<bf16>(l, "audio_patch_proj.weight", {hidden, audio_in});
+    w.audio_patch_bias = detail::put<float>(l, "audio_patch_proj.bias", {hidden});
+  }
   w.head_norm = detail::put<bf16>(l, "final_layer.norm.weight", {hidden});
   w.head_adaln = detail::put<bf16>(l, "final_layer.adaln_proj.linear.weight", {2 * hidden, curve_dim});
   w.head_adaln_bias = detail::put_adaln_bias(l, "final_layer.adaln_proj.linear.bias", 2 * hidden);
-  w.video_head = detail::put<bf16>(l, "final_layer.video_out.weight", {video_in, hidden});
-  w.video_head_bias = detail::put<float>(l, "final_layer.video_out.bias", {video_in});
-  w.audio_head = detail::put<bf16>(l, "final_layer.audio_out.weight", {audio_in, hidden});
-  w.audio_head_bias = detail::put<float>(l, "final_layer.audio_out.bias", {audio_in});
+  if (w.pdd_steps <= 1) {
+    w.video_head = detail::put<bf16>(l, "final_layer.video_out.weight", {video_in, hidden});
+    w.video_head_bias = detail::put<float>(l, "final_layer.video_out.bias", {video_in});
+  } else {
+    // [Agent] Pre-sum each single-step PDD head in FP32 (rows[0] + rows[k] for k >= 1) and keep raw FP32 weights/bias
+    // on host so custom multi-interval schedules can blend exact dt-weighted heads into video_head_dyn on demand.
+    const std::size_t one_w = std::size_t(video_in) * hidden;
+    const std::size_t one_b = std::size_t(video_in);
+    const std::size_t total_w = std::size_t(w.pdd_steps) * one_w;
+    const std::size_t total_b = std::size_t(w.pdd_steps) * one_b;
+    const detail::ResolvedTensor rw = detail::resolve_tensor(l, "final_layer.video_out.weight");
+    detail::expect_float(*rw.file, *rw.path, rw.name, {std::int64_t(w.pdd_steps) * video_in, hidden});
+    w.video_head_raw_w.resize(total_w);
+    read_into(*rw.file, rw.name, w.video_head_raw_w.data(), total_w);
+    const detail::ResolvedTensor rb = detail::resolve_tensor(l, "final_layer.video_out.bias");
+    detail::expect_float(*rb.file, *rb.path, rb.name, {std::int64_t(w.pdd_steps) * video_in});
+    w.video_head_raw_b.resize(total_b);
+    read_into(*rb.file, rb.name, w.video_head_raw_b.data(), total_b);
+
+    std::vector<bf16> bank_w(total_w);
+    std::vector<float> bank_b(total_b);
+    for (int k = 0; k < w.pdd_steps; ++k) {
+      for (std::size_t i = 0; i < one_w; ++i) {
+        const float val = k == 0 ? w.video_head_raw_w[i] : (w.video_head_raw_w[i] + w.video_head_raw_w[std::size_t(k) * one_w + i]);
+        bank_w[std::size_t(k) * one_w + i] = __float2bfloat16_rn(val);
+      }
+      for (std::size_t i = 0; i < one_b; ++i) {
+        bank_b[std::size_t(k) * one_b + i] = k == 0 ? w.video_head_raw_b[i] : (w.video_head_raw_b[i] + w.video_head_raw_b[std::size_t(k) * one_b + i]);
+      }
+    }
+    void* dev_w = l.alloc(total_w * sizeof(bf16));
+    void* dev_b = l.alloc(total_b * sizeof(float));
+    detail::upload(l, dev_w, bank_w.data(), total_w * sizeof(bf16));
+    detail::upload(l, dev_b, bank_b.data(), total_b * sizeof(float));
+    w.video_head = static_cast<const bf16*>(dev_w);
+    w.video_head_bias = static_cast<const float*>(dev_b);
+    w.video_head_dyn = static_cast<bf16*>(l.alloc(one_w * sizeof(bf16)));
+    w.video_head_dyn_bias = static_cast<float*>(l.alloc(one_b * sizeof(float)));
+    log("pdd", std::format("loaded PDD video head bank: steps={} sigmas={} has_audio={}",
+                           w.pdd_steps, w.pdd_sigmas.size(), w.has_audio ? "yes" : "no"));
+  }
+  if (w.has_audio) {
+    w.audio_head = detail::put<bf16>(l, "final_layer.audio_out.weight", {audio_in, hidden});
+    w.audio_head_bias = detail::put<float>(l, "final_layer.audio_out.bias", {audio_in});
+  }
   w.refiner_norm = detail::put<bf16>(l, "token_refiner.final_norm.weight", {hidden});
 
   const std::vector<lora::Linear> linears = model::linears();
