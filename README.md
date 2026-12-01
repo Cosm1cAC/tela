@@ -39,7 +39,11 @@ Beats ComfyUI 0.45 (`SageAttention` + `comfy-aimdo`) on every modality in 100% m
 - **Zero-leak production hardened (`v0.3.1` · RTX 4090 `sm_89` + RTX 3090 `sm_86`):** **`0`** compiler warnings across all targets, **`0`** `scripts/perf_lint.py` violations (zero baseline exemptions), **31/31** CPU CTests + **16/16** GPU L0 tests PASS, `compute-sanitizer` 0 errors / 0 hazards, 0 register spills across all CUDA kernels, and inline **Kitty Graphics Protocol** final preview.
 
 <p align="center">
-  <img src="docs/assets/fig_speedup_vs_comfyui.png" alt="ComfyUI 0.45 vs tela v0.3.1 Speed and Peak VRAM Across Modalities (INT8 and Calibrated W4A8, RTX 4090)" width="100%">
+  <img src="docs/assets/fig_speedup_vs_comfyui.png" alt="ComfyUI 0.45 vs tela Speed and Peak VRAM Across Modalities (INT8 and Calibrated W4A8, RTX 4090)" width="100%">
+</p>
+
+<p align="center">
+  <img src="docs/assets/fig_ref2va_scaling.png" alt="Ref2VA Duration Scaling 3s 5s 10s on RTX 4090 (ComfyUI 0.45 INT8 vs tela INT8 vs tela Calibrated W4A8, Dense)" width="100%">
 </p>
 
 ---
