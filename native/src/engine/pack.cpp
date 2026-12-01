@@ -571,116 +571,30 @@ std::vector<std::string> split_prompt_for_windows(std::string_view prompt, const
     return sv;
   };
 
-  // Mode 1: explicit " | " window delimiter (Kijai / ComfyUI convention) when not using structured 6-section H3 prompts,
-  // or explicit " || " delimiter anywhere.
+  // Explicit per-window delimiter (" || " anywhere, or " | " on single-paragraph prompts).
+  // Never rewrites or parses prompt prose behind the caller's back.
   const std::string_view sep = (prompt.find(" || ") != std::string_view::npos)
                                    ? std::string_view(" || ")
-                                   : ((prompt.find("detailed_description:") == std::string_view::npos &&
+                                   : ((prompt.find('\n') == std::string_view::npos &&
                                        prompt.find(" | ") != std::string_view::npos)
                                           ? std::string_view(" | ")
                                           : std::string_view{});
-  if (!sep.empty()) {
-    std::vector<std::string> parts;
-    std::size_t pos = 0;
-    while (pos <= prompt.size()) {
-      const std::size_t next = prompt.find(sep, pos);
-      const std::string_view seg = trim(next == std::string_view::npos ? prompt.substr(pos) : prompt.substr(pos, next - pos));
-      if (!seg.empty()) parts.push_back(std::string(seg));
-      if (next == std::string_view::npos) break;
-      pos = next + sep.size();
-    }
-    if (parts.size() >= 2) {
-      std::vector<std::string> out(n_win);
-      for (std::size_t wi = 0; wi < n_win; ++wi) out[wi] = parts[std::min(wi, parts.size() - 1)];
-      return out;
-    }
-    return {};
+  if (sep.empty()) return {};
+
+  std::vector<std::string> parts;
+  std::size_t pos = 0;
+  while (pos <= prompt.size()) {
+    const std::size_t next = prompt.find(sep, pos);
+    const std::string_view seg = trim(next == std::string_view::npos ? prompt.substr(pos) : prompt.substr(pos, next - pos));
+    if (!seg.empty()) parts.push_back(std::string(seg));
+    if (next == std::string_view::npos) break;
+    pos = next + sep.size();
   }
-
-  // Mode 2: structured MiniMax-H3 prompt with timed "(at X.X s)" beats inside detailed_description:.
-  // Assign each timed beat to ONE disjoint window span and rebase its timestamp to window-local seconds so
-  // window-local RoPE never repeats earlier dialogue/actions across adjacent windows.
-  const std::size_t dd_key = prompt.find("detailed_description:");
-  if (dd_key == std::string_view::npos) return {};
-  const std::size_t dd_body_start = dd_key + std::string_view("detailed_description:").size();
-  const std::size_t dd_end = [&] {
-    std::size_t best = prompt.size();
-    for (const char* marker : {"\noverall_soundscape:", "\nnon_diegetic_music:"}) {
-      const std::size_t p = prompt.find(marker, dd_body_start);
-      if (p != std::string_view::npos && p < best) best = p;
-    }
-    return best;
-  }();
-
-  const std::string_view head = prompt.substr(0, dd_body_start);
-  const std::string_view dd = prompt.substr(dd_body_start, dd_end - dd_body_start);
-  const std::string_view tail = prompt.substr(dd_end);
-
-  struct Beat {
-    double time_s = 0.0;
-    std::size_t start = 0;
-    std::size_t after_anchor = 0;
-    std::size_t end = 0;
-  };
-  std::vector<Beat> beats;
-  std::size_t scan = 0;
-  while (scan < dd.size()) {
-    const std::size_t at_pos = dd.find("(at ", scan);
-    if (at_pos == std::string_view::npos) break;
-    const std::size_t num_start = at_pos + 4;
-    std::size_t p = num_start;
-    bool has_digit = false;
-    while (p < dd.size() && ((dd[p] >= '0' && dd[p] <= '9') || dd[p] == '.')) {
-      if (dd[p] >= '0' && dd[p] <= '9') has_digit = true;
-      ++p;
-    }
-    const std::size_t close_pos = (has_digit && p + 2 < dd.size() && dd.substr(p, 3) == " s)") ? (p + 3) : std::string_view::npos;
-    if (close_pos == std::string_view::npos) {
-      scan = at_pos + 4;
-      continue;
-    }
-    const double t_val = std::strtod(std::string(dd.substr(num_start, p - num_start)).c_str(), nullptr);
-    if (!beats.empty()) beats.back().end = at_pos;
-    beats.push_back({t_val, at_pos, close_pos, dd.size()});
-    scan = close_pos;
-  }
-  if (beats.size() < 2) return {};
-
-  const std::string_view dd_prefix = dd.substr(0, beats.front().start);
-  auto latent_start_sec = [](int latent_t) -> double { return (double(latent_t / 5) * 17.0) / 24.0; };
-  auto window_end_sec = [](const Window& w) -> double {
-    const int end_f = std::max(0, (w.video_begin / 5) * 17 + window_pixel_frames(w.video_len) - 1);
-    return double(end_f) / 24.0;
-  };
+  if (parts.size() < 2) return {};
 
   std::vector<std::string> out(n_win);
-  int non_empty_windows = 0;
-  for (std::size_t wi = 0; wi < n_win; ++wi) {
-    const Window& w = plan.windows[wi];
-    const double w_origin_s = latent_start_sec(w.video_begin);
-    const double lo_s = (wi == 0) ? -1e9 : window_end_sec(plan.windows[wi - 1]);
-    const double hi_s = (wi + 1 == n_win) ? 1e9 : window_end_sec(w);
-
-    std::string body;
-    body.append(dd_prefix);
-    int kept = 0;
-    for (const Beat& b : beats) {
-      if (b.time_s >= lo_s && b.time_s < hi_s) {
-        const double local_t = std::max(0.0, b.time_s - w_origin_s);
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "(at %.1f s)", local_t);
-        body.append(buf);
-        body.append(dd.substr(b.after_anchor, b.end - b.after_anchor));
-        ++kept;
-      }
-    }
-    if (kept > 0) ++non_empty_windows;
-    out[wi].reserve(head.size() + body.size() + tail.size());
-    out[wi].append(head);
-    out[wi].append(body);
-    out[wi].append(tail);
-  }
-  return (non_empty_windows >= 2) ? out : std::vector<std::string>{};
+  for (std::size_t wi = 0; wi < n_win; ++wi) out[wi] = parts[std::min(wi, parts.size() - 1)];
+  return out;
 }
 
 WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const PackSettings& settings,

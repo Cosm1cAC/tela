@@ -244,7 +244,7 @@ tela render \
   - `auto` *(default)*: uses **`pin`** (sequential `mask=0` overlap pinning + 75 ms audio crossfade, zero speech/mouth ghosting) for unguided T2V/I2V, and **`average`** (MultiDiffusion pyramid averaging) for `--ref <guide.mp4>` V2V swaps.
   - Override explicitly with `--window-blend pin` or `--window-blend average`.
 - **Per-window prompt splitting (prevents repeating dialogue/actions in Window 2+):**
-  - Use **` || `** (or **` | `** in plain prompts) to pass explicit per-window prompts directly, **or** use structured **`(at X.X s)`** beat timestamps — `tela` keeps global headers (`subject_definitions:`, `summary:`, `retention_analysis:`, pre-anchor scene setup) and global audio footers (`overall_soundscape:`, `non_diegetic_music:`) across every window while assigning each `(at X.X s)` beat only to its matching window and rebasing timestamps to each window's local clock.
+  - Use **` || `** (anywhere, including multiline prompts) or **` | `** (single-paragraph prompts) to pass explicit per-window prompts directly. Prompts without a delimiter are reused as-is across windows (never silently rewritten).
 
 ```bash
 # Guided V2V long swap (auto selects average)

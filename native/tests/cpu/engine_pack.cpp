@@ -362,26 +362,19 @@ int main() {
         for (int a = 0; a < tot_a; ++a) check::require(cov_a[a] > 0.f, "every audio tick covered");
       }
 
-      // Verify split_prompt_for_windows on both timed H3 beats and explicit " | " prompts (zero regression on plain prompts).
+      // Verify split_prompt_for_windows on explicit " | " / " || " delimiters (never rewrites plain/structured prompts).
       const engine::WindowPlan p2 = engine::plan_windows(42, 235, 0, 90, 0, gb24, 46, 82);
       check::require(p2.windows.size() == 2, "141f with W=90 -> 2 windows");
-      check::require(engine::split_prompt_for_windows("Plain unsplit prompt without timestamps", p2).empty(),
+      check::require(engine::split_prompt_for_windows("Plain unsplit prompt without delimiters", p2).empty(),
                      "plain prompt returns empty (shared prompt fast path)");
       const auto pipe_split = engine::split_prompt_for_windows("Window one action | Window two action", p2);
       check::require(pipe_split.size() == 2 && pipe_split[0] == "Window one action" && pipe_split[1] == "Window two action",
                      "pipe-delimited prompt splits 1:1 across windows");
-      const std::string timed_prompt =
-          "subject_definitions:\n<Subject 1> (S1): Woman.\ndetailed_description:\nHandheld. [Shot 1] Setup. "
-          "(at 0.5 s) Knocks twice. (at 1.0 s) Says first line. (at 4.0 s) Says second line.\noverall_soundscape:\nQuiet.";
-      const auto timed_split = engine::split_prompt_for_windows(timed_prompt, p2);
-      check::require(timed_split.size() == 2, "timed H3 prompt splits into 2 disjoint window prompts");
-      check::require(timed_split[0].find("Says first line.") != std::string::npos &&
-                         timed_split[0].find("Says second line.") == std::string::npos,
-                     "window 0 owns only early beats");
-      check::require(timed_split[1].find("Says second line.") != std::string::npos &&
-                         timed_split[1].find("Says first line.") == std::string::npos &&
-                         timed_split[1].find("(at 1.9 s)") != std::string::npos,
-                     "window 1 owns late beats rebased to window-local seconds");
+      const auto dbl_split = engine::split_prompt_for_windows("Line1\nWin one || Line2\nWin two", p2);
+      check::require(dbl_split.size() == 2 && dbl_split[0] == "Line1\nWin one" && dbl_split[1] == "Line2\nWin two",
+                     "double-pipe splits multiline prompts cleanly");
+      check::require(engine::split_prompt_for_windows("Line1\n(at 0.5 s) A | B\n(at 4.0 s) C", p2).empty(),
+                     "multiline prompt without || is never silently rewritten");
 
       // Pack a synthetic 52-token (175f) clip with W=27, S=15 (3 windows: 0, 15, 25) and verify both RoPE modes.
       const int long_f = 175, long_t = 52;

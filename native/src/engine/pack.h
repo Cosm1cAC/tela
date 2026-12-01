@@ -60,8 +60,8 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
                         int window_frames, int window_overlap, std::size_t effective_vram_budget,
                         int video_h, int video_w);
 
-// Split a timed H3 prompt (`(at X.X s)` anchors) or ` | `-delimited prompt into per-window prompts aligned to `plan`.
-// Returns empty vector when the prompt has no timed beats or ` | ` delimiters (caller reuses the single global prompt).
+// Split a prompt explicitly delimited by " || " (or " | " on single-paragraph prompts) across `plan.windows`.
+// Returns empty vector when no delimiter is present (caller reuses the single global prompt as-is).
 std::vector<std::string> split_prompt_for_windows(std::string_view prompt, const WindowPlan& plan);
 
 // Pack global latents and per-window condition slices + RoPE layouts sharing one set of pre-augmented references.
