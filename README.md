@@ -478,6 +478,7 @@ Everything engineered from scratch in C++20/CUDA inside `tela`:
 
 ### 1. Quantization & Calibration
 - **Full-Hessian Coupled HSVDQuant + Hadamard-Domain GPTQ (`tools/calibrate_full_hessian.py`):** 200 empirical `[K, K]` Hessians `H = E[XᵀX]` across 18 multi-domain clips × 6 timesteps (295.3M token evaluations), coupled alternating deflation (`g=256, r=32, T=3`) with Group-ActOrder — cuts Hessian error by −56.69%, free-run `rel_l2` by −29.6%, and boosts held-out OOD PSNR by +3.13 dB (+0.096 SSIM).
+- **Modality-Balanced Audio-Video Calibration (`native/assets/h3-act-scales.safetensors`):** Balances trace-normalized video + pure-audio Hessians (`lam = 0.15`) and ratio-capped `av15_c4` activation scales to eliminate 25×–52× audio SwiGLU blind spots in `blocks.41..49` — cuts `FL2VA` audio Hessian error by **−68.7% (3.19×)** and enables a 50/50-resident 11.8 GB `FL2VA` INT4/W4A8 checkpoint up to 25 s single-pass on 24 GB GPUs.
 - **Single Self-Contained 11.77 GB INT4 Format (`tela quantize`):** Packs quantized weights, per-group scales, Walsh-Hadamard `H_256` smooth vectors, and rank-32 BF16 SVD factors into one `.safetensors` file that loads in **1.02 s** (0 s calibration) and drives both `W4A4` and `W4A8`.
 - **Dual-Mode LoRA Engine (`:fold`, `:branch`, `:ref`):** Zero-overhead weight folding on INT8/custom INT4 (`:fold`), runtime BF16 branch adapters on immutable INT4 checkpoints (`:branch`), and ref-row-only streamed branches for CodecOPSD (`:ref`).
 
@@ -491,7 +492,7 @@ Everything engineered from scratch in C++20/CUDA inside `tela`:
 - **Spark-H3 Block-Sparse Attention (`2d/20%`):** `<48 KB` SMEM `reblock`, pinned-host `ReblockCache` prefetch, and Stage-2 Online Softmax PV-Skip for multi-frame video; auto-gates dense below `min_rows = 12,288` (`1.5–8 MP` stills lossless dense by default; `--spark-min-rows 0` saves −11.2% DiT at 8 MP).
 - **SageAttention FP8 (`sm_89`) & Tile-Median INT8 (`sm_86`):** Full-rate `mma.m16n8k32.f16.e4m3` P·V on Ada and tile-median-centered INT8 P·V on Ampere.
 - **Opt-In Reference-Token Pruning (`--ref-tokens`, `--ref-mask`):** H.264 motion-vector & residual **CodecOPSD** (`--ref-tokens codec[:drop]`), training-free 3-tier **PCRG** (`--ref-tokens pcrg[:drop[:sigma]]`), and arbitrary foreground keep masks (`--ref-mask`).
-- **Opt-In Step Caching (`--step-cache`):** Supports `reuse` (LCM-safe reference-row KV reuse), `tea`, and `taylor` (all off by default so benchmarks never cheat).
+- **Opt-In Step Caching (`--step-cache`):** Supports `reuse` (LCM-safe reference-row KV reuse), `tea`, and `taylor` (off by default). On multi-step Euler (`steps >= 12`), `--step-cache tea --step-cache-thresh 0.30` protects 24% warmup + 20% cooldown and gates both video & audio `rel_l1` (skipping 8–9/25 steps across BF16, INT8, W4A8, and W4A4 with 0 extra VRAM).
 
 ### 4. Video VAE, Audio VAE & Decoder-Free `pi-H3`
 - **Native 2D `MiniMaxH3ImageVAE` (`--image-vae auto|off|<path>`, Stills Only):** 24-layer 1024-dim lossless FP16 decoder (`1.11 GB`, **60.05–61.74 dB** vs PyTorch FP16; `386 MiB` Ring mode bit-exact `99.0 dB`) auto-selected for `--frames 1` stills (`0.38 s` at 8.09 MP, `0.73 s` at 16.15 MP on 4090 — **8.2–8.7× faster** than 3D Video VAE and **−68% 16 px grid** with `ostris_h3_image_vae_fp16.safetensors`; never used for video).
@@ -501,7 +502,7 @@ Everything engineered from scratch in C++20/CUDA inside `tela`:
 
 ### 5. Memory, Streaming & Long-Video Architecture
 - **2 MiB Hugepage Async Double-Buffered `Ring` Streaming:** Streams DiT blocks (`0/50` to `50/50` resident) and 32B Qwen3-VL weights over PCIe (26.9 GB/s 4090 / 24.0 GB/s 3090), offloads `token_refiner`, and micro-batches VAE decode to fit inside **6 GB VRAM** (5.44–5.56 GiB net peak, +0.0–0.6% DiT overhead, `R=0/50` floor at 3.61 GiB).
-- **Single-Pass + Context-Window Long Video (`--window-frames`, `--window-overlap`, `--window-blend`, `--window-rope`):** Runs single-pass automatically whenever the clip fits in VRAM (no arbitrary `10.8 s` cap); for longer or VRAM-tight clips, supports both sequential `mask=0` overlap pinning (`--window-blend pin`, default for unguided T2V/I2V with 75 ms audio seam crossfade) and MultiDiffusion pyramid averaging (`--window-blend average`, default for `--ref <guide.mp4>` swaps), plus automatic `(at X.X s)` / `||` per-window prompt splitting on MiniMax-H3's `5k+2` latent grid at O(1) VRAM.
+- **Single-Pass + Context-Window Long Video (`--window-frames`, `--window-overlap`, `--window-blend`, `--window-rope`):** Runs single-pass automatically whenever the clip fits in VRAM (no arbitrary `10.8 s` cap; up to 25 s single-pass resident on 24 GB GPUs in INT4/W4A8); for longer or VRAM-tight clips, supports both sequential `mask=0` overlap pinning (`--window-blend pin`, default for unguided T2V/I2V with 75 ms audio seam crossfade) and MultiDiffusion pyramid averaging (`--window-blend average`, default for `--ref <guide.mp4>` swaps), plus explicit `||` / `|` per-window prompt splitting on MiniMax-H3's `5k+2` latent grid at O(1) VRAM.
 - **Qwen3-VL 32B Sheet KV Prefix Cache & Async Codec Overlap:** Automatically caches `<Picture 1..N>` vision+text KV prefixes across prompts/renders (0.0 ms sheet re-encode) and overlaps Video VAE encode asynchronously with Qwen decoding.
 - **Virtual Memory Management (`cudaMallocAsync` / VMM Heap) & `POST /free`:** Zero fragmentation, 0 MiB drift across 10 consecutive renders, and 12.69 GiB instant VRAM eviction with 473 ms restore.
 
@@ -548,10 +549,10 @@ Everything engineered from scratch in C++20/CUDA inside `tela`:
 | `--quant <part>=<type>` | `dit=int4, vae-dec=int4, vae-enc=int8, text=int8` | Repeatable: `dit=bf16\|int8\|int4\|w4a8`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int4\|int8`, `text=int8\|int4` |
 | `--lora <spec>` | preset default | Repeatable: `file[:strength[:fold\|branch\|ref]]`; pass `--lora none` first to clear preset |
 | `--audio <mode\|path>` | `forced` (if guide) / `generate` | `forced`, `generate`, `none`, or path to external audio file |
-| `--spark <on\|off>` | `on` (`min_rows = 12288`) | Toggle Spark-H3 `2d/20%` block-sparse attention (`--spark-min-rows 0` forces on stills) |
+| `--spark <on\|off>` | `on` (`min_rows = 12288`) | Toggle Spark-H3 block-sparse attention (`--spark-topk 0.15`, `--spark-warmup 0.12`, `--spark-min-rows 0`) |
 | `--ref-tokens <spec>` | `full` | `full`, `codec[:drop]`, or `pcrg[:drop[:sigma]]` reference-token pruning |
 | `--ref-mask <path>` | off | Optional foreground keep-mask video/image for reference pruning |
-| `--step-cache <mode>` | `off` | Opt-in step caching: `off`, `reuse`, `tea`, or `taylor` |
+| `--step-cache <mode>` | `off` | Opt-in step caching: `off`, `reuse`, `tea`, or `taylor` (`--step-cache-thresh 0.30` for 25-step Euler) |
 | `--vram-budget <tier>` | `auto` | Hard VRAM cap: `auto`, `6gb`, `8gb`, `12gb`, `16gb` |
 | `--window-frames <N>` | `0` (auto VRAM fit) | Temporal context window length (e.g. `141`; `0` runs single-pass whenever VRAM allows) |
 | `--window-overlap <N>` | `0` (auto) | Context window overlap frames (e.g. `39`) |
