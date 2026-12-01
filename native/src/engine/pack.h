@@ -25,6 +25,8 @@ struct WindowPlan {
   int window_t = 0;   // latent tokens per window (5j + 2)
   int stride_t = 0;   // nominal stride between adjacent windows (multiple of 5, ideally 15)
   int overlap_t = 0;  // nominal overlap (window_t - stride_t)
+  bool auto_windowed = false;              // true if auto-mode fell back to MultiDiffusion because single-pass did not fit
+  std::size_t est_single_pass_bytes = 0;   // estimated single-pass DiT VRAM requirement (arena + streaming overhead)
   std::vector<Window> windows;
 
   bool is_windowed() const { return windows.size() > 1; }

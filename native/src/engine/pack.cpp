@@ -483,23 +483,26 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
   if (total_video_t < 12 || (total_video_t - 2) % 5 != 0) return single();
 
   int win_t = 0;
+  bool auto_windowed = false;
+  std::size_t est_single_pass_bytes = 0;
   if (window_frames > 0) {
     win_t = snap_window_tokens(window_frames);
     if (total_video_t <= win_t) return single();
   } else {
-    // Analytical single-pass DiT arena estimate (~400 MiB base + ~132 KiB per latent token per 2x2 spatial patch),
-    // calibrated within 2% of measured RTX 4090 traces. Bypass windowing completely when the clip is <= 77 tokens (~10.8 s)
-    // and fits comfortably inside the active VRAM budget, keeping short renders 100% bit-identical to main.
-    constexpr int max_single_pass_t = 77;
+    // Analytical single-pass DiT VRAM estimate (~400 MiB base + ~132 KiB per latent token per 2x2 spatial patch +
+    // ~2.5 GiB non-block weights/ring/margin; dit_stream streams blocks when weights + arena exceed VRAM).
+    // Never window when single-pass fits inside effective_vram_budget; window only on explicit --window-frames or OOM.
     const std::size_t patches = std::size_t(std::max(1, video_h / patch)) * std::size_t(std::max(1, video_w / patch));
     const std::size_t est_arena = (std::size_t(400) << 20) + std::size_t(total_video_t) * patches * (std::size_t(132) << 10);
     const std::size_t overhead = std::size_t(2560) << 20;  // non-block weights + ring + safety margin
-    const bool fits_vram = (effective_vram_budget == 0) || (est_arena + overhead <= effective_vram_budget);
-    if (total_video_t <= max_single_pass_t && fits_vram) return single();
+    est_single_pass_bytes = est_arena + overhead;
+    const bool fits_vram = (effective_vram_budget == 0) || (est_single_pass_bytes <= effective_vram_budget);
+    if (fits_vram) return single();
 
-    if (effective_vram_budget == 0 || effective_vram_budget >= (std::size_t(14) << 30)) win_t = 42;  // 141 f (5.875 s), 235 ticks
-    else if (effective_vram_budget >= (std::size_t(9) << 30)) win_t = 27;                           // 90 f (3.75 s), 150 ticks
-    else win_t = 22;                                                                                // 73 f (3.04 s), 122 ticks
+    auto_windowed = true;
+    if (effective_vram_budget >= (std::size_t(14) << 30)) win_t = 42;       // 141 f (5.875 s), 235 ticks
+    else if (effective_vram_budget >= (std::size_t(9) << 30)) win_t = 27;  // 90 f (3.75 s), 150 ticks
+    else win_t = 22;                                                       // 73 f (3.04 s), 122 ticks
     if (total_video_t <= win_t) return single();
   }
 
@@ -530,6 +533,8 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
   plan.window_t = win_t;
   plan.stride_t = stride_t;
   plan.overlap_t = overlap_t;
+  plan.auto_windowed = auto_windowed;
+  plan.est_single_pass_bytes = est_single_pass_bytes;
   plan.windows.reserve(starts.size());
   const std::size_t count = starts.size();
   for (std::size_t i = 0; i < count; ++i) {

@@ -322,27 +322,28 @@ int main() {
       check::require(engine::window_pixel_frames(42) == 141 && engine::window_audio_ticks(42) == 235, "W=42 AV-exact");
       check::require(engine::window_pixel_frames(27) == 90 && engine::window_audio_ticks(27) == 150, "W=27 AV-exact");
 
-      // Bypass on 3s (22 tok) and 10.1s (72 tok) when 24 GiB available
+      // Bypass on 3s (22 tok), 10.1s (72 tok), and 15.1s (107 tok) when 24 GiB available
       const std::size_t gb24 = std::size_t(23) << 30;
       const std::size_t gb12 = std::size_t(11) << 30;
       const std::size_t gb8 = std::size_t(7) << 30;
       check::require(!engine::plan_windows(22, 122, 121, 0, 0, gb24, 46, 82).is_windowed(), "3s 24GB bypass");
       check::require(!engine::plan_windows(72, 405, 404, 0, 0, gb24, 46, 82).is_windowed(), "10.1s 24GB bypass");
+      check::require(!engine::plan_windows(107, 604, 603, 0, 0, gb24, 46, 82).is_windowed(), "15.1s 24GB bypass");
       check::require(!engine::plan_windows(22, 122, 121, 0, 0, gb8, 46, 82).is_windowed(), "3s 8GB bypass");
 
       // Auto-window 10.1s (72 tok) at 0.92 MP on 12 GB (W=27, S=15) and 8 GB (W=22, S=15)
       const engine::WindowPlan p12 = engine::plan_windows(72, 405, 404, 0, 0, gb12, 46, 82);
-      check::require(p12.is_windowed() && p12.window_t == 27 && p12.stride_t == 15 && p12.overlap_t == 12,
+      check::require(p12.is_windowed() && p12.auto_windowed && p12.window_t == 27 && p12.stride_t == 15 && p12.overlap_t == 12,
                      "10.1s 12GB -> W=27 S=15 O=12");
       const engine::WindowPlan p8 = engine::plan_windows(72, 405, 404, 0, 0, gb8, 46, 82);
-      check::require(p8.is_windowed() && p8.window_t == 22 && p8.stride_t == 15 && p8.overlap_t == 7,
+      check::require(p8.is_windowed() && p8.auto_windowed && p8.window_t == 22 && p8.stride_t == 15 && p8.overlap_t == 7,
                      "10.1s 8GB -> W=22 S=15 O=7");
 
-      // Auto-window 20s (142 tok, 481f) and 60s (422 tok, 1433f) on 24 GB -> W=42, S=30, O=12
+      // Auto-window 28s (202 tok, 685f) and 60s (422 tok, 1433f) on 24 GB -> W=42, S=30, O=12
       for (const auto& [tot_t, tot_a, tot_ra, want_wins] : std::array<std::array<int, 4>, 2>{
-               {{142, 802, 801, 5}, {422, 2388, 2387, 14}}}) {
+               {{202, 1142, 1141, 7}, {422, 2388, 2387, 14}}}) {
         const engine::WindowPlan pl = engine::plan_windows(tot_t, tot_a, tot_ra, 0, 0, gb24, 46, 82);
-        check::require(pl.is_windowed() && pl.window_t == 42 && pl.stride_t == 30 && pl.overlap_t == 12,
+        check::require(pl.is_windowed() && pl.auto_windowed && pl.window_t == 42 && pl.stride_t == 30 && pl.overlap_t == 12,
                        "long video 24GB -> W=42 S=30 O=12");
         check::require(int(pl.windows.size()) == want_wins, "expected window count");
         std::vector<float> cov_v(tot_t, 0.f), cov_a(tot_a, 0.f);

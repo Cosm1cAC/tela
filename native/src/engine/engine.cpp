@@ -549,10 +549,21 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     s.request.dwd_adapter = e.options.dwd_adapter;
   } else {
     log("context_window",
-        std::format("total_t={} ({}f) W={} ({}f) S={} O={} windows={} rope={}",
-                    s.geometry.video_t, s.geometry.frames, s.wplan.window_t, window_pixel_frames(s.wplan.window_t),
-                    s.wplan.stride_t, s.wplan.overlap_t, s.wplan.windows.size(),
-                    e.options.is_window_rope_global ? "global" : "local"));
+        std::format("mode={} total_t={} ({}f) W={} ({}f) S={} O={} windows={} rope={}",
+                    s.wplan.auto_windowed ? "auto" : "explicit", s.geometry.video_t, s.geometry.frames,
+                    s.wplan.window_t, window_pixel_frames(s.wplan.window_t), s.wplan.stride_t, s.wplan.overlap_t,
+                    s.wplan.windows.size(), e.options.is_window_rope_global ? "global" : "local"));
+    if (s.wplan.auto_windowed) {
+      const double need_gb = double(s.wplan.est_single_pass_bytes) / double(std::size_t(1) << 30);
+      const double bud_gb = double(eff_budget) / double(std::size_t(1) << 30);
+      const bool is_int4 = e.model.profile.precision.weights == linear::Format::int4;
+      std::fprintf(stderr,
+                   "tela: context windowing enabled (single-pass needs ~%.1f GiB > %.1f GiB VRAM budget; %zu windows of %df).%s%s\n",
+                   need_gb, bud_gb, s.wplan.windows.size(), window_pixel_frames(s.wplan.window_t),
+                   has_guide ? "" : " Warning: unguided windows share one prompt and may repeat dialogue/actions.",
+                   is_int4 ? " Lower --size/--frames or raise --vram-budget for single-pass."
+                           : " Consider --quant dit=w4a8 with an INT4/W4A4 checkpoint (~11.8 GB) or lower --size/--frames for single-pass.");
+    }
     s.wpacked = pack_windows(*pack_src, s.eff, s.eff_pack, s.wplan, e.options.is_window_rope_global);
     s.wpacked.base_request.dwd_adapter = e.options.dwd_adapter;
     s.ctx_windows.reserve(s.wplan.windows.size());
