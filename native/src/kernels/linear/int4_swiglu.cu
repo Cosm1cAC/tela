@@ -726,22 +726,28 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
     }
   }
 
+  float* part_base = a.fc2_lora_t_f32 + std::size_t(tg) * std::size_t(a.M) * kRank32;
 #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
     const int r0 = bm + lwm * 32 + mi * 16 + gid, r1 = r0 + 8;
 #pragma unroll
     for (int ni = 0; ni < 2; ++ni) {
       const int c0 = lwn * 16 + ni * 8 + t4 * 2;
-      if (r0 < a.M) {
-        atomicAdd(a.fc2_lora_t_f32 + std::size_t(r0) * kRank32 + c0, lacc[mi][ni][0]);
-        atomicAdd(a.fc2_lora_t_f32 + std::size_t(r0) * kRank32 + c0 + 1, lacc[mi][ni][1]);
-      }
-      if (r1 < a.M) {
-        atomicAdd(a.fc2_lora_t_f32 + std::size_t(r1) * kRank32 + c0, lacc[mi][ni][2]);
-        atomicAdd(a.fc2_lora_t_f32 + std::size_t(r1) * kRank32 + c0 + 1, lacc[mi][ni][3]);
-      }
+      if (r0 < a.M) *reinterpret_cast<float2*>(part_base + std::size_t(r0) * kRank32 + c0) = make_float2(lacc[mi][ni][0], lacc[mi][ni][1]);
+      if (r1 < a.M) *reinterpret_cast<float2*>(part_base + std::size_t(r1) * kRank32 + c0) = make_float2(lacc[mi][ni][2], lacc[mi][ni][3]);
     }
   }
+}
+
+__global__ void reduce_lora_t_r32_kernel(const float* __restrict__ partials, __nv_bfloat16* __restrict__ dst,
+                                         int rows, int g_tiles) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int total = rows * kRank32;
+  if (idx >= total) return;
+  const std::size_t stride = std::size_t(rows) * kRank32;
+  float sum = 0.f;
+  for (int tg = 0; tg < g_tiles; ++tg) sum += partials[std::size_t(tg) * stride + idx];
+  dst[idx] = __float2bfloat16_rn(sum);
 }
 
 __global__ void cast_f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int n) {
@@ -782,8 +788,6 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
 
   if (rows > 0) {
     auto* lora_t_f32 = static_cast<float*>(scratch_f32);
-    CUDA_CHECK(cudaMemsetAsync(lora_t_f32, 0, std::size_t(rows) * fc2.rank * sizeof(float), stream));
-
     const int m_tile_h = ok_128 ? kBM : kBM_SQ256;
     const int m_tiles = (rows + m_tile_h - 1) / m_tile_h;
     const int g_tiles = cols / grp;
@@ -809,21 +813,25 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
         .n_serpentine = false,
     };
     if (ok_128) {
+      CUDA_CHECK(cudaMemsetAsync(lora_t_f32, 0, std::size_t(rows) * fc2.rank * sizeof(float), stream));
       static std::atomic<std::uint64_t> smem_configured_mask{0};
       const int dev = configure_smem(gemm_swiglu_quant128_kernel, kSwiGLUQuantSmem, smem_configured_mask);
       args.n_serpentine = use_n_serpentine_swizzle(dev);
       gemm_swiglu_quant128_kernel<<<grid, kThreads, kSwiGLUQuantSmem, stream>>>(args);
+      CUDA_CHECK(cudaGetLastError());
+      const int total = rows * fc2.rank;
+      cast_f32_to_bf16_kernel<<<((total + 1) / 2 + 255) / 256, 256, 0, stream>>>(lora_t_f32, lora_t, total);
+      CUDA_CHECK(cudaGetLastError());
     } else {
       static std::atomic<std::uint64_t> smem_configured_mask_256{0};
       const int dev = configure_smem(gemm_swiglu_quant256_r32_kernel, kSwiGLUQuant256Smem, smem_configured_mask_256);
       args.n_serpentine = use_n_serpentine_swizzle(dev);
       gemm_swiglu_quant256_r32_kernel<<<grid, kThreadsSQ256, kSwiGLUQuant256Smem, stream>>>(args);
+      CUDA_CHECK(cudaGetLastError());
+      const int total = rows * kRank32;
+      reduce_lora_t_r32_kernel<<<(total + 255) / 256, 256, 0, stream>>>(lora_t_f32, lora_t, rows, g_tiles);
+      CUDA_CHECK(cudaGetLastError());
     }
-    CUDA_CHECK(cudaGetLastError());
-
-    const int total = rows * fc2.rank;
-    cast_f32_to_bf16_kernel<<<((total + 1) / 2 + 255) / 256, 256, 0, stream>>>(lora_t_f32, lora_t, total);
-    CUDA_CHECK(cudaGetLastError());
   }
   return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, fc2.rank, grp};
 }

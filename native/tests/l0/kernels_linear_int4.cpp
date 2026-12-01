@@ -430,7 +430,7 @@ void test_fused_ops(bool break_swiglu_quant) {
     linear::multiply(linear::Format::int4, linear::Path::base, c_ref, d_fc2.w, y_ref_dev.pointer, 0);
 
     Buffer<std::uint8_t> c_fus_mem(linear::int4::coded_bytes(linear::Input::plain, m, n_half, r, grp));
-    Buffer<float> scratch_f32(std::size_t(m) * r);
+    Buffer<float> scratch_f32(std::size_t(m) * (n_half / grp) * r);
     Buffer<__nv_bfloat16> y_fus_dev(std::size_t(m) * n_fc2);
     const linear::Coded c_fus = linear::int4::multiply_swiglu_quantize(
         c_fc1, d_fc1.w, d_fc2.w, c_fus_mem.pointer, scratch_f32.pointer, 0);
@@ -497,7 +497,7 @@ void test_fused_ops(bool break_swiglu_quant) {
     linear::multiply(linear::Format::int4, linear::Path::base, c_ref, d_fc2.w, y_ref_dev.pointer, 0);
 
     Buffer<std::uint8_t> c_fus_mem(linear::int4::coded_bytes(linear::Input::plain, m, n_half, r, grp));
-    Buffer<float> scratch_f32(std::size_t(m) * r);
+    Buffer<float> scratch_f32(std::size_t(m) * (n_half / grp) * r);
     Buffer<__nv_bfloat16> y_fus_dev(std::size_t(m) * n_fc2);
     const linear::Coded c_fus = linear::int4::multiply_swiglu_quantize(
         c_fc1, d_fc1.w, d_fc2.w, c_fus_mem.pointer, scratch_f32.pointer, 0);
