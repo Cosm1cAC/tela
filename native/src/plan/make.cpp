@@ -124,10 +124,24 @@ void forecast_x0(const float* prev, const float* prev2, float* out, std::size_t 
 }
 
 bool should_skip_step(const Settings& settings, int step, int steps, float last_rel_l1, bool have_metric,
-                      bool have_prev2, bool skipped_prev) {
+                      bool have_prev2, int consec_skips, float last_audio_rel_l1, bool check_audio) {
+  if (steps < 5) return false;
+  if (steps >= 12) {
+    // Multi-step Euler/PiFlow safety rails (e.g. 25-step base FL2VA):
+    // protect 24% warmup (structure) and 20% cooldown (A/V lip-sync lock), cap consecutive skips at 2,
+    // and gate both video and audio x0-space relative L1 distances against tea_threshold.
+    const int warmup = int(std::lround(0.24 * steps));
+    const int cooldown = int(std::lround(0.20 * steps));
+    if (step < warmup || step >= steps - cooldown || consec_skips >= 2 || !have_metric) return false;
+    if (settings.step_cache == StepCache::taylor && !have_prev2) return false;
+    if (settings.step_cache != StepCache::tea && settings.step_cache != StepCache::taylor) return false;
+    const bool v_ok = last_rel_l1 <= settings.tea_threshold;
+    const bool a_ok = !check_audio || last_audio_rel_l1 <= settings.tea_threshold;
+    return v_ok && a_ok;
+  }
   // Hard 6-step LCM safety rails: never skip warmup steps 0..2, never skip the final step (steps - 1) which
   // performs full 50-block detail cleanup at sigma_5 = 0.333333, and never skip two consecutive steps.
-  if (steps < 5 || step < 3 || step >= steps - 1 || skipped_prev) return false;
+  if (step < 3 || step >= steps - 1 || consec_skips > 0) return false;
   if (settings.step_cache == StepCache::tea) return have_metric && last_rel_l1 <= settings.tea_threshold;
   if (settings.step_cache == StepCache::taylor) return have_prev2 && step == steps - 2;
   return false;

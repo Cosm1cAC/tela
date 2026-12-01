@@ -89,7 +89,7 @@ attn::Rows decide_rows(const Settings& settings, const Position& at);
 float rel_l1_distance(const float* curr, const float* prev, std::size_t count);
 void forecast_x0(const float* prev, const float* prev2, float* out, std::size_t count, float alpha);
 bool should_skip_step(const Settings& settings, int step, int steps, float last_rel_l1, bool have_metric,
-                      bool have_prev2, bool skipped_prev);
+                      bool have_prev2, int consec_skips, float last_audio_rel_l1 = 0.f, bool check_audio = false);
 
 // Device memory the seam keeps for the whole render (one whole-render arena slot), and scratch for one call.
 std::size_t state_bytes(const Settings& settings, const layout::Layout& layout, int heads);

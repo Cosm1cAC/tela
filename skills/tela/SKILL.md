@@ -340,5 +340,6 @@ curl -fsS -X POST http://127.0.0.1:8765/free
 - **Dimensions:** Explicit `WxH` dimensions must be multiples of 32 (prefer `--size 0.92mp` to preserve input aspect ratio).
 - **Frame counts:** Valid counts are `1` (stills) or `17k + 5` (`22`, `39`, `56`, `73`, `90`, `124`, `141`, `243`).
 - **Interrupts:** `tela render` exits cleanly in `< 100 ms` on `SIGINT` (exit `130`) and `SIGTERM` (exit `143` on POSIX); `tela serve` drains cleanly on `SIGINT` / `SIGTERM`.
-- **Checkpoint choice:** Use `minimax_h3_fl2va_pruned_int8_convrot.safetensors` for pure zero-ref T2V / talking-head (`--audio generate`); reserve `ref2va` checkpoints for `--ref` identity/character swaps.
+- **Checkpoint choice:** Use `minimax_h3_fl2va_pruned_int8_convrot.safetensors` (or a modality-balanced `fl2va` INT4/W4A8 checkpoint) for pure zero-ref T2V / talking-head (`--audio generate`); reserve `ref2va` checkpoints for `--ref` identity/character swaps.
+- **Fast 25-step Euler `FL2VA` speedup (`0` extra VRAM):** Add `--step-cache tea --step-cache-thresh 0.30 --spark-topk 0.15 --spark-warmup 0.12` on 25-step Euler renders (`steps >= 12`). Protects 24% warmup + 20% cooldown (A/V lip-sync lock) and gates both video & audio `rel_l1` (`~1.60×–1.65×` faster W4A8 at `26–28 dB` PSNR; `~2.0×–2.5×` faster with `--quant dit=int4`).
 - **Fast failure diagnosis:** Always run `tela doctor --json` first to verify `$H3_MODELS`, free VRAM, and `ffmpeg`.

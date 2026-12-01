@@ -268,8 +268,10 @@ struct StepCacheRunner {
   float* prev2_dev = nullptr;
   std::size_t video_floats = 0, audio_floats = 0, video_bytes = 0;
   std::vector<float> h_curr, h_prev, h_prev2, h_audio_prev, h_audio_prev2, h_audio_curr;
-  bool have_prev = false, have_prev2 = false, have_metric = false, skipped_prev = false;
+  bool have_prev = false, have_prev2 = false, have_metric = false;
+  int consec_skips = 0;
   float last_rel_l1 = std::numeric_limits<float>::infinity();
+  float last_audio_rel_l1 = 0.f;
 
   void init(const Model& model, const Request& request, const plan::Settings& attention) {
     use_tea = attention.step_cache == plan::StepCache::tea;
@@ -300,7 +302,8 @@ struct StepCacheRunner {
   }
 
   bool should_skip(const plan::Settings& attention, int step, int steps) const {
-    return active && plan::should_skip_step(attention, step, steps, last_rel_l1, have_metric, have_prev2, skipped_prev);
+    return active && plan::should_skip_step(attention, step, steps, last_rel_l1, have_metric, have_prev2,
+                                            consec_skips, last_audio_rel_l1, cache_audio);
   }
 
   void run_cached_step(const plan::Settings& attention, StepKind step_kind, const Request& request, Buffers& b,
@@ -324,35 +327,39 @@ struct StepCacheRunner {
     }
     mask_output(b.latents, b.denoised, stream);
     run_step(step_kind, request, b.latents, step, b.denoised, b.x, stream);
-    skipped_prev = true;
+    ++consec_skips;
   }
 
   void snapshot(const Buffers& b, cudaStream_t stream) {
     if (!active) return;
     if (cache_audio) {
-      if (have_prev && use_taylor) h_audio_prev2 = h_audio_prev;
-      CUDA_CHECK(cudaMemcpyAsync(h_audio_prev.data(), b.denoised + video_floats, audio_floats * sizeof(float),
+      auto& adst = have_prev ? h_audio_curr : h_audio_prev;
+      CUDA_CHECK(cudaMemcpyAsync(adst.data(), b.denoised + video_floats, audio_floats * sizeof(float),
                                  cudaMemcpyDeviceToHost, stream));
       CUDA_CHECK(cudaStreamSynchronize(stream));
+      if (have_prev) {
+        last_audio_rel_l1 = plan::rel_l1_distance(h_audio_curr.data(), h_audio_prev.data(), audio_floats);
+        if (use_taylor) h_audio_prev2 = h_audio_prev;
+        h_audio_prev.swap(h_audio_curr);
+      }
     }
+    auto& dst = have_prev ? h_curr : h_prev;
+    CUDA_CHECK(cudaMemcpyAsync(dst.data(), b.denoised, video_bytes, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
     if (use_tea) {
       CUDA_CHECK(cudaMemcpyAsync(prev_dev, b.denoised, video_bytes, cudaMemcpyDeviceToDevice, stream));
-      auto& dst = have_prev ? h_curr : h_prev;
-      CUDA_CHECK(cudaMemcpyAsync(dst.data(), b.denoised, video_bytes, cudaMemcpyDeviceToHost, stream));
-      CUDA_CHECK(cudaStreamSynchronize(stream));
-      if (have_prev) {
-        last_rel_l1 = plan::rel_l1_distance(h_curr.data(), h_prev.data(), video_floats);
-        have_metric = true;
-        h_prev.swap(h_curr);
-      } else {
-        have_prev = true;
-      }
     } else {
       if (have_prev) {
         std::swap(prev_dev, prev2_dev);
         have_prev2 = true;
       }
       CUDA_CHECK(cudaMemcpyAsync(prev_dev, b.denoised, video_bytes, cudaMemcpyDeviceToDevice, stream));
+    }
+    if (have_prev) {
+      last_rel_l1 = plan::rel_l1_distance(h_curr.data(), h_prev.data(), video_floats);
+      have_metric = true;
+      h_prev.swap(h_curr);
+    } else {
       have_prev = true;
     }
   }
@@ -365,10 +372,11 @@ struct StepCacheRunner {
                                 step, steps, last_rel_l1, attention.tea_threshold, ms)
                   : std::format("step={}/{} mode=taylor action=forecast alpha={:.3f} ms={:.2f}",
                                 step, steps, attention.taylor_alpha, ms));
-    } else if (use_tea && have_metric && step + 1 < steps) {
+    } else if (have_metric && step + 1 < steps) {
       log("step_cache",
-          std::format("step={}/{} mode=tea action=compute rel_l1={:.4f} thresh={:.4f} ms={:.1f}",
-                      step, steps, last_rel_l1, attention.tea_threshold, ms));
+          std::format("step={}/{} mode={} action=compute v_l1={:.4f} a_l1={:.4f} thresh={:.4f} ms={:.1f}",
+                      step, steps, use_tea ? "tea" : "taylor", last_rel_l1, last_audio_rel_l1,
+                      attention.tea_threshold, ms));
     }
   }
 };
@@ -709,7 +717,7 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
       mask_output(b.latents, b.denoised, stream);
       if (step + 1 < steps) cache.snapshot(b, stream);
       run_step(step_kind, request, b.latents, step, b.denoised, b.x, stream);
-      cache.skipped_prev = false;
+      cache.consec_skips = 0;
     }));
     if (model.progress && model.progress->on_step_x0) {
       model.progress->on_step_x0(model.progress->ctx, step, steps, b.denoised, true,

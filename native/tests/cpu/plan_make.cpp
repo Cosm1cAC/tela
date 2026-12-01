@@ -388,7 +388,35 @@ int main() {
       check::require(plan::should_skip_step(tea_s, 4, 6, 0.189f, true, true, false), "tea skips step 4 on crush d3=0.189");
       check::require(!plan::should_skip_step(taylor_s, 3, 6, 0.10f, true, true, false), "taylor computes step 3");
       check::require(plan::should_skip_step(taylor_s, 4, 6, 0.99f, false, true, false), "taylor forecasts step 4");
-      check::require(!plan::should_skip_step(taylor_s, 2, 4, 0.01f, true, true, false), "never skips when steps < 5");
+      check::require(!plan::should_skip_step(taylor_s, 2, 4, 0.01f, true, true, 0), "never skips when steps < 5");
+
+      // Multi-step Euler/PiFlow (25-step) audio-safe rails: 24% warmup (0..5), 20% cooldown (20..24), max 2 consec,
+      // and split video+audio rel_l1 gating.
+      plan::Settings euler_tea = tea_s, euler_taylor = taylor_s;
+      plan::set(euler_tea, "step-cache-thresh", "0.30");
+      plan::set(euler_taylor, "step-cache-thresh", "0.30");
+      for (int step_i = 0; step_i < 6; ++step_i) {
+        check::require(!plan::should_skip_step(euler_tea, step_i, 25, 0.05f, true, true, 0, 0.05f, true),
+                       "25-step tea never skips warmup 0..5");
+      }
+      for (int step_i = 20; step_i < 25; ++step_i) {
+        check::require(!plan::should_skip_step(euler_tea, step_i, 25, 0.02f, true, true, 0, 0.02f, true),
+                       "25-step tea never skips cooldown 20..24");
+      }
+      check::require(plan::should_skip_step(euler_tea, 6, 25, 0.10f, true, true, 0, 0.15f, true),
+                     "25-step tea skips eligible mid step when both video and audio <= thresh");
+      check::require(plan::should_skip_step(euler_tea, 7, 25, 0.10f, true, true, 1, 0.15f, true),
+                     "25-step tea allows second consecutive skip");
+      check::require(!plan::should_skip_step(euler_tea, 8, 25, 0.10f, true, true, 2, 0.15f, true),
+                     "25-step tea blocks third consecutive skip");
+      check::require(!plan::should_skip_step(euler_tea, 10, 25, 0.05f, true, true, 0, 0.35f, true),
+                     "25-step tea blocks skip when audio rel_l1 exceeds thresh");
+      check::require(plan::should_skip_step(euler_tea, 10, 25, 0.05f, true, true, 0, 0.35f, false),
+                     "25-step tea ignores audio rel_l1 when video-only");
+      check::require(!plan::should_skip_step(euler_taylor, 10, 25, 0.05f, true, false, 0, 0.05f, true),
+                     "25-step taylor requires prev2");
+      check::require(plan::should_skip_step(euler_taylor, 10, 25, 0.05f, true, true, 0, 0.05f, true),
+                     "25-step taylor skips when prev2 and both gates pass");
     }
   });
 }
