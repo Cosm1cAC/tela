@@ -34,4 +34,9 @@ void reblock_factor(const Source& src, const Domain& domain, __nv_bfloat16* fact
 void reblock(const Source& src, const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
              std::int32_t* key_permutation, cudaStream_t stream);
 
+// Chunked QKV reblock: reads pre-gathered post-RoPE BF16 Q samples [count, heads, 128] and per-row INT8
+// post-RoPE K [rows, heads, 128] + scale [rows, heads] (engine row order), avoiding a full [rows, 12288] QKV buffer.
+void reblock_chunked(const __nv_bfloat16* q_samples, const std::int8_t* k_int8, const float* k_scale,
+                     const Domain& domain, void* scratch, std::int32_t* key_permutation, cudaStream_t stream);
+
 }  // namespace h3::attn

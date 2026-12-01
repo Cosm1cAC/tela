@@ -47,9 +47,7 @@ bool is_dense(const Settings& settings, const Position& at) {
   return settings.variant == Variant::dense || at.step < warmup_steps(settings, at.steps) || at.layout->rows < settings.min_rows;
 }
 
-std::size_t dense_state_bytes(const layout::Layout& layout, int heads) {
-  return 2 * std::size_t(heads) * layout.rows * sizeof(std::int32_t);
-}
+
 
 }  // namespace
 
@@ -60,6 +58,18 @@ Resources& Resources::operator=(Resources&&) noexcept = default;
 
 // The product is taken in float, like the float setting itself, so a typed 0.2 on 5 steps is exactly 1 dense step
 // (Python's double gives 1 too) and not 1.0000000149 rounded up to 2.
+int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t) {
+  if (settings.qkv_chunk == 0) return 0;
+  if (settings.qkv_chunk > 0) return rows > settings.qkv_chunk ? settings.qkv_chunk : 0;
+  return rows > 32768 ? 4096 : 0;
+}
+
+bool is_dense_step(const Settings& settings, const Position& at) { return is_dense(settings, at); }
+std::size_t dense_state_bytes(const layout::Layout& layout, int heads) {
+  return 2 * std::size_t(heads) * layout.rows * sizeof(std::int32_t);
+}
+int reusable_begin_row(const layout::Layout& layout) { return reusable_begin(layout); }
+
 int warmup_steps(const Settings& settings, int steps) { return int(std::ceil(float(steps) * settings.warmup)); }
 
 // Without cond/cond_audio segments (all ref2va renders), layout::regroup places guide immediately before sheet and
@@ -349,6 +359,16 @@ bool set(Settings& settings, std::string_view key, std::string_view value) {
     const float alpha = number<float>(key, value, value);
     if (!(std::isfinite(alpha) && alpha >= -1.f && alpha <= 2.f)) fail(key, value, "must be finite and in [-1, 2]");
     settings.taylor_alpha = alpha;
+  } else if (key == "qkv-chunk" || key == "qkv_chunk") {
+    if (value == "auto") {
+      settings.qkv_chunk = -1;
+    } else if (value == "off" || value == "0" || value == "false") {
+      settings.qkv_chunk = 0;
+    } else {
+      const int n = number<int>(key, value, value);
+      if (n < 64 || (n % 64) != 0) fail(key, value, "must be auto, off, or a positive multiple of 64");
+      settings.qkv_chunk = n;
+    }
   } else if (key == "reuse-schedule" || key == "reuse_schedule") {
     if (value == "adaptive") {
       settings.reuse_adaptive = true;

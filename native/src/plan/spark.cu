@@ -44,7 +44,8 @@ SparkOrder spark_order(const layout::Layout& layout) {
 int spark_sparse_rows(const layout::Layout& layout) { return sparse_rows(layout); }
 
 std::size_t spark_state_bytes(const layout::Layout& layout, int heads) {
-  return round_up(std::size_t(heads) * layout.rows * 4, 256) + round_up(samples(layout).size() * 4, 256);
+  return round_up(std::size_t(heads) * layout.rows * 4, 256) + round_up(samples(layout).size() * 4, 256) +
+         round_up(std::size_t(layout.rows) * 4, 256);
 }
 
 // Only the two permutations live from plan::make into attend(); reblock's own temporary workspace borrows
@@ -60,9 +61,29 @@ void begin_spark(const layout::Layout& layout, int heads, void* state, cudaStrea
   for (int h = 0; h < heads; ++h)
     for (int r = 0; r < layout.rows; ++r) table[std::size_t(h) * layout.rows + r] = layout.engine_row[order.rows[r]];
   const std::vector<std::int32_t> q_samples = samples(layout);
+  std::vector<std::int32_t> sample_slot(std::size_t(layout.rows), -1);
+  for (int i = 0; i < int(q_samples.size()); ++i) {
+    const int e = layout.engine_row[order.rows[q_samples[i]]];
+    if (e >= 0 && e < layout.rows) sample_slot[e] = i;
+  }
   auto* at = static_cast<char*>(state);
+  const std::size_t t_bytes = round_up(table.size() * 4, 256);
+  const std::size_t s_bytes = round_up(q_samples.size() * 4, 256);
   CUDA_CHECK(cudaMemcpyAsync(at, table.data(), table.size() * 4, cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(at + round_up(table.size() * 4, 256), q_samples.data(), q_samples.size() * 4, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(at + t_bytes, q_samples.data(), q_samples.size() * 4, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(at + t_bytes + s_bytes, sample_slot.data(), sample_slot.size() * 4, cudaMemcpyHostToDevice, stream));
+}
+
+SparkTables spark_tables(const layout::Layout& layout, int heads, const void* spark_state) {
+  const auto* base = static_cast<const char*>(spark_state);
+  const std::size_t t_bytes = round_up(std::size_t(heads) * layout.rows * 4, 256);
+  const int sparse = sparse_rows(layout);
+  const std::size_t s_bytes = round_up(std::size_t(sparse / attn::tile) * 4, 256);
+  return {reinterpret_cast<const std::int32_t*>(base),
+          reinterpret_cast<const std::int32_t*>(base + t_bytes),
+          reinterpret_cast<const std::int32_t*>(base + t_bytes + s_bytes),
+          sparse,
+          sparse / attn::tile};
 }
 
 // `state` here is Spark's part of the seam's state (after the dense tables). The planner reads the raw qkv rows

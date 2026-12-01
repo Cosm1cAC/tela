@@ -233,6 +233,11 @@ int main() {
                 parse({"step_cache=taylor"}).attention.step_cache == plan::StepCache::taylor,
             "step-cache=tea and taylor parse cleanly");
     expect_rejected("step-cache=bad", "step-cache");
+    require(parse({"qkv-chunk=auto"}).attention.qkv_chunk == -1 &&
+                parse({"qkv-chunk=off"}).attention.qkv_chunk == 0 &&
+                parse({"qkv-chunk=4096"}).attention.qkv_chunk == 4096,
+            "qkv-chunk parses through engine options");
+    expect_rejected("qkv-chunk=100", "qkv-chunk");
     expect_rejected("step_cache=on", "step_cache");
     require(base.window_blend == engine::WindowBlend::auto_ &&
                 parse({"window-blend=pin"}).window_blend == engine::WindowBlend::pin &&

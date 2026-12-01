@@ -450,7 +450,8 @@ __device__ void build_directions(Proxy& p, WarpScratch* scratch, const int* cum,
 // product per row.
 constexpr int gram_threads = 1024, gram_stride = head_dim + 1;
 
-__global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, const Domain domain, __nv_bfloat16* factor) {
+template <bool from_samples>
+__global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, const __nv_bfloat16* q_samples, const Domain domain, __nv_bfloat16* factor) {
   extern __shared__ __align__(16) float smem[];
   float* m = smem;                              // [128][129]
   float* batch = smem + head_dim * gram_stride;  // [32][128]: the next 32 sample rows
@@ -463,7 +464,11 @@ __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, 
     float part[16] = {};
     if (first + warp < count) {
       float x[4];
-      load_head_row(src.q, src.q_norm, src, domain.rows[domain.samples[first + warp]], h, lane, x);
+      if constexpr (from_samples) {
+        unpack_bf16x4(*reinterpret_cast<const uint2*>(q_samples + (std::size_t(first + warp) * domain.heads + h) * head_dim + 4 * lane), x);
+      } else {
+        load_head_row(src.q, src.q_norm, src, domain.rows[domain.samples[first + warp]], h, lane, x);
+      }
       for (int k = 0; k < 4; ++k) batch[warp * head_dim + 4 * lane + k] = round_bf16(x[k]);
     }
     __syncthreads();
@@ -522,9 +527,10 @@ constexpr int project_chunks = 4;
 // Packed lower-triangular factor (36 * 512 B = 18.4 KB) + 7 warp staging tiles (30.5 KB) = 48.9 KB (< 48 KiB
 // -> 2 CTAs/SM = 14 warps/SM, up from 1 CTA/SM = 8 warps/SM). Launched as dim3(g_heads, tiles) so all heads of a
 // row chunk run concurrently and share src.rope in L2 (crucial for 3090's 6 MiB L2).
+template <bool from_int8>
 __global__ void __launch_bounds__(project_threads, 2)
-    project_kernel(const Source src, const Domain domain, const __nv_bfloat16* factor, __nv_bfloat16* kp, float* norms,
-                   int h0) {
+    project_kernel(const Source src, const std::int8_t* k_int8, const float* k_scale,
+                   const Domain domain, const __nv_bfloat16* factor, __nv_bfloat16* kp, float* norms, int h0) {
   extern __shared__ __align__(16) unsigned char raw[];
   using TriBlock = __nv_bfloat16[16 * 16];
   using Row = __nv_bfloat16[head_dim + project_pad];
@@ -549,7 +555,19 @@ __global__ void __launch_bounds__(project_threads, 2)
     const int first = base_row + warp * 16;
     for (int r = 0; r < 16; ++r) {
       float x[4] = {0.f, 0.f, 0.f, 0.f};
-      if (first + r < n) load_head_row(src.k, src.k_norm, src, domain.rows[first + r], h, lane, x);
+      if (first + r < n) {
+        const int e = domain.rows[first + r];
+        if constexpr (from_int8) {
+          const uint32_t w = *reinterpret_cast<const uint32_t*>(k_int8 + (std::size_t(e) * domain.heads + h) * head_dim + 4 * lane);
+          const float sc = k_scale[std::size_t(e) * domain.heads + h];
+          x[0] = float(static_cast<std::int8_t>(w & 0xffu)) * sc;
+          x[1] = float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * sc;
+          x[2] = float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * sc;
+          x[3] = float(static_cast<std::int8_t>(w >> 24)) * sc;
+        } else {
+          load_head_row(src.k, src.k_norm, src, e, h, lane, x);
+        }
+      }
       const __nv_bfloat162 lo = __floats2bfloat162_rn(x[0], x[1]), hi = __floats2bfloat162_rn(x[2], x[3]);
       *reinterpret_cast<uint2*>(&a[warp * 16 + r][4 * lane]) =
           make_uint2(*reinterpret_cast<const unsigned*>(&lo), *reinterpret_cast<const unsigned*>(&hi));
@@ -1168,8 +1186,8 @@ void reblock_factor(const Source& src, const Domain& domain, __nv_bfloat16* fact
   check_call(src, domain);
   const std::size_t bytes = (head_dim * gram_stride + 32 * head_dim) * sizeof(float);
   static std::array<std::atomic<int>, 64> max_factor{};
-  set_max_smem(factor_kernel, int(bytes), max_factor);
-  factor_kernel<<<domain.heads, gram_threads, bytes, stream>>>(src, domain, factor);
+  set_max_smem(factor_kernel<false>, int(bytes), max_factor);
+  factor_kernel<false><<<domain.heads, gram_threads, bytes, stream>>>(src, nullptr, domain, factor);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1195,7 +1213,7 @@ void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16
   const std::size_t project_bytes =
       project_tri_blocks * 16 * 16 * sizeof(__nv_bfloat16) + project_rows * (head_dim + project_pad) * sizeof(__nv_bfloat16);
   static std::array<std::atomic<int>, 64> max_proj{};
-  set_max_smem(project_kernel, int(project_bytes), max_proj);
+  set_max_smem(project_kernel<false>, int(project_bytes), max_proj);
 
   const std::size_t root_bytes = sizeof(Proxy) + record_warps * sizeof(WarpScratch) + 32 * sizeof(int);
   static std::array<std::atomic<int>, 64> max_root{};
@@ -1214,8 +1232,8 @@ void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16
   const int group = pick_reblock_head_group(heads);
   for (int h0 = 0; h0 < heads; h0 += group) {
     const int g_heads = std::min(group, heads - h0);
-    project_kernel<<<dim3(g_heads, div_up(tokens, project_rows * project_chunks)), project_threads, project_bytes, stream>>>(
-        src, domain, factor, kp, norms, h0);
+    project_kernel<false><<<dim3(g_heads, div_up(tokens, project_rows * project_chunks)), project_threads, project_bytes, stream>>>(
+        src, nullptr, nullptr, domain, factor, kp, norms, h0);
     CUDA_CHECK(cudaGetLastError());
 
     root_kernel<<<g_heads, root_threads, root_bytes, stream>>>(kp, norms, tokens, leaves, aside, dirs, h0);
@@ -1239,6 +1257,69 @@ void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16
 void reblock(const Source& src, const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
              std::int32_t* key_permutation, cudaStream_t stream) {
   reblock_probed(src, domain, factor, scratch, query_permutation, key_permutation, nullptr, nullptr, stream);
+}
+
+void reblock_chunked(const __nv_bfloat16* q_samples, const std::int8_t* k_int8, const float* k_scale,
+                     const Domain& domain, void* scratch, std::int32_t* key_permutation, cudaStream_t stream) {
+  const int tokens = domain.video_tokens, heads = domain.heads, leaves = tokens / leaf;
+  if (tokens < 17 * leaf) throw std::runtime_error("reblock_chunked: too few video rows");
+  const Carve c = carve(tokens, heads);
+  unsigned char* base = static_cast<unsigned char*>(scratch);
+  __nv_bfloat16* factor = reinterpret_cast<__nv_bfloat16*>(base + c.factor);
+  {
+    const std::size_t bytes = (head_dim * gram_stride + 32 * head_dim) * sizeof(float);
+    static std::array<std::atomic<int>, 64> max_factor_c{};
+    set_max_smem(factor_kernel<true>, int(bytes), max_factor_c);
+    factor_kernel<true><<<heads, gram_threads, bytes, stream>>>(Source{}, q_samples, domain, factor);
+    CUDA_CHECK(cudaGetLastError());
+  }
+  __nv_bfloat16* kp = reinterpret_cast<__nv_bfloat16*>(base + c.kp);
+  float* norms = reinterpret_cast<float*>(base + c.norms);
+  std::int32_t* aside = reinterpret_cast<std::int32_t*>(base + c.aside);
+  float* dirs = reinterpret_cast<float*>(base + c.directions);
+  float* scores = reinterpret_cast<float*>(base + c.scores);
+  const Quant quant = quant_of(tokens);
+
+  const std::size_t project_bytes =
+      project_tri_blocks * 16 * 16 * sizeof(__nv_bfloat16) + project_rows * (head_dim + project_pad) * sizeof(__nv_bfloat16);
+  static std::array<std::atomic<int>, 64> max_proj_c{};
+  set_max_smem(project_kernel<true>, int(project_bytes), max_proj_c);
+
+  const std::size_t root_bytes = sizeof(Proxy) + record_warps * sizeof(WarpScratch) + 32 * sizeof(int);
+  static std::array<std::atomic<int>, 64> max_root_c{};
+  set_max_smem(root_kernel, int(root_bytes), max_root_c);
+
+  const std::size_t score_bytes = (tile_warps + 1) * 16 * tile_stride * sizeof(__half);
+  const bool route_global_tags = tokens > route_smem_max_tokens;
+  const std::size_t route_bytes = route_global_tags ? 0 : round_up(tokens, 16);
+  unsigned char* route_tags = route_global_tags ? (base + c.tags) : nullptr;
+  static std::array<std::atomic<int>, 64> max_route_c{};
+  if (route_bytes > 0) set_max_smem(route_kernel, int(route_bytes), max_route_c);
+
+  std::vector<Level> levels;
+  walk(leaves, 0, levels);
+
+  const int group = pick_reblock_head_group(heads, tokens);
+  for (int h0 = 0; h0 < heads; h0 += group) {
+    const int g_heads = std::min(group, heads - h0);
+    project_kernel<true><<<dim3(g_heads, div_up(tokens, project_rows * project_chunks)), project_threads, project_bytes, stream>>>(
+        Source{}, k_int8, k_scale, domain, factor, kp, norms, h0);
+    CUDA_CHECK(cudaGetLastError());
+
+    root_kernel<<<g_heads, root_threads, root_bytes, stream>>>(kp, norms, tokens, leaves, aside, dirs, h0);
+    CUDA_CHECK(cudaGetLastError());
+
+    root_score_kernel<<<dim3(div_up(tokens, 16 * tile_warps), g_heads), tile_warps * 32, score_bytes, stream>>>(
+        kp, dirs, tokens, scores, h0);
+    CUDA_CHECK(cudaGetLastError());
+
+    route_kernel<<<g_heads, root_threads, route_bytes, stream>>>(
+        scores, aside, nullptr, route_tags, tokens, leaves, quant, key_permutation, nullptr, h0);
+    CUDA_CHECK(cudaGetLastError());
+
+    for (int level = 1; level < int(levels.size()); ++level)
+      launch_level(kp, key_permutation, nullptr, scores, nullptr, tokens, leaves, level, levels[level], h0, g_heads, quant, stream);
+  }
 }
 
 }  // namespace h3::attn

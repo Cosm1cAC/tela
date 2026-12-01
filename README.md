@@ -565,6 +565,7 @@ Everything engineered from scratch in bare-metal C++20/CUDA inside `tela`.
 | `--ref-mask <path>` | off | Optional foreground keep-mask video/image for reference pruning |
 | `--step-cache <mode>` | `off` | Opt-in step caching: `off`, `reuse`, `tea`, or `taylor` (`--step-cache-thresh 0.30` for 25-step Euler) |
 | `--vram-budget <tier>` | `auto` | Hard VRAM cap: `auto`, `6gb`, `8gb`, `12gb`, `16gb` |
+| `--qkv-chunk <mode>` | `auto` | Chunked QKV single-pass producer: `auto` (`4096` for long renders `> 32,768` tokens, `off` on short clips), `off` (full `[S, 12288]`), or explicit multiple of 64 (saves ~3.86 GiB peak VRAM and ~6.5 s DiT on 15.1 s renders) |
 | `--window-frames <N>` | `0` (auto VRAM fit) | Temporal context window length (e.g. `141`; `0` runs single-pass whenever VRAM allows) |
 | `--window-overlap <N>` | `0` (auto) | Context window overlap frames (e.g. `39`) |
 | `--window-blend <mode>` | `auto` | Overlap blend mode: `auto` (`pin` for T2V/I2V, `average` for guided V2V), `pin`, or `average` |

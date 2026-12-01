@@ -51,6 +51,8 @@ struct DenseOperands {
   float* v_peak = nullptr;   // 8-bit P·V paths: [heads, tiles, 128], each tile's max |v| per channel (mma_int8: its
                              // V scale is v_peak / 127, per tile)
   float* v_scale = nullptr;  // FP8 P·V path: [heads, 128], max |v| / fp8_v_max per channel (unused by mma_int8)
+  std::int8_t* q = nullptr;  // optional pre-quantized rotated Q [heads, rows, 128] INT8 (chunked QKV path)
+  float* q_scale = nullptr;  // optional pre-quantized Q scale [heads, rows] (scale_log2 * a / 127, or -1 inactive)
 };
 
 // The key slot of logical key `key` inside its 64-key tile on the 8-bit P·V paths: the score layout gives a

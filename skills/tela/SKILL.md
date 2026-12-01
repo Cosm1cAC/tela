@@ -138,6 +138,8 @@ Place community Ref2VA LoRA `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$H3_MO
 | `8 GB` | `--vram-budget 8gb` | `17–20/50` resident |
 | `6 GB` | `--vram-budget 6gb` | `0–9/50` resident, micro-batched VAE (`5.5 GiB` peak, 0 OOM) |
 
+- **`--qkv-chunk <auto|off|N>`:** Defaults to `auto` (`4096` rows on long renders `> 32,768` tokens, `off` on short clips), shrinking the `[S, 12288]` QKV scratch to 96 MiB chunks (`-3.86 GiB` peak VRAM and `-6.5 s` DiT on 15.1 s FL2VA). Pass `--qkv-chunk off` to materialize the full `[S, 12288]` buffer or `--qkv-chunk <N>` (multiple of 64) to override.
+
 > **6–8 GB streaming prerequisites:** Use the 11.77 GB INT4 checkpoint (`dit=int4` or `dit=w4a8`) on a host with **32–64 GB system RAM** for double-buffered hugepage streaming.
 
 ---

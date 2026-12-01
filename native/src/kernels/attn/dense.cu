@@ -405,21 +405,38 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   {
     unsigned char* q8 = smem + warp * 16 * head_dim;
     float* qscale = reinterpret_cast<float*>(smem + block_rows * head_dim) + warp * 16;
-    for (int i = 0; i < 16; ++i) {
-      const int r = row0 + i, e = r < p.rows ? p.order[std::size_t(h) * p.rows + r] : -1;
-      float x[4] = {0.f, 0.f, 0.f, 0.f};
-      if (e >= 0 && e < p.src.queries) {
-        any_query = true;
-        load_head_row(p.src.q, p.src.q_norm, p.src, e, h, lane, x);
+    if (p.ops.q) {
+      for (int i = 0; i < 16; ++i) {
+        const int r = row0 + i;
+        uint32_t word = 0u;
+        float qs_i = -1.f;
+        if (r < p.rows) {
+          qs_i = p.ops.q_scale[std::size_t(h) * p.rows + r];
+          if (qs_i >= 0.f) {
+            any_query = true;
+            word = *reinterpret_cast<const uint32_t*>(p.ops.q + (std::size_t(h) * p.rows + r) * head_dim + 4 * lane);
+          }
+        }
+        *reinterpret_cast<uint32_t*>(q8 + swizzle_xor8(i, lane >> 2, head_dim) + 4 * (lane & 3)) = word;
+        if (lane == 0) qscale[i] = qs_i;
       }
-      rotate(x, lane);
-      float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+    } else {
+      for (int i = 0; i < 16; ++i) {
+        const int r = row0 + i, e = r < p.rows ? p.order[std::size_t(h) * p.rows + r] : -1;
+        float x[4] = {0.f, 0.f, 0.f, 0.f};
+        if (e >= 0 && e < p.src.queries) {
+          any_query = true;
+          load_head_row(p.src.q, p.src.q_norm, p.src, e, h, lane, x);
+        }
+        rotate(x, lane);
+        float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
 #pragma unroll
-      for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-      const float inv = a > 0.f ? 127.f / a : 0.f;
-      *reinterpret_cast<uint32_t*>(q8 + swizzle_xor8(i, lane >> 2, head_dim) + 4 * (lane & 3)) =
-          pack_s8x4(x[0] * inv, x[1] * inv, x[2] * inv, x[3] * inv);
-      if (lane == 0) qscale[i] = (e >= 0 && e < p.src.queries) ? a * (scale_log2 / 127.f) : -1.f;
+        for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+        const float inv = a > 0.f ? 127.f / a : 0.f;
+        *reinterpret_cast<uint32_t*>(q8 + swizzle_xor8(i, lane >> 2, head_dim) + 4 * (lane & 3)) =
+            pack_s8x4(x[0] * inv, x[1] * inv, x[2] * inv, x[3] * inv);
+        if (lane == 0) qscale[i] = (e >= 0 && e < p.src.queries) ? a * (scale_log2 / 127.f) : -1.f;
+      }
     }
     __syncwarp();
     const int row = ((lane >> 3) & 1) * 8 + (lane & 7);

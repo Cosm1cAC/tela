@@ -287,14 +287,14 @@ void RefBranch::release(int block, cudaStream_t compute) {
 }
 
 void RefBranch::add_qkv(const RefBlock& blk, const linear::Norm& norm1, const __nv_bfloat16* h, int ref_begin, int ref_end,
-                        __nv_bfloat16* qkv, void* scratch, cudaStream_t stream) const {
+                        __nv_bfloat16* qkv, void* scratch, cudaStream_t stream, int qkv_row_offset) const {
   if (!blk.has_qkv() || ref_end <= ref_begin) return;
   Bump b = Bump::over(scratch, scratch_bytes(ref_end - ref_begin));
   const ScratchView sv = carve_scratch(b, slot_bytes_, max_rank_);
   for (int r0 = ref_begin; r0 < ref_end; r0 += strip_max) {
     const int m = std::min(strip_max, ref_end - r0);
     launch_norm_slice(norm1, h, r0, m, sv.act, stream);
-    __nv_bfloat16* qkv_row = qkv + std::size_t(r0) * qkv_dim;
+    __nv_bfloat16* qkv_row = qkv + std::size_t(r0 - qkv_row_offset) * qkv_dim;
     add_pair(blk.q, sv.act, m, hidden, qkv_row, qkv_dim, sv.mid, sv.blas_ws, stream);
     add_pair(blk.k, sv.act, m, hidden, qkv_row + inner_dim, qkv_dim, sv.mid, sv.blas_ws, stream);
     add_pair(blk.v, sv.act, m, hidden, qkv_row + 2 * inner_dim, qkv_dim, sv.mid, sv.blas_ws, stream);

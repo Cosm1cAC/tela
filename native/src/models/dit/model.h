@@ -157,6 +157,11 @@ struct Buffers {
   void* stream_ring = nullptr;  // double-buffered block ring when resident_blocks < block_count
   std::size_t attn_workspace_bytes = 0;
   int swiglu_chunk = mlp_rows;
+  int qkv_chunk = 0;          // >0 when chunked QKV single-pass producer is active (b.qkv holds [qkv_chunk, 12288])
+  int qkv_cfg_branch = 0;     // 0 = cond, 1 = uncond (indexes lagged stats slot)
+  float* qkv_stats = nullptr;        // [block_count * 2, 2, heads, 128] FP32 lagged (k_mean, v_peak)
+  float* qkv_v_peak_next = nullptr;  // [heads, 128] FP32 per-block scratch for next-step v_peak
+  std::array<bool, block_count * 2> qkv_stats_valid{};
 };
 
 struct Progress {

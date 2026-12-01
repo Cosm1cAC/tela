@@ -66,6 +66,15 @@ int pick_spark_head_group(int heads) {
 
 namespace spark {
 
+Dims make_dims(int rows, int queries, int heads, int video_tokens, float topk) {
+  Dims dims = dims_of(rows, heads);
+  dims.queries = queries;
+  dims.video_tokens = video_tokens;
+  dims.sink_first = video_tokens / tile;
+  dims.topk = count_topk(topk, dims.sink_first);
+  return dims;
+}
+
 Buffers carve(void* workspace, const Dims& dims) {
   const std::size_t rows = dims.rows, heads = dims.heads, tiles = dims.tiles, padded = dims.padded, words = dims.words;
   const std::size_t rows_p = tiles * tile;
@@ -80,7 +89,6 @@ Buffers carve(void* workspace, const Dims& dims) {
   b.q_scale = reinterpret_cast<float*>(take(rows * heads * 4));
   b.k = reinterpret_cast<std::int8_t*>(take(heads * rows_p * head_dim));
   b.k_scale = reinterpret_cast<float2*>(take(heads * rows_p * 8));
-  b.v_t = reinterpret_cast<std::int8_t*>(take(heads * head_dim * rows_p));
   b.v_scale = reinterpret_cast<float*>(take(heads * head_dim * 4));
   b.pool_mean = reinterpret_cast<float*>(take(heads * padded * head_dim * 4));
   b.k_mean = reinterpret_cast<float*>(take(heads * head_dim * 4));
@@ -96,6 +104,7 @@ Buffers carve(void* workspace, const Dims& dims) {
   b.keys = reinterpret_cast<std::uint16_t*>(take(heads * tiles * tiles * 2));
   b.key_count = reinterpret_cast<std::int32_t*>(take(heads * tiles * 4));
   b.unrouted = reinterpret_cast<std::uint32_t*>(take(heads * tiles * words * 4));
+  b.v_t = reinterpret_cast<std::int8_t*>(take(heads * head_dim * rows_p));
   b.bytes = used;
   return b;
 }
