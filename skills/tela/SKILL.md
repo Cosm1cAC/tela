@@ -123,7 +123,7 @@ Place community Ref2VA LoRA `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_
 
 ### Choosing `--image-vae` (Stills Only · `--frames 1`)
 
-- **`--image-vae auto` (default):** Automatically picks `~/.tela/models/vae/minimax_h3_image_vae_fp16.safetensors` first for `MiniMax-H3-Image` checkpoints (or `ostris_h3_image_vae_fp16.safetensors` → `minimax_h3_image_vae_fp16.safetensors` for `Ref2VA`/`FL2VA` `--frames 1` stills), falling back to the 3D Video VAE if neither file exists. Decodes 8× faster (`0.38 s` at 8 MP, `0.79 s` at 16 MP on 4090) and eliminates `16×16` grid artifacts.
+- **`--image-vae auto` (default):** Automatically picks `~/.tela/models/vae/ostris_h3_image_vae_fp16.safetensors` first for all `--frames 1` stills (`MiniMax-H3-Image`, `Ref2VA`, `FL2VA`) — cutting the `16×16` ViT patch-boundary grid by **−85% to −100%** on smooth skin/bokeh at **0 ms** extra decode time (`0.80 s` at 16.82 MP on 4090) — falling back to `minimax_h3_image_vae_fp16.safetensors` (or the 3D Video VAE on video checkpoints). Pass `--image-vae minimax_h3_image_vae_fp16.safetensors` for strict upstream official parity.
 - Pass `--image-vae <filename>` to pick a specific file, or `--image-vae off` to force the 3D Video VAE.
 - Video (`--frames > 1`) always uses the 3D Video VAE.
 

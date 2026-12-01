@@ -71,8 +71,9 @@ std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir =
 // Auto-discover a MiniMax-H3 checkpoint in models_dir/diffusion_models (prefers self-contained W4A4 over INT8/BF16).
 std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir);
 
-// Auto-discover a 2D MiniMaxH3ImageVAE checkpoint in models_dir/vae (prefer_official=true for MiniMax-H3-Image).
-std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir, bool prefer_official = false);
+// Auto-discover a 2D MiniMaxH3ImageVAE checkpoint in models_dir/vae (prefers ostris_h3_image_vae_fp16 to eliminate
+// the 16x16 ViT patch-boundary grid at identical decode speed, falling back to official minimax_h3_image_vae_fp16).
+std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir);
 
 // Fill unset models, vram_budget, and preload_codecs from env vars / ~/.tela/models defaults (explicit flags win).
 void apply_env_defaults(Options& options);

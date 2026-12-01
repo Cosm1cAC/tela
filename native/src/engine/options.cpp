@@ -432,16 +432,12 @@ std::filesystem::path find_default_checkpoint(const std::filesystem::path& model
   return {};
 }
 
-std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir, bool prefer_official) {
+std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir) {
   namespace fs = std::filesystem;
   if (models_dir.empty()) return {};
   const fs::path dir = models_dir / "vae";
   std::error_code ec;
-  const std::string_view order[2] = {
-      prefer_official ? minimax_image_vae_file : ostris_image_vae_file,
-      prefer_official ? ostris_image_vae_file : minimax_image_vae_file,
-  };
-  for (const std::string_view name : order) {
+  for (const std::string_view name : {ostris_image_vae_file, minimax_image_vae_file}) {
     const fs::path cand = dir / name;
     if (fs::is_regular_file(cand, ec)) return cand;
   }
@@ -472,10 +468,8 @@ void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> 
   }
   if (!options.has_explicit_cfg) options.cfg_scale = 1.0f;
   if (!options.has_explicit_audio_mode) options.pack.audio_mode = AudioMode::none;
-  if (!options.has_explicit_image_vae) {
-    if (!has_audio) options.image_vae = find_default_image_vae(options.models, /*prefer_official=*/true);
-    else if (options.image_vae.empty() || options.image_vae == "auto")
-      options.image_vae = find_default_image_vae(options.models, /*prefer_official=*/false);
+  if (!options.has_explicit_image_vae && (options.image_vae.empty() || options.image_vae == "auto")) {
+    options.image_vae = find_default_image_vae(options.models);
   }
   options.pack.is_image_model = !has_audio;
   if (!has_audio && !options.has_explicit_megapixels) options.pack.megapixels = 16.0;

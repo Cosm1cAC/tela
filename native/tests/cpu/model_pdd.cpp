@@ -241,20 +241,18 @@ int main() {
         std::FILE* f = std::fopen(p.string().c_str(), "wb");
         if (f) std::fclose(f);
       };
-      touch(tmp.dir / "vae" / engine::ostris_image_vae_file);
-      require(engine::find_default_image_vae(tmp.dir, true).filename() == engine::ostris_image_vae_file,
-              "falls back to ostris when official minimax_h3_image_vae_fp16 is absent");
       touch(tmp.dir / "vae" / engine::minimax_image_vae_file);
-      require(engine::find_default_image_vae(tmp.dir, true).filename() == engine::minimax_image_vae_file,
-              "H3-Image prefers official minimax_h3_image_vae_fp16 over ostris");
-      require(engine::find_default_image_vae(tmp.dir, false).filename() == engine::ostris_image_vae_file,
-              "video stills keep ostris preference");
+      require(engine::find_default_image_vae(tmp.dir).filename() == engine::minimax_image_vae_file,
+              "falls back to official minimax_h3_image_vae_fp16 when ostris is absent");
+      touch(tmp.dir / "vae" / engine::ostris_image_vae_file);
+      require(engine::find_default_image_vae(tmp.dir).filename() == engine::ostris_image_vae_file,
+              "prefers ostris_h3_image_vae_fp16 over official minimax_h3_image_vae_fp16");
       engine::Options o;
       o.models = tmp.dir;
-      o.image_vae = tmp.dir / "vae" / engine::ostris_image_vae_file;  // simulating pre-load auto resolution
+      o.image_vae = "auto";
       engine::apply_pdd_defaults(o, 6, {}, /*has_audio=*/false);
-      require(o.image_vae.filename() == engine::minimax_image_vae_file,
-              "apply_pdd_defaults switches unset auto image_vae to official minimax_h3_image_vae_fp16");
+      require(o.image_vae.filename() == engine::ostris_image_vae_file,
+              "apply_pdd_defaults picks ostris_h3_image_vae_fp16 by default");
     }
 
     // 6. W4A4StreamWriter preserves __metadata__["config"] (pdd_steps + pdd_sigmas) round-trip.
