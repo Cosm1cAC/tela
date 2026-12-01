@@ -217,3 +217,13 @@ tela render --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors \
   --ref face.png --ref guide.mp4 --prompt @prompt.txt \
   --quant dit=w4a8 -o out_w4a8.mp4
 ```
+
+
+---
+
+## 5. Modality-Balanced Audio-Video Calibration (`FL2VA` INT4/W4A8)
+
+In MiniMax-H3's unified joint audio-video DiT, `Kind::audio` tokens represent ~1% of total sequence tokens (`~17,568` tokens/layer across 6 diverse speech+SFX clips vs. `1.48M` video tokens), causing video-only calibration (`v2`) to starve audio channels:
+- Cosine similarity between pure audio `x_rms` and video-only `v2` `x_rms` is only **`0.59–0.74`** across all 200 linear layers, with **`25×–52×` SwiGLU blind spots** in `blocks.41..49.mlp.fc2` (up to `2,589.5` vs. `68.0` on `blocks.49.mlp.fc2 ch=6861`).
+- In full-Hessian `FL2VA` quantization (`g=256, r=32, T=3`), video-only `H_v` yields `3.0×` higher audio Hessian error (`0.10454` vs. `0.03511`) and causes lip-sync collapse on held-out speech (`+416.7 ms` lag, `4` bursts on `d02_male`).
+- Combining trace-normalized video + audio Hessians $H_{\text{bal}} = H_v / \text{tr}(H_v) + \lambda \, H_a / \text{tr}(H_a)$ at the **$\lambda = 0.15$ Pareto knee** with ratio-capped audio-balanced diagonal scales (`av15_c4`, ratio capped `<= 4×` to prevent `w_scale` inflation) reduces **Audio Hessian error by `−68.7%` (`3.19×`: `0.10454 → 0.03272`)** at only `+3.2%` video error (`0.03511 → 0.03622`), improves `crush-05mp` Ref2VA W4A8 free-run `rel_l2` (`0.4859 → 0.4562` on the bundled 6-clip `native/assets/h3-act-scales.safetensors`), and restores INT8-grade lip-sync (`-32.8 ms` lag, `0` bursts, `+16%` FaceSharp) on an `11.78 GB` 50/50-resident `FL2VA` checkpoint.
