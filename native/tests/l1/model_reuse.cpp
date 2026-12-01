@@ -65,8 +65,8 @@ int main() {
 
     const std::string opt_models = "models=" + models.string();
     const std::string opt_preset = "preset=" + preset.string();
-    const char* opts[] = {opt_models.c_str(), opt_preset.c_str(), "step-cache=off"};
-    h3_engine* engine = h3_open(opts, 3);
+    const char* opts[] = {opt_models.c_str(), opt_preset.c_str(), "quant=dit=int8", "step-cache=off"};
+    h3_engine* engine = h3_open(opts, 4);
     if (!engine) throw std::runtime_error(h3_error(nullptr));
     struct Guard {
       h3_engine* e;
