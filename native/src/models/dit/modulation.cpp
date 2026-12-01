@@ -130,7 +130,16 @@ Modulation assign_modulation(const Request& request, float sigma) {
       continue;
     }
     if (segment.kind == layout::Kind::audio && !audio_frames_t.empty()) {
-      emit_frame_runs(first, count, audio_frames_t, tag_of(segment.kind));
+      const bool uniform = std::all_of(audio_frames_t.begin(), audio_frames_t.end(),
+                                       [&](float v) { return v == audio_frames_t.front(); });
+      if (uniform) {
+        mod.ranges.push_back({first, first + count, row_of(audio_frames_t.front()) * modalities + tag_of(segment.kind)});
+        continue;
+      }
+      // Audio rows are laid out channel-first: stream s in [0, audio_streams) owns [first + s * audio_t, +audio_t).
+      const int frames = int(audio_frames_t.size());
+      const int streams = (frames > 0 && count % frames == 0) ? (count / frames) : 1;
+      for (int s = 0; s < streams; ++s) emit_frame_runs(first + s * frames, frames, audio_frames_t, tag_of(segment.kind));
       continue;
     }
     const int base = row_of(timestep_of(segment.kind)) * modalities;

@@ -569,7 +569,8 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
                            : " Consider --quant dit=w4a8 with an INT4/W4A4 checkpoint (~11.8 GB) or lower --size/--frames for single-pass.");
     }
     std::vector<Prompt> win_prompts;
-    if (!has_guide && s.eff.prompt) {
+    if (!has_guide && s.eff.prompt &&
+        (!e.options.is_window_rope_global || std::string_view(s.eff.prompt).find(" || ") != std::string_view::npos)) {
       const std::vector<std::string> split_texts = split_prompt_for_windows(s.eff.prompt, s.wplan);
       if (split_texts.size() == s.wplan.windows.size()) {
         const auto sp_t0 = Clock::now();

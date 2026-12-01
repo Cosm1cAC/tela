@@ -92,6 +92,30 @@ int main() {
     check::require(r_pin->mod != r_act->mod && r_act->mod == prefix_mod.video_t * 3 + 0,
                    "pinned prefix and active suffix use distinct video modulation rows");
 
+    // Prefix-pinned stereo audio emits 4 stream-major ranges: [L_clean, L_active, R_clean, R_active].
+    {
+      model::Request a_req = r;
+      a_req.mask_video.clear();
+      const int pin_a = 10;
+      const std::size_t a_lanes = std::size_t(model::audio_in) * model::audio_streams;
+      a_req.mask_audio.assign(a_lanes * a_req.audio_t, 1.f);
+      for (std::size_t l = 0; l < a_lanes; ++l)
+        std::fill_n(a_req.mask_audio.data() + l * a_req.audio_t, pin_a, 0.f);
+      const model::Modulation am = model::assign_modulation(a_req, r.sigmas[1]);
+      const int a_first = r.layout.engine_row[audio->begin], a_end = a_first + (audio->end - audio->begin);
+      std::vector<norm::Range> ar;
+      for (const norm::Range& rng : am.ranges)
+        if (rng.begin >= a_first && rng.end <= a_end) ar.push_back(rng);
+      check::require(ar.size() == 4, "prefix-pinned stereo audio emits 4 ranges (2 per stream)");
+      check::require(ar[0].begin == a_first && ar[0].end == a_first + pin_a &&
+                         ar[1].begin == a_first + pin_a && ar[1].end == a_first + a_req.audio_t &&
+                         ar[2].begin == a_first + a_req.audio_t && ar[2].end == a_first + a_req.audio_t + pin_a &&
+                         ar[3].begin == a_first + a_req.audio_t + pin_a && ar[3].end == a_end,
+                     "stereo audio ranges match channel-first layout [L_clean, L_active, R_clean, R_active]");
+      check::require(ar[0].mod == ar[2].mod && ar[1].mod == ar[3].mod && ar[0].mod != ar[1].mod,
+                     "both stereo streams share clean/active audio modulation rows");
+    }
+
     // A spatially non-uniform mask inside a frame still throws.
     r.mask_video.assign(r.mask_video.size(), 1.f);
     r.mask_video[0] = 0.5f;
