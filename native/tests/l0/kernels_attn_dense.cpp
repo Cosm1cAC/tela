@@ -157,7 +157,7 @@ double rel_l2(const double* want, int queries, auto&& got) {
   return std::sqrt(diff / norm);
 }
 
-const std::vector<attn::Shape> shapes = {{4, 3}, {8, 3}, {8, 4}};
+const std::vector<attn::Shape> shapes = {{4, 3}, {8, 3}, {12, 2}, {12, 3}};
 
 // The bar per head is Sage's own error plus the floor of a BF16 output (the oracle rounded to BF16): both
 // outputs are BF16, so differences below that floor are rounding, not kernel error.
