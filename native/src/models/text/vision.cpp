@@ -1,6 +1,3 @@
-// The Qwen3-VL vision tower (vision.h): patchify, patch GEMM + bilinear pos-embed into an FP32 residual stream,
-// 27 blocks (TF32 GEMMs, flash::attend head_dim=72 with 2D RoPE, tanh GELU), 3 DeepStack + final mergers (exact GELU),
-// acquiring and releasing 3 (INT8) or 5 (W4) vision pieces through Ring with optional span chunking for long clips.
 #include "models/text/vision.h"
 
 #include "core/bump.h"
@@ -30,7 +27,7 @@ void gelu_tanh(float* x, std::size_t n, cudaStream_t stream);
 void gelu_exact(float* x, std::size_t n, cudaStream_t stream);
 void add_residual(float* x, const float* y, std::size_t n, cudaStream_t stream);
 void widen_bf16(const __nv_bfloat16* src, float* dst, std::size_t n, cudaStream_t stream);
-}  // namespace vision_ops
+}
 
 namespace {
 
@@ -58,9 +55,6 @@ struct SpanChunk {
   std::size_t seg_offset = 0;
 };
 
-// Spans are completely independent in the vision tower (block-diagonal attention per span). Partitioning spans
-// into chunks of <= max_chunk_patches bounds temporary buffers (buf_a/b, qkv_bf16, attn_bf16, rope) on 20-60 s clips
-// while keeping b.x resident so each weight piece still streams only once through Ring.
 std::vector<SpanChunk> partition_spans(std::span<const Span> spans, int max_chunk_patches) {
   std::vector<SpanChunk> chunks;
   std::size_t seg_off = 0;
@@ -107,9 +101,9 @@ Buffers carve_scratch(std::span<const Span> spans, std::span<const SpanChunk> ch
   b.patches = work_patches;
   const int merged_rows = work_patches / (merge * merge);
   b.x = bump.alloc<float>(std::size_t(total_patches) * vision_hidden);
-  // buf_a holds patches [P, 1536], qkv [P, 3456], mlp [P, 4304], and merger mid [M, 4608] (all <= P * 4304).
+
   b.buf_a = bump.alloc<float>(std::size_t(work_patches) * vision_ffn);
-  // buf_b holds normed/attn/proj [P, 1152] and merger fc2 output [M, 5120] (= P * 1280).
+
   b.buf_b = bump.alloc<float>(std::max(std::size_t(work_patches) * vision_hidden, std::size_t(merged_rows) * hidden));
   b.qkv_bf16 = bump.alloc<__nv_bfloat16>(std::size_t(work_patches) * 3 * vision_hidden);
   b.attn_bf16 = bump.alloc<__nv_bfloat16>(std::size_t(work_patches) * vision_hidden);
@@ -123,8 +117,6 @@ Buffers carve_scratch(std::span<const Span> spans, std::span<const SpanChunk> ch
   return b;
 }
 
-// TF32 GEMMs on an FP32 residual stream prevent BF16 accumulation drift across the 27 vision blocks while
-// staying hidden behind V0..V{k-1} -> LM layer streaming copies.
 void tf32_linear(const float* x, int m, const linear::Weight& weight, float* y, const Buffers& b, cudaStream_t stream) {
   if (m == 0) return;
   const int n = weight.rows, k = weight.cols;
@@ -180,8 +172,6 @@ void run_block(const VisionBlock& blk, const Buffers& b, int span_count, cudaStr
   vision_ops::add_residual(b.x, b.buf_b, std::size_t(rows) * vision_hidden, stream);
 }
 
-// DeepStack mergers normalize over 4608 (postshuffle_norm=True); the final merger normalizes over 1152 before
-// viewing as [merged_rows, 4608]. Both use exact-erf GELU, unlike the blocks' tanh GELU.
 void run_merger(const Merger& m, const Buffers& b, int norm_width, __nv_bfloat16* out, cudaStream_t stream) {
   const int merged_rows = b.patches / (merge * merge);
   const int norm_rows = (norm_width == merged_cols) ? merged_rows : b.patches;
@@ -201,7 +191,27 @@ Buffers chunk_view(const Buffers& base, const SpanChunk& c) {
   return bc;
 }
 
-}  // namespace
+template <class RunChunkFn>
+void run_vision_piece(Ring& ring, int piece, std::span<const Span> spans, std::span<const SpanChunk> chunks,
+                      const Buffers& b, bool single_chunk, bool need_patch, cudaStream_t stream, RunChunkFn&& fn) {
+  ring.acquire(piece);
+  for (const SpanChunk& c : chunks) {
+    const Buffers bc = chunk_view(b, c);
+    if (!single_chunk) {
+      if (need_patch) patchify(spans.subspan(c.span_begin, c.span_count), bc.rgb, bc.buf_a, stream);
+      vision_ops::build_rope(bc.segs, bc.grids, int(c.span_count), bc.patches, bc.rope, stream);
+    }
+    fn(c, bc);
+  }
+  ring.release(piece);
+}
+
+void run_vision_block(const Vision& v, const SpanChunk& c, const Buffers& bc, int block_begin, int block_end,
+                      cudaStream_t stream) {
+  for (int i = block_begin; i < block_end; ++i) run_block(v.blocks[i], bc, int(c.span_count), stream);
+}
+
+}
 
 std::size_t vision_bytes_budgeted(std::span<const Span> spans, int max_chunk_patches) {
   if (spans.empty()) return 0;
@@ -247,7 +257,6 @@ void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, vo
   Bump bump = Bump::over(scratch, vision_bytes_budgeted(spans, max_chunk_patches));
   const Buffers b = carve_scratch(spans, chunks, bump);
 
-  // Upload span metadata (and patchify/RoPE when unchunked) before acquiring piece 0 so work overlaps H2D copy.
   std::vector<std::int32_t> all_segs;
   all_segs.reserve(spans.size() + chunks.size());
   std::vector<int2> all_grids(spans.size());
@@ -274,96 +283,54 @@ void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, vo
   for (int p = 0; p < v_pieces; ++p) slot_ptrs[p] = ring.slot(p);
   const Vision v = vision_at(slot_ptrs);
 
-  const auto run_chunk_prep = [&](const SpanChunk& c, const Buffers& bc, bool need_patch) {
-    if (single_chunk) return;
-    if (need_patch) patchify(spans.subspan(c.span_begin, c.span_count), bc.rgb, bc.buf_a, stream);
-    vision_ops::build_rope(bc.segs, bc.grids, int(c.span_count), bc.patches, bc.rope, stream);
+  auto stage = [&](int piece, bool need_patch, auto&& fn) {
+    run_vision_piece(ring, piece, spans, chunks, b, single_chunk, need_patch, stream, fn);
+  };
+  auto embed_patches = [&](const SpanChunk& c, const Buffers& bc) {
+    tf32_linear(bc.buf_a, bc.patches, v.patch, bc.buf_b, bc, stream);
+    vision_ops::add_pos_embed(bc.buf_b, v.pos, bc.segs, bc.grids, int(c.span_count), bc.patches, bc.x, stream);
+  };
+  auto emit_ds = [&](int tap, const SpanChunk& c, const Buffers& bc) {
+    run_merger(v.deepstack[tap], bc, merged_cols, out.deepstack[tap] + std::size_t(c.merged_begin) * hidden, stream);
   };
 
   if (v_pieces == vision_pieces) {
-    // 3-piece INT8 layout: V0 (patch+pos+0..8+ds0), V1 (9..16+ds1), V2 (17..26+ds2+merger).
-    ring.acquire(0);
-    for (const SpanChunk& c : chunks) {
-      const Buffers bc = chunk_view(b, c);
-      run_chunk_prep(c, bc, true);
-      tf32_linear(bc.buf_a, bc.patches, v.patch, bc.buf_b, bc, stream);
-      vision_ops::add_pos_embed(bc.buf_b, v.pos, bc.segs, bc.grids, int(c.span_count), bc.patches, bc.x, stream);
-      for (int i = 0; i <= deepstack_blocks[0]; ++i) run_block(v.blocks[i], bc, int(c.span_count), stream);
-      run_merger(v.deepstack[0], bc, merged_cols, out.deepstack[0] + std::size_t(c.merged_begin) * hidden, stream);
-    }
-    ring.release(0);
-
-    ring.acquire(1);
-    for (const SpanChunk& c : chunks) {
-      const Buffers bc = chunk_view(b, c);
-      run_chunk_prep(c, bc, false);
-      for (int i = deepstack_blocks[0] + 1; i <= deepstack_blocks[1]; ++i) run_block(v.blocks[i], bc, int(c.span_count), stream);
-      run_merger(v.deepstack[1], bc, merged_cols, out.deepstack[1] + std::size_t(c.merged_begin) * hidden, stream);
-    }
-    ring.release(1);
-
-    ring.acquire(2);
-    for (const SpanChunk& c : chunks) {
-      const Buffers bc = chunk_view(b, c);
-      run_chunk_prep(c, bc, false);
-      for (int i = deepstack_blocks[1] + 1; i < vision_blocks; ++i) {
-        run_block(v.blocks[i], bc, int(c.span_count), stream);
-        if (i == deepstack_blocks[2])
-          run_merger(v.deepstack[2], bc, merged_cols, out.deepstack[2] + std::size_t(c.merged_begin) * hidden, stream);
-      }
+    stage(0, true, [&](const SpanChunk& c, const Buffers& bc) {
+      embed_patches(c, bc);
+      run_vision_block(v, c, bc, 0, deepstack_blocks[0] + 1, stream);
+      emit_ds(0, c, bc);
+    });
+    stage(1, false, [&](const SpanChunk& c, const Buffers& bc) {
+      run_vision_block(v, c, bc, deepstack_blocks[0] + 1, deepstack_blocks[1] + 1, stream);
+      emit_ds(1, c, bc);
+    });
+    stage(2, false, [&](const SpanChunk& c, const Buffers& bc) {
+      run_vision_block(v, c, bc, deepstack_blocks[1] + 1, deepstack_blocks[2] + 1, stream);
+      emit_ds(2, c, bc);
+      run_vision_block(v, c, bc, deepstack_blocks[2] + 1, vision_blocks, stream);
       run_merger(v.merger, bc, vision_hidden, out.merged + std::size_t(c.merged_begin) * hidden, stream);
-    }
-    ring.release(2);
+    });
   } else {
-    // 5-piece balanced W4 layout (all pieces <= 241 MiB < 262 MiB W4 LM layer):
-    // VP0: patch+pos+0..7, VP1: 8+ds0+9..12, VP2: 13..16+ds1+17, VP3: 18..24, VP4: ds2+25..26+merger.
-    ring.acquire(0);
-    for (const SpanChunk& c : chunks) {
-      const Buffers bc = chunk_view(b, c);
-      run_chunk_prep(c, bc, true);
-      tf32_linear(bc.buf_a, bc.patches, v.patch, bc.buf_b, bc, stream);
-      vision_ops::add_pos_embed(bc.buf_b, v.pos, bc.segs, bc.grids, int(c.span_count), bc.patches, bc.x, stream);
-      for (int i = 0; i <= 7; ++i) run_block(v.blocks[i], bc, int(c.span_count), stream);
-    }
-    ring.release(0);
-
-    ring.acquire(1);
-    for (const SpanChunk& c : chunks) {
-      const Buffers bc = chunk_view(b, c);
-      run_chunk_prep(c, bc, false);
-      run_block(v.blocks[8], bc, int(c.span_count), stream);
-      run_merger(v.deepstack[0], bc, merged_cols, out.deepstack[0] + std::size_t(c.merged_begin) * hidden, stream);
-      for (int i = 9; i <= 12; ++i) run_block(v.blocks[i], bc, int(c.span_count), stream);
-    }
-    ring.release(1);
-
-    ring.acquire(2);
-    for (const SpanChunk& c : chunks) {
-      const Buffers bc = chunk_view(b, c);
-      run_chunk_prep(c, bc, false);
-      for (int i = 13; i <= 16; ++i) run_block(v.blocks[i], bc, int(c.span_count), stream);
-      run_merger(v.deepstack[1], bc, merged_cols, out.deepstack[1] + std::size_t(c.merged_begin) * hidden, stream);
-      run_block(v.blocks[17], bc, int(c.span_count), stream);
-    }
-    ring.release(2);
-
-    ring.acquire(3);
-    for (const SpanChunk& c : chunks) {
-      const Buffers bc = chunk_view(b, c);
-      run_chunk_prep(c, bc, false);
-      for (int i = 18; i <= 24; ++i) run_block(v.blocks[i], bc, int(c.span_count), stream);
-    }
-    ring.release(3);
-
-    ring.acquire(4);
-    for (const SpanChunk& c : chunks) {
-      const Buffers bc = chunk_view(b, c);
-      run_chunk_prep(c, bc, false);
-      run_merger(v.deepstack[2], bc, merged_cols, out.deepstack[2] + std::size_t(c.merged_begin) * hidden, stream);
-      for (int i = 25; i < vision_blocks; ++i) run_block(v.blocks[i], bc, int(c.span_count), stream);
+    stage(0, true, [&](const SpanChunk& c, const Buffers& bc) {
+      embed_patches(c, bc);
+      run_vision_block(v, c, bc, 0, 8, stream);
+    });
+    stage(1, false, [&](const SpanChunk& c, const Buffers& bc) {
+      run_vision_block(v, c, bc, 8, 9, stream);
+      emit_ds(0, c, bc);
+      run_vision_block(v, c, bc, 9, 13, stream);
+    });
+    stage(2, false, [&](const SpanChunk& c, const Buffers& bc) {
+      run_vision_block(v, c, bc, 13, 17, stream);
+      emit_ds(1, c, bc);
+      run_vision_block(v, c, bc, 17, 18, stream);
+    });
+    stage(3, false, [&](const SpanChunk& c, const Buffers& bc) { run_vision_block(v, c, bc, 18, 25, stream); });
+    stage(4, false, [&](const SpanChunk& c, const Buffers& bc) {
+      emit_ds(2, c, bc);
+      run_vision_block(v, c, bc, 25, vision_blocks, stream);
       run_merger(v.merger, bc, vision_hidden, out.merged + std::size_t(c.merged_begin) * hidden, stream);
-    }
-    ring.release(4);
+    });
   }
 }
 
@@ -371,4 +338,4 @@ void run_vision(Ring& ring, std::span<const Span> spans, void* scratch, const Vi
   run_vision_pieces(ring, vision_pieces, spans, scratch, out, 0, stream);
 }
 
-}  // namespace h3::text_encoder
+}

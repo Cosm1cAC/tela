@@ -1,4 +1,3 @@
-// pack(): the DiT's request from the encoded pieces: the packed sequence, the seeded noise and the sigma schedule.
 #include "engine/pack.h"
 
 #include "layout/layout.h"
@@ -23,14 +22,12 @@ using model::audio_streams;
 using model::latent_channels;
 using model::patch;
 
-constexpr int latent_pixels = 16;  // pixels of the output per latent cell
+constexpr int latent_pixels = 16;
 constexpr std::array<int, 5> frames_per_token = {1, 4, 4, 4, 4};
-constexpr double frame_rescale = 5.0 / 3.0;  // time-axis units per pixel frame; one per audio step
+constexpr double frame_rescale = 5.0 / 3.0;
 constexpr std::size_t row_floats = std::size_t(latent_channels) * patch * patch;
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error(what); }
-
-// ---- seeded counter-based RNG (Philox-4x32-10 + Box-Muller) ---------------------------------------------------------
 
 using Words = std::array<std::uint32_t, 4>;
 
@@ -65,8 +62,6 @@ std::vector<float> normal(std::size_t count, std::uint64_t seed, std::uint32_t s
   return out;
 }
 
-// ---- packed sequence ------------------------------------------------------------------------------------------------
-
 struct Frame {
   int rows = 0, cols = 0;
   std::vector<double> row_at, col_at;
@@ -100,7 +95,7 @@ int count_kept(std::span<const std::uint8_t> keep) {
 
 struct Sequence {
   std::vector<Segment> segments;
-  std::vector<double> positions;  // [rows, 3]
+  std::vector<double> positions;
   int rows = 0;
 
   void add(Kind kind, int n, int t, int h, int w, bool sparse = false) {
@@ -125,13 +120,13 @@ struct Sequence {
     add(kind, t * f.rows * f.cols, t, f.rows, f.cols);
     emit_video_positions(t, f, cursor, {});
   }
-  // Sparse reference grid (CodecOPSD / PCRG): keeps rows where keep[idx] != 0 with exact 3D RoPE.
+
   void video_sparse(Kind kind, int t, const Frame& f, double cursor, std::span<const std::uint8_t> keep, bool reusable_tail = false) {
     if (keep.empty()) return video(kind, t, f, cursor);
     if (keep.size() != std::size_t(t) * f.rows * f.cols) fail("pack: sparse keep mask size mismatch");
     const int kept = count_kept(keep);
     if (kept <= 0) fail("pack: sparse keep mask keeps 0 tokens");
-    // PCRG CACHE-KV guide tokens use t=1 (with h=t*rows) so layout::regroup places them in the contiguous reusable tail.
+
     add(kind, kept, reusable_tail ? 1 : t, reusable_tail ? t * f.rows : f.rows, f.cols, true);
     emit_video_positions(t, f, cursor, keep);
   }
@@ -141,8 +136,6 @@ struct Sequence {
       for (int k = 0; k < steps; ++k) positions.insert(positions.end(), {cursor + double(k), 0., w});
   }
 };
-
-// ---- rows & validation ----------------------------------------------------------------------------------------------
 
 std::vector<float> patchify(const std::vector<float>& latent, int t, int h, int w) {
   const int rows_h = h / patch, rows_w = w / patch, width = latent_channels * patch * patch;
@@ -287,7 +280,6 @@ struct PackedSequence {
   std::vector<float> cond_video;
 };
 
-// Shared sequence + cond_video builder for both full-sequence pack() (rope_shift=0) and MultiDiffusion windows.
 PackedSequence pack_sequence(const SequenceSlice& s) {
   const int text_rows = int(s.prompt_tags.size());
   Sequence seq;
@@ -296,6 +288,13 @@ PackedSequence pack_sequence(const SequenceSlice& s) {
   const double ref_cursor = cursor + double(s.sheets.size()) + s.rope_shift;
   const bool has_pcrg_keep = s.has_guide && s.pcrg_active && count_kept(s.pcrg_keep) > 0;
   const bool has_pcrg_cache = s.has_guide && s.pcrg_active && count_kept(s.pcrg_cache) > 0;
+
+  const auto guide_tail = [&]() -> std::span<const std::uint8_t> {
+    if (!s.has_guide) return {};
+    if (s.pcrg_active) return has_pcrg_cache ? s.pcrg_cache : std::span<const std::uint8_t>{};
+    return s.guide_keep;
+  }();
+  const bool emit_guide_tail = s.has_guide && (!s.pcrg_active || has_pcrg_cache);
 
   if (has_pcrg_keep) seq.video_sparse(Kind::cond, s.guide_t, s.guide, ref_cursor, s.pcrg_keep, false);
   for (const Sheet& sh : s.sheets) {
@@ -306,13 +305,7 @@ PackedSequence pack_sequence(const SequenceSlice& s) {
     const Frame& audio_ref_frame = s.has_guide ? s.guide : s.target;
     seq.audio(Kind::ref_audio, s.ref_audio_t, ref_cursor, audio_ref_frame.col_at.front(), audio_ref_frame.col_at.back());
   }
-  if (s.has_guide) {
-    if (s.pcrg_active) {
-      if (has_pcrg_cache) seq.video_sparse(Kind::ref_img, s.guide_t, s.guide, ref_cursor, s.pcrg_cache, true);
-    } else {
-      seq.video_sparse(Kind::ref_img, s.guide_t, s.guide, ref_cursor, s.guide_keep);
-    }
-  }
+  if (emit_guide_tail) seq.video_sparse(Kind::ref_img, s.guide_t, s.guide, ref_cursor, guide_tail, s.pcrg_active);
   const double target_cursor =
       ref_cursor + std::max(s.has_ref_audio ? double(s.ref_audio_t) : 0.0, s.has_guide ? time_span(s.guide_t) : 0.0);
   if (s.audio_t > 0) seq.audio(Kind::audio, s.audio_t, target_cursor, s.target.col_at.front(), s.target.col_at.back());
@@ -322,13 +315,7 @@ PackedSequence pack_sequence(const SequenceSlice& s) {
   out.layout = layout::regroup(seq.segments, seq.positions, s.prompt_tags);
   if (has_pcrg_keep) append_filtered(out.cond_video, s.guide_rows, s.pcrg_keep);
   for (std::size_t si = 0; si < s.sheets.size(); ++si) append_filtered(out.cond_video, s.sheet_rows[si], s.sheets[si].keep);
-  if (s.has_guide) {
-    if (s.pcrg_active) {
-      if (has_pcrg_cache) append_filtered(out.cond_video, s.guide_rows, s.pcrg_cache);
-    } else {
-      append_filtered(out.cond_video, s.guide_rows, s.guide_keep);
-    }
-  }
+  if (emit_guide_tail) append_filtered(out.cond_video, s.guide_rows, guide_tail);
   return out;
 }
 
@@ -381,7 +368,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   if (allow_cfg) set_cfg_fields(r, e, inputs.cfg_scale);
 }
 
-}  // namespace
+}
 
 model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSettings& settings) {
   const Geometry g = geometry(inputs, settings);
@@ -431,7 +418,7 @@ model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSetting
     r.cond_audio = audio_rows(e.sound.reference, e.sound.reference_t);
     augment(r.cond_audio, settings.audio_aug, seed, cond_audio_stream);
   }
-  init_request_noise(r, e, g, eff_audio, inputs, settings, /*allow_cfg=*/true);
+  init_request_noise(r, e, g, eff_audio, inputs, settings,  true);
   return r;
 }
 
@@ -461,25 +448,130 @@ std::vector<float> pyramid_weights(int len, bool is_first, bool is_last) {
   return w;
 }
 
+namespace {
+
+std::size_t estimate_single_pass_bytes(int total_video_t, int total_audio_t, int total_ref_audio_t,
+                                       int video_h, int video_w) {
+  const std::size_t patches = std::size_t(std::max(1, video_h / patch)) * std::size_t(std::max(1, video_w / patch));
+  const std::size_t video_tokens = std::size_t(total_video_t) * patches;
+  const std::size_t guide_tokens = total_ref_audio_t > 0 ? video_tokens : 0;
+  const std::size_t audio_tokens = std::size_t(audio_streams) * std::size_t(total_audio_t + total_ref_audio_t);
+  constexpr std::size_t k_text_tokens = 256;
+  const std::size_t total_tokens = video_tokens + guide_tokens + patches + audio_tokens + k_text_tokens;
+  const std::size_t est_arena_bytes = (std::size_t(400) << 20) + total_tokens * (std::size_t(78) << 10);
+  return est_arena_bytes + (std::size_t(2560) << 20);
+}
+
+int choose_window_stride(int win_t, int window_overlap) {
+  if (window_overlap > 0) {
+    const int want_o = std::clamp(int(std::nearbyint(double(window_overlap) * 5.0 / 17.0)), 5, win_t - 5);
+    return std::clamp(((win_t - want_o + 2) / 5) * 5, 5, win_t - 5);
+  }
+  if (win_t >= 27) return win_t - 12;
+  if (win_t == 22) return 15;
+  return std::max(5, ((win_t - 7) / 5) * 5);
+}
+
+Window build_window_span(int start_t, int win_t, int win_audio, int win_ref_audio,
+                         int total_audio_t, int total_ref_audio_t, bool is_first, bool is_last) {
+  const double origin = time_span(start_t);
+  const auto audio_start = [&](int total_t, int span_t) {
+    if (span_t <= 0) return 0;
+    return is_last ? (total_t - span_t) : std::clamp(int(std::nearbyint(origin)), 0, total_t - span_t);
+  };
+  return Window{
+      .video_begin = start_t, .video_len = win_t,
+      .audio_begin = audio_start(total_audio_t, win_audio), .audio_len = win_audio,
+      .ref_audio_begin = audio_start(total_ref_audio_t, win_ref_audio), .ref_audio_len = win_ref_audio,
+      .time_origin = origin,
+      .video_weights = pyramid_weights(win_t, is_first, is_last),
+      .audio_weights = pyramid_weights(win_audio, is_first, is_last),
+  };
+}
+
+struct WindowPackShared {
+  const Encoded& e;
+  const Geometry& g;
+  std::span<const Sheet> sheets;
+  const std::vector<std::vector<float>>& sheet_rows;
+  const Frame& target;
+  const Frame& guide;
+  const PcrgGuideMasks& pcrg;
+  const std::vector<float>& full_guide_rows;
+  const std::vector<float>& full_ref_audio_rows;
+  bool has_guide = false;
+  bool has_ref_audio = false;
+};
+
+PackedWindow pack_single_window(const WindowPackShared& sh, const Window& win, const Prompt& win_prompt,
+                                bool is_windowed, bool is_window_rope_global, bool has_custom_prompts) {
+  if (win.video_begin < 0 || win.video_len <= 0 || win.video_begin + win.video_len > sh.g.video_t)
+    fail("pack_windows: video window out of bounds");
+  if (win.video_begin % 5 != 0 || (win.video_len >= 5 && (win.video_len - 2) % 5 != 0))
+    fail("pack_windows: window violates MiniMax-H3 5-token phase invariant");
+  if (win.audio_begin < 0 || win.audio_len < 0 || win.audio_begin + win.audio_len > sh.g.audio_t)
+    fail("pack_windows: audio window out of bounds");
+  if (sh.has_ref_audio && (win.ref_audio_begin < 0 || win.ref_audio_len < 0 || win.ref_audio_begin + win.ref_audio_len > sh.g.reference_t))
+    fail("pack_windows: reference audio window out of bounds");
+
+  const int guide_cells = sh.guide.rows * sh.guide.cols;
+  const int g_len = sh.has_guide ? std::min(win.video_len, sh.e.guide.t) : 0;
+  const int g_begin = !sh.has_guide ? 0
+                                    : ((sh.e.guide.t == sh.g.video_t)
+                                           ? win.video_begin
+                                           : std::min(win.video_begin, ((sh.e.guide.t - g_len) / 5) * 5));
+  const std::size_t g_tok_off = std::size_t(g_begin) * guide_cells;
+  const std::size_t g_tok_cnt = std::size_t(g_len) * guide_cells;
+  const std::span<const float> win_guide_rows =
+      sh.has_guide ? std::span<const float>(sh.full_guide_rows.data() + g_tok_off * row_floats, g_tok_cnt * row_floats)
+                   : std::span<const float>{};
+
+  auto slice_mask = [&](const std::vector<std::uint8_t>& mask) -> std::span<const std::uint8_t> {
+    if (!sh.has_guide || mask.empty()) return {};
+    return std::span<const std::uint8_t>(mask.data() + g_tok_off, g_tok_cnt);
+  };
+  const std::span<const std::uint8_t> win_keep = slice_mask(sh.e.guide.keep);
+  const std::span<const std::uint8_t> win_pcrg_keep = sh.pcrg.active ? slice_mask(sh.pcrg.keep_only) : std::span<const std::uint8_t>{};
+  const std::span<const std::uint8_t> win_pcrg_cache = sh.pcrg.active ? slice_mask(sh.pcrg.cache_only) : std::span<const std::uint8_t>{};
+
+  if (is_windowed && sh.has_guide && !win_keep.empty() && !sh.pcrg.active && count_kept(win_keep) == 0)
+    fail("pack_windows: non-uniform sparse guide dropping is not supported with windowed MultiDiffusion; pass --ref-tokens full or increase --window-frames");
+
+  PackedSequence packed = pack_sequence({
+      .prompt_tags = win_prompt.tags, .sheets = sh.sheets, .sheet_rows = sh.sheet_rows, .target = sh.target,
+      .video_t = win.video_len, .audio_t = win.audio_len, .has_ref_audio = sh.has_ref_audio,
+      .ref_audio_t = win.ref_audio_len, .has_guide = sh.has_guide, .guide = sh.guide, .guide_t = g_len,
+      .guide_rows = win_guide_rows, .guide_keep = win_keep, .pcrg_active = sh.pcrg.active,
+      .pcrg_keep = win_pcrg_keep, .pcrg_cache = win_pcrg_cache,
+      .rope_shift = is_window_rope_global ? win.time_origin : 0.0,
+  });
+
+  PackedWindow pw;
+  pw.layout = std::move(packed.layout);
+  pw.cond_video = std::move(packed.cond_video);
+  if (has_custom_prompts) pw.text = win_prompt.states;
+  if (sh.has_ref_audio && win.ref_audio_len > 0) {
+    pw.cond_audio.reserve(std::size_t(audio_streams) * win.ref_audio_len * audio_in);
+    for (int st = 0; st < audio_streams; ++st) {
+      const std::size_t off = (std::size_t(st) * sh.e.sound.reference_t + win.ref_audio_begin) * audio_in;
+      const std::size_t cnt = std::size_t(win.ref_audio_len) * audio_in;
+      pw.cond_audio.insert(pw.cond_audio.end(), sh.full_ref_audio_rows.begin() + off,
+                           sh.full_ref_audio_rows.begin() + off + cnt);
+    }
+  }
+  return pw;
+}
+
+}
+
 WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audio_t,
                         int window_frames, int window_overlap, std::size_t effective_vram_budget,
                         int video_h, int video_w) {
   auto single = [&] {
-    WindowPlan plan;
-    plan.window_t = total_video_t;
-    plan.stride_t = total_video_t;
-    plan.overlap_t = 0;
-    Window w;
-    w.video_begin = 0, w.video_len = total_video_t;
-    w.audio_begin = 0, w.audio_len = total_audio_t;
-    w.ref_audio_begin = 0, w.ref_audio_len = total_ref_audio_t;
-    w.time_origin = 0.0;
-    w.video_weights = pyramid_weights(total_video_t, true, true);
-    w.audio_weights = pyramid_weights(total_audio_t, true, true);
-    plan.windows.push_back(std::move(w));
-    return plan;
+    Window w = build_window_span(0, total_video_t, total_audio_t, total_ref_audio_t,
+                                 total_audio_t, total_ref_audio_t, true, true);
+    return WindowPlan{.window_t = total_video_t, .stride_t = total_video_t, .overlap_t = 0, .windows = {std::move(w)}};
   };
-
   if (total_video_t < 12 || (total_video_t - 2) % 5 != 0) return single();
 
   int win_t = 0;
@@ -487,76 +579,30 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
   std::size_t est_single_pass_bytes = 0;
   if (window_frames > 0) {
     win_t = snap_window_tokens(window_frames);
-    if (total_video_t <= win_t) return single();
   } else {
-    // Analytical single-pass DiT VRAM estimate (~400 MiB base + ~132 KiB per latent token per 2x2 spatial patch +
-    // ~2.5 GiB non-block weights/ring/margin; dit_stream streams blocks when weights + arena exceed VRAM).
-    // Never window when single-pass fits inside effective_vram_budget; window only on explicit --window-frames or OOM.
-    const std::size_t patches = std::size_t(std::max(1, video_h / patch)) * std::size_t(std::max(1, video_w / patch));
-    const std::size_t est_arena = (std::size_t(400) << 20) + std::size_t(total_video_t) * patches * (std::size_t(132) << 10);
-    const std::size_t overhead = std::size_t(2560) << 20;  // non-block weights + ring + safety margin
-    est_single_pass_bytes = est_arena + overhead;
-    const bool fits_vram = (effective_vram_budget == 0) || (est_single_pass_bytes <= effective_vram_budget);
-    if (fits_vram) return single();
-
+    est_single_pass_bytes = estimate_single_pass_bytes(total_video_t, total_audio_t, total_ref_audio_t, video_h, video_w);
+    if (effective_vram_budget == 0 || est_single_pass_bytes <= effective_vram_budget) return single();
     auto_windowed = true;
-    if (effective_vram_budget >= (std::size_t(14) << 30)) win_t = 42;       // 141 f (5.875 s), 235 ticks
-    else if (effective_vram_budget >= (std::size_t(9) << 30)) win_t = 27;  // 90 f (3.75 s), 150 ticks
-    else win_t = 22;                                                       // 73 f (3.04 s), 122 ticks
-    if (total_video_t <= win_t) return single();
+    win_t = effective_vram_budget >= (std::size_t(14) << 30) ? 42
+                                                             : (effective_vram_budget >= (std::size_t(9) << 30) ? 27 : 22);
   }
+  if (total_video_t <= win_t) return single();
 
-  // Enforce MiniMax-H3's 5-token (17-frame) phase alignment: stride must be a positive multiple of 5 so
-  // FRAME_PER_TOKEN = (1,4,4,4,4) never shifts phase; default presets pick S = 15 or 30 (exact 85 / 170 audio ticks).
-  int stride_t = 0;
-  if (window_overlap > 0) {
-    const int want_o = std::clamp(int(std::nearbyint(double(window_overlap) * 5.0 / 17.0)), 5, win_t - 5);
-    stride_t = std::clamp(((win_t - want_o + 2) / 5) * 5, 5, win_t - 5);
-  } else if (win_t >= 27) {
-    stride_t = win_t - 12;  // O = 12 tokens (39 f): W=42 -> S=30, W=27 -> S=15
-  } else if (win_t == 22) {
-    stride_t = 15;          // O = 7 tokens (22 f): exact 85-tick audio stride
-  } else {
-    stride_t = std::max(5, ((win_t - 7) / 5) * 5);
-  }
-  const int overlap_t = win_t - stride_t;
-
+  const int stride_t = choose_window_stride(win_t, window_overlap);
   std::vector<int> starts;
   for (int s = 0; s + win_t < total_video_t; s += stride_t) starts.push_back(s);
-  const int last_s = total_video_t - win_t;  // guaranteed multiple of 5 since both total_video_t and win_t are 5k+2
+  const int last_s = total_video_t - win_t;
   if (starts.empty() || starts.back() != last_s) starts.push_back(last_s);
 
   const int win_audio = total_audio_t > 0 ? std::min(total_audio_t, window_audio_ticks(win_t)) : 0;
   const int win_ref_audio = total_ref_audio_t > 0 ? std::min(total_ref_audio_t, window_audio_ticks(win_t)) : 0;
 
-  WindowPlan plan;
-  plan.window_t = win_t;
-  plan.stride_t = stride_t;
-  plan.overlap_t = overlap_t;
-  plan.auto_windowed = auto_windowed;
-  plan.est_single_pass_bytes = est_single_pass_bytes;
+  WindowPlan plan{.window_t = win_t, .stride_t = stride_t, .overlap_t = win_t - stride_t,
+                  .auto_windowed = auto_windowed, .est_single_pass_bytes = est_single_pass_bytes};
   plan.windows.reserve(starts.size());
-  const std::size_t count = starts.size();
-  for (std::size_t i = 0; i < count; ++i) {
-    const int s = starts[i];
-    const bool is_first = (i == 0), is_last = (i + 1 == count);
-    const double origin = time_span(s);
-    const int a_begin = win_audio > 0
-                            ? (is_last ? (total_audio_t - win_audio)
-                                       : std::clamp(int(std::nearbyint(origin)), 0, total_audio_t - win_audio))
-                            : 0;
-    const int ref_a_begin = win_ref_audio > 0
-                                ? (is_last ? (total_ref_audio_t - win_ref_audio)
-                                           : std::clamp(int(std::nearbyint(origin)), 0, total_ref_audio_t - win_ref_audio))
-                                : 0;
-    Window w;
-    w.video_begin = s, w.video_len = win_t;
-    w.audio_begin = a_begin, w.audio_len = win_audio;
-    w.ref_audio_begin = ref_a_begin, w.ref_audio_len = win_ref_audio;
-    w.time_origin = origin;
-    w.video_weights = pyramid_weights(win_t, is_first, is_last);
-    w.audio_weights = pyramid_weights(win_audio, is_first, is_last);
-    plan.windows.push_back(std::move(w));
+  for (std::size_t i = 0; i < starts.size(); ++i) {
+    plan.windows.push_back(build_window_span(starts[i], win_t, win_audio, win_ref_audio,
+                                             total_audio_t, total_ref_audio_t, i == 0, i + 1 == starts.size()));
   }
   return plan;
 }
@@ -571,8 +617,6 @@ std::vector<std::string> split_prompt_for_windows(std::string_view prompt, const
     return sv;
   };
 
-  // Explicit per-window delimiter (" || " anywhere, or " | " on single-paragraph prompts).
-  // Never rewrites or parses prompt prose behind the caller's back.
   const std::string_view sep = (prompt.find(" || ") != std::string_view::npos)
                                    ? std::string_view(" || ")
                                    : ((prompt.find('\n') == std::string_view::npos &&
@@ -606,20 +650,18 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
   if (plan.windows.empty()) fail("pack_windows: empty window plan");
   if (plan.is_windowed() && inputs.cfg_scale > 1.0f)
     fail("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or increase --window-frames");
+  if (!window_prompts.empty() && window_prompts.size() != plan.windows.size())
+    fail("pack_windows: window_prompts size must match plan.windows size");
 
-  WindowPackContext ctx;
   const std::span<const Sheet> sheets = encoded_sheets(e);
   const Frame target = frame_of(g.height / latent_pixels, g.width / latent_pixels);
   const bool has_guide = g.guide_frames > 0;
   const Frame guide = has_guide ? frame_of(e.guide.h, e.guide.w) : Frame{};
-  const int guide_cells = guide.rows * guide.cols;
   const PcrgGuideMasks pcrg = has_guide ? split_pcrg_guide(e.guide, guide) : PcrgGuideMasks{};
   const AudioMode eff_audio = (g.audio_t <= 0) ? AudioMode::none : settings.audio_mode;
   const bool has_ref_audio = eff_audio != AudioMode::none && g.reference_t > 0;
   const std::uint64_t seed = inputs.seed;
 
-  // Pre-augment the full guide, sheets, and reference audio once so adjacent windows see bit-identical
-  // augmented condition rows on every overlap token.
   std::vector<float> full_guide_rows;
   if (has_guide) {
     full_guide_rows = patchify(e.guide.latent, e.guide.t, e.guide.h, e.guide.w);
@@ -632,89 +674,22 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
     augment(full_ref_audio_rows, settings.audio_aug, seed, cond_audio_stream);
   }
 
-  if (!window_prompts.empty() && window_prompts.size() != plan.windows.size())
-    fail("pack_windows: window_prompts size must match plan.windows size");
-
+  const WindowPackShared shared{e, g, sheets, sheet_rows_list, target, guide, pcrg,
+                                full_guide_rows, full_ref_audio_rows, has_guide, has_ref_audio};
+  WindowPackContext ctx;
   ctx.windows.reserve(plan.windows.size());
   for (std::size_t wi = 0; wi < plan.windows.size(); ++wi) {
-    const Window& win = plan.windows[wi];
     const Prompt& win_prompt = window_prompts.empty() ? e.prompt : window_prompts[wi];
-    if (win.video_begin < 0 || win.video_len <= 0 || win.video_begin + win.video_len > g.video_t)
-      fail("pack_windows: video window out of bounds");
-    if (win.video_begin % 5 != 0 || (win.video_len >= 5 && (win.video_len - 2) % 5 != 0))
-      fail("pack_windows: window violates MiniMax-H3 5-token phase invariant");
-    if (win.audio_begin < 0 || win.audio_len < 0 || win.audio_begin + win.audio_len > g.audio_t)
-      fail("pack_windows: audio window out of bounds");
-    if (has_ref_audio && (win.ref_audio_begin < 0 || win.ref_audio_len < 0 || win.ref_audio_begin + win.ref_audio_len > g.reference_t))
-      fail("pack_windows: reference audio window out of bounds");
-
-    const int g_len = has_guide ? std::min(win.video_len, e.guide.t) : 0;
-    const int g_begin = !has_guide ? 0
-                                   : ((e.guide.t == g.video_t)
-                                          ? win.video_begin
-                                          : std::min(win.video_begin, ((e.guide.t - g_len) / 5) * 5));
-    const std::size_t g_tok_off = std::size_t(g_begin) * guide_cells;
-    const std::size_t g_tok_cnt = std::size_t(g_len) * guide_cells;
-    const std::span<const float> win_guide_rows =
-        has_guide ? std::span<const float>(full_guide_rows.data() + g_tok_off * row_floats, g_tok_cnt * row_floats)
-                  : std::span<const float>{};
-
-    auto slice_mask = [&](const std::vector<std::uint8_t>& mask) -> std::span<const std::uint8_t> {
-      if (!has_guide || mask.empty()) return {};
-      return std::span<const std::uint8_t>(mask.data() + g_tok_off, g_tok_cnt);
-    };
-    const std::span<const std::uint8_t> win_keep = slice_mask(e.guide.keep);
-    const std::span<const std::uint8_t> win_pcrg_keep = pcrg.active ? slice_mask(pcrg.keep_only) : std::span<const std::uint8_t>{};
-    const std::span<const std::uint8_t> win_pcrg_cache = pcrg.active ? slice_mask(pcrg.cache_only) : std::span<const std::uint8_t>{};
-
-    if (plan.is_windowed() && has_guide && !win_keep.empty() && !pcrg.active && count_kept(win_keep) == 0)
-      fail("pack_windows: non-uniform sparse guide dropping is not supported with windowed MultiDiffusion; pass --ref-tokens full or increase --window-frames");
-
-    // When is_window_rope_global is true, shift ref_cursor (guide + ref_audio) and target_cursor (video + audio)
-    // together by win.time_origin = time_span(video_begin) so overlapping tokens share identical global temporal RoPE.
-    PackedSequence packed = pack_sequence({
-        .prompt_tags = win_prompt.tags,
-        .sheets = sheets,
-        .sheet_rows = sheet_rows_list,
-        .target = target,
-        .video_t = win.video_len,
-        .audio_t = win.audio_len,
-        .has_ref_audio = has_ref_audio,
-        .ref_audio_t = win.ref_audio_len,
-        .has_guide = has_guide,
-        .guide = guide,
-        .guide_t = g_len,
-        .guide_rows = win_guide_rows,
-        .guide_keep = win_keep,
-        .pcrg_active = pcrg.active,
-        .pcrg_keep = win_pcrg_keep,
-        .pcrg_cache = win_pcrg_cache,
-        .rope_shift = is_window_rope_global ? win.time_origin : 0.0,
-    });
-
+    PackedWindow pw = pack_single_window(shared, plan.windows[wi], win_prompt,
+                                         plan.is_windowed(), is_window_rope_global, !window_prompts.empty());
     if (plan.is_windowed() && !ctx.windows.empty() &&
-        (packed.cond_video.size() != ctx.windows.front().cond_video.size() ||
-         (window_prompts.empty() && packed.layout.rows != ctx.windows.front().layout.rows)))
+        (pw.cond_video.size() != ctx.windows.front().cond_video.size() ||
+         (window_prompts.empty() && pw.layout.rows != ctx.windows.front().layout.rows)))
       fail("pack_windows: non-uniform sparse guide dropping is not supported with windowed MultiDiffusion; pass --ref-tokens full or increase --window-frames");
-
-    PackedWindow pw;
-    pw.layout = std::move(packed.layout);
-    pw.cond_video = std::move(packed.cond_video);
-    if (!window_prompts.empty()) pw.text = win_prompt.states;
-    if (has_ref_audio && win.ref_audio_len > 0) {
-      // audio_rows stores stream 0 [0..ref_t) then stream 1 [ref_t..2*ref_t), each row audio_in floats wide.
-      pw.cond_audio.reserve(std::size_t(audio_streams) * win.ref_audio_len * audio_in);
-      for (int st = 0; st < audio_streams; ++st) {
-        const std::size_t off = (std::size_t(st) * e.sound.reference_t + win.ref_audio_begin) * audio_in;
-        const std::size_t cnt = std::size_t(win.ref_audio_len) * audio_in;
-        pw.cond_audio.insert(pw.cond_audio.end(), full_ref_audio_rows.begin() + off,
-                             full_ref_audio_rows.begin() + off + cnt);
-      }
-    }
     ctx.windows.push_back(std::move(pw));
   }
 
-  init_request_noise(ctx.base_request, e, g, eff_audio, inputs, settings, /*allow_cfg=*/!plan.is_windowed());
+  init_request_noise(ctx.base_request, e, g, eff_audio, inputs, settings, !plan.is_windowed());
   return ctx;
 }
 
@@ -760,7 +735,6 @@ std::vector<float> piflow_sigmas(int steps, float shift_video, float max_raw_t,
   if (min_raw_t < 0.f || max_raw_t > 1.f || min_raw_t >= max_raw_t)
     fail("piflow_sigmas: require 0 <= min_raw_t < max_raw_t <= 1");
 
-  // Matches Lakonik/ComfyUI-piFlow piflow_scheduler.py::get_piflow_schedule bit-for-bit.
   const float end_t = (max_raw_t - min_raw_t) * final_step_size_scale /
                           (float(steps - 1) + final_step_size_scale) +
                       min_raw_t;
@@ -779,4 +753,4 @@ std::vector<float> piflow_sigmas(int steps, float shift_video, float max_raw_t,
   return sigmas;
 }
 
-}  // namespace h3::engine
+}

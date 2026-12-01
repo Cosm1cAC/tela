@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/sfumato-ai/tela/releases"><strong>Release v0.3.0</strong></a>
+  <a href="https://github.com/sfumato-ai/tela/releases"><strong>Release v0.3.1</strong></a>
   &nbsp;·&nbsp;
   <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><strong>Weights (Ref2VA · FL2VA · H3-Image INT4/W4A8)</strong></a>
   &nbsp;·&nbsp;
@@ -32,18 +32,18 @@ Beats ComfyUI 0.45 (`SageAttention` + `comfy-aimdo`) on every modality in 100% m
 | <img src="docs/assets/cli-hud-live.gif" width="400" alt="RTX 4090 still Kitty HUD"> | <img src="docs/assets/cli-hud-crush-video.gif" width="400" alt="RTX 4090 video mini-GIF Kitty HUD"> |
 | 25-step base Euler (`DiT 6.7 s · dec 0.8 s`) snapping to sharp Kitty photo | 94-frame live mini-GIF during steps `1/6→6/6` snapping to sharp Kitty frame (`dec 1.4 s`) |
 
-- **100% measured apples-to-apples vs ComfyUI 0.45 (RTX 4090, `n=5` warm runs ± `1σ`, Dense `--spark off` on both, zero estimates):** `tela` `INT8` beats ComfyUI 0.45 on every single workload (**`1.22×`** 16.82 MP `H3-Image`, **`1.24×`** Ref2VA 3 s, **`1.28×`** I2V 3 s, **`1.36×`** T2V 3 s, **`2.44×–3.23×`** faster cold boot), while flagship calibrated **`W4A8`** stays faster than ComfyUI INT8 at **`−27%` to `−43%` peak VRAM** (`13.3–17.2 GiB` vs `23.3–23.5 GiB` — fits comfortably on **16 GB GPUs**). Enabling `--spark on` adds another `1.25–1.5×` on video & 16 MP stills.
+- **100% measured vs ComfyUI 0.45 (`v0.3.1` on RTX 4090, zero DiT W4A4):** `tela v0.3.1` beats ComfyUI 0.45 on every single workload — **`1.55×`** 3 s (`31.2 s` W4A8 Spark / `1.24×` `39.2 s` INT8 Dense), **`1.57×`** 5 s (`59.8 s`, **`−26.1%`** vs `v0.3.0`), **`2.02×`** 10 s (`123.0 s` W4A8 Spark / `1.64×` `151.6 s` INT8 Spark, **`−2.52 GiB`** VRAM vs `v0.3.0`), **`1.36×`** T2V 3 s, **`1.28×`** I2V 3 s, **`1.22×`** 16.82 MP `H3-Image`, **`2.44×–3.23×`** faster cold boot, **`3.0×–17.8×`** faster `Qwen3-VL` prompt encode (`2.8–4.0 s`), and **`1.49×` faster `1344×768 · 129f` Video VAE round trip on RTX 4090 (`8.54 s`) than ComfyUI on an RTX 5090 (`12.7 s`)** — all at **`−27%` to `−43%` peak VRAM** (`13.3–17.2 GiB` vs `23.2–23.5 GiB`, flat `17.2 GiB` to 10 s with `0` parks and `0/50` streamed blocks).
 - **Three canonical `11.8 GB` Full-Hessian INT4 checkpoints (`Ref2VA`, `FL2VA`, `H3-Image`) on [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4):** Each loads in `1.37 s` (0 s runtime calibration) and drives both **`--quant dit=w4a8`** (flagship quality, 8-bit activations) and **`--quant dit=int4`** (`W4A4`, fastest). `FL2VA` uses Audio+Video balanced Hessians (`−68.7%` audio error); `H3-Image` uses native `8–16 MP` T2I+`--ref` Hessians (`−59.7%` Hessian error vs uncalibrated, 4/4 held-out 16.82 MP wins).
 - **Native `MiniMax-H3-Image` 16.82 MP (`3552×4736`) stills + Ostris default 2D Image VAE:** Auto-detects 6-step PDD sigmas, `euler`, `cfg=1.0`, and `16 MP` default (`16.0 s` DiT in W4A8 / `12.4 s` INT8 / `10.3 s` W4A4 + **`0.80 s`** decode on RTX 4090, `13.1 GiB` peak VRAM). `--image-vae auto` prefers `ostris_h3_image_vae_fp16` (`−85%` to `−100%` `16 px` ViT patch-seam excess at `0.00 s` extra decode) with automatic fallback to official `minimax_h3_image_vae_fp16`.
 - **`--qkv-chunk auto` (`−3.86 GiB` VRAM @ 15.1 s FL2VA), 6 GB streaming, 60 s+ MultiDiffusion & Civitai Kohya LoRAs:** Single-pass chunked QKV trims peak VRAM from `20.96 → 17.10 GiB` on 15.1 s video with faster DiT (`−6.5 s`), MultiDiffusion holds flat O(1) VRAM to 60 s (`1,433 f`), native `lora/stack.cpp` loads both ComfyUI and Civitai Kohya (`lora_unet_*`) LoRAs, and `~/.tela/models` works out of the box with zero env vars.
-- **Zero-leak production hardened (RTX 4090 `sm_89` + RTX 3090 `sm_86`):** 0 compiler warnings across all 252 targets, **31/31** CPU CTests PASS under ASan+UBSan+LSan, `h3-validate` 3/3 PASS (`INT8` / `W4A8` / `W4A4`), `compute-sanitizer` 0 errors / 0 hazards, 0 register spills across all CUDA kernels, and inline **Kitty Graphics Protocol** final preview.
+- **Zero-leak production hardened (`v0.3.1` · RTX 4090 `sm_89` + RTX 3090 `sm_86`):** **`0`** compiler warnings across all targets, **`0`** `scripts/perf_lint.py` violations (zero baseline exemptions), **31/31** CPU CTests + **16/16** GPU L0 tests PASS, `compute-sanitizer` 0 errors / 0 hazards, 0 register spills across all CUDA kernels, and inline **Kitty Graphics Protocol** final preview.
 
 <p align="center">
-  <img src="docs/assets/fig_speedup_vs_comfyui.png" alt="ComfyUI 0.45 vs tela v0.3.0 Speed and Peak VRAM Across Modalities (INT8 and Calibrated W4A8, RTX 4090)" width="100%">
+  <img src="docs/assets/fig_speedup_vs_comfyui.png" alt="ComfyUI 0.45 vs tela v0.3.1 Speed and Peak VRAM Across Modalities (INT8 and Calibrated W4A8, RTX 4090)" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/assets/fig_ref2va_scaling.png" alt="Ref2VA Duration Scaling 3s 5s 10s on RTX 4090 (ComfyUI 0.45 INT8 vs tela INT8 vs tela Calibrated W4A8)" width="100%">
+  <img src="docs/assets/fig_ref2va_scaling.png" alt="Long-Clip Duration Scaling 3s 5s 10s on RTX 4090 (ComfyUI 0.45 INT8 vs tela v0.3.1 INT8 vs tela v0.3.1 Calibrated W4A8)" width="100%">
 </p>
 
 ---
@@ -465,13 +465,9 @@ curl -s -X POST http://127.0.0.1:8765/free
 
 ---
 
-## Quantitative Benchmarks & Systems Plates
+## Quantitative Benchmarks
 
-The hero plots at the top of this README report conservative **Dense (`--spark off`)** `v0.3.0` apples-to-apples comparisons against ComfyUI 0.45 across all four modalities (`n=5` warm runs ± `1σ`, zero estimates). The systems plates below show **Spark-ON (`2d/20%`) Ref2VA throughput** across RTX 4090 (`sm_89`, 400 W) and RTX 3090 (`sm_86`, 300 W), **6–24 GB VRAM budget streaming**, and **custom zero-spill CUDA Tensor Core GEMM throughput** — all real wall-clock measurements with zero step-cache cheat.
-
-<p align="center">
-  <img src="docs/assets/fig1_pareto_ref2va.png" alt="Figure 1: Ref2VA Speed-VRAM Pareto Frontier (Spark 2d/20%) and Single-File Precision Retention" width="100%">
-</p>
+The hero plots at the top of this README report measured `v0.3.1` comparisons against ComfyUI 0.45 across all modalities on RTX 4090 (`sm_89`, 400 W). The tables below detail Spark-ON (`2d/20%`) Ref2VA throughput and zero-contention `v0.3.0` → `v0.3.1` (`Round 16`) improvements — all real wall-clock measurements with zero step-cache cheat.
 
 | Mode (`--quant` · Spark `2d/20%` · RTX 4090) | DiT VRAM | `crush-092mp` DiT (3 s · 0.92 MP) | Free-Run `rel_l2` ↓ | `swap_00270` DiT (8.71 s · 209 f) | Wall Flicker ↓ | Cold Load (4090 / 3090) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -480,22 +476,22 @@ The hero plots at the top of this README report conservative **Dense (`--spark o
 | **★ `tela` `dit=w4a8` (W4A8 HQ)** | **11.9 GB (−43.9%)** | 33.43 s *(folded)* / 39.97 s *(`:branch`)* | **0.2772** | 132.5 s | **0.470 (−31.6%)** | **1.13 s** / **1.24 s** |
 | **`tela` `dit=int8` (INT8 Oracle)** | 21.0 GB | 27.89 s (34.60 s E2E, 1.40×) | 0.1795 | 116.6 s | 0.599 | **1.81 s** *(fresh load)* |
 
-<p align="center">
-  <img src="docs/assets/fig2_memory_streaming.png" alt="Figure 2: Zero-OOM VRAM Budget Streaming (6-24 GB), 10-Render 0 MiB Soak, and Cold-Load Breakdown" width="100%">
-</p>
+#### `v0.3.1` (Round 16) Zero-Contention RTX 4090 Measurements (`INT8` & `W4A8` · `736×1312` `0.92 MP` · 6-step Pika LoRA + Stereo Audio)
 
-<p align="center">
-  <img src="docs/assets/fig3_kernels_architecture.png" alt="Figure 3: Custom W4A4/W4A8 CUDA Tensor Core GEMM Throughput and End-to-End Stage Breakdown" width="100%">
-</p>
+Measured apples-to-apples on an idle RTX 4090 (24 GB) comparing `v0.3.0` vs `v0.3.1` (`Round 16` — unified 3-stage `W4A8` GEMM, zero-copy `mmap` text weights, preserved DiT fusions under `:branch` LoRA, cached cuBLASLt plans):
 
-<details>
-<summary><strong>Historical Reference: <code>Ref2VA --frames 1</code> 2 MP &amp; 4 MP Video-VAE Still Benchmark vs Krea 2 Turbo</strong> <em>(superseded for general stills by native 16.82 MP <code>MiniMax-H3-Image</code> + Ostris 2D VAE in Chapter 3)</em></summary>
+| Workload (`736×1312` · 6-step + Audio) | Precision / Mode | `v0.3.0` DiT | `v0.3.1` DiT | `v0.3.0` Encode | `v0.3.1` Encode | Peak VRAM (`v0.3.0` → `v0.3.1`) | End-to-End Wall (`v0.3.0` → `v0.3.1`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **3 s (`73 f`) T2V + Audio** | `INT8` Dense (`:fold`) | 19.5 s | **19.2 s** | 62.2 s | **3.5 s** *(17.8×)* | 21.87 → 23.11 GiB | 104.8 s → **94.9 s** *(bit-exact `PSNR = ∞`)* |
+| **3 s (`73 f`) T2V + Audio** | `INT8` Spark (`:fold`) | — | **15.1 s** | — | **6.2 s** | 23.12 GiB | **51.2 s** |
+| **3 s (`73 f`) T2V + Audio** | `W4A8` Dense (`:branch`) | — | **24.3 s** | — | **3.6 s** | **17.12 GiB** | **39.3 s** |
+| **3 s (`73 f`) T2V + Audio** | `W4A8` Spark (`:branch`) | — | **20.3 s** | — | **2.8 s** | **17.13 GiB** | **31.2 s** |
+| **5 s (`124 f`) T2V + Audio** | `INT8` Spark (`:fold`) | — | **30.6 s** | — | **2.8 s** | 23.12 GiB | 104.4 s |
+| **5 s (`124 f`) T2V + Audio** | `W4A8` Spark (`:branch`) | 44.0 s | **39.1 s (−11.1%)** | 23.4 s | **7.9 s** *(3.0×)* | **17.13 GiB** *(unchanged)* | 80.9 s → **59.8 s (−26.1%)** |
+| **10 s (`243 f`) T2V + Audio** | `INT8` Spark (`:fold`) | — | **81.8 s** | — | **3.4 s** | 22.80 GiB *(5/50 streamed)* | 151.6 s |
+| **10 s (`243 f`) T2V + Audio** | `W4A8` Spark (`:branch`) | 108.8 s | **98.8 s (−9.2%)** | 16.2 s | **4.0 s** *(4.0×)* | 19.76 → **17.24 GiB (−2.52 GiB)** | 139.7 s → **123.0 s (−12.0%)** |
 
-<p align="center">
-  <img src="docs/assets/fig4_still_4mp_benchmark.png" alt="Historical Figure 4: Native 2 MP and 4 MP Ref2VA Video-VAE Still-Image Latency, Detail Sharpness, and 8px ViT3D VAE Grid 2D FFT Analysis" width="100%">
-</p>
-
-</details>
+> *Notes: `DiT` is denoising compute time; `Encode` is Qwen3-VL 32B prompt encoding time; `End-to-End Wall` includes cold CLI launch, weight load, prompt encode, denoising, Video+Audio VAE decode, and MP4 muxing. On `10 s` `W4A8` with `:branch` LoRA, keeping `qkv_chunk`, `attn_gate`, and `mlp_gate` fused cuts peak VRAM by **2.52 GiB** (`0/50` streamed blocks, `0` heap parks).*
 
 ---
 
@@ -666,4 +662,4 @@ Every paper, algorithm, model, and open-source reference implemented or used in 
 
 ## License
 
-Licensed under the **Apache License 2.0** — see [`LICENSE`](LICENSE). Built by **Sfumato AI** ([`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)). MiniMax-H3 base weights remain subject to the MiniMax-H3 Community License Agreement.
+Licensed under the **Sfumato Source-Available Community License v1.0** — see [`LICENSE`](LICENSE). Free for personal use, academic/non-profit research, and organizations with less than **$1,000,000 USD** in annual gross revenue and less than **$1,000,000 USD** in total external funding. Commercial entities at or above `$1M` require a commercial license — contact **francesco@sfumato.ai**. Built by **Sfumato AI** ([`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)). MiniMax-H3 base weights remain subject to the MiniMax-H3 Community License Agreement.

@@ -4,6 +4,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/perf.h"
 
 #include <algorithm>
 #include <atomic>
@@ -51,8 +52,6 @@ struct W4Job {
   int rows, cols;
 };
 
-// Pin only when the checkpoint fits within 60% of physical RAM (and leaves >= 2 GiB available), so 16-32 GB
-// consumer desktops never OOM-kill inside cudaHostRegister; H3_HOST_PIN_LIMIT_MB overrides the ceiling for testing.
 bool should_pin_host(std::size_t bytes) {
   if (const std::string env = os::env_var("H3_HOST_PIN_LIMIT_MB"); !env.empty()) {
     const long long mb = std::strtoll(env.c_str(), nullptr, 10);
@@ -61,28 +60,34 @@ bool should_pin_host(std::size_t bytes) {
   const std::size_t total = os::host_mem_total_bytes();
   const std::size_t available = os::host_mem_available_bytes();
   if (total == 0) return true;
-  const std::size_t cap = (total / 100) * 60;
-  if (bytes > cap) return false;
-  if (available > 0 && bytes + (std::size_t(2) << 30) > available) return false;
-  return true;
+  constexpr std::size_t k_reserve = std::size_t(40) << 30;
+  return total > bytes + k_reserve && (available == 0 || available > bytes + (std::size_t(8) << 30));
 }
 
 class Placer {
  public:
   Placer(std::vector<std::byte*> bases, const Safetensors* checkpoint = nullptr)
-      : bases_(std::move(bases)), ends_(bases_.size(), 0), checkpoint_(checkpoint) {}
+      : bases_(std::move(bases)), ends_(bases_.size(), 0), checkpoint_(checkpoint), copies_(bases_.size()) {}
 
   std::byte* operator()(int slot, const std::string& name, std::size_t bytes, Dtype dtype) {
     const std::size_t at = round_up(ends_[slot], align);
     ends_[slot] = at + bytes;
-    if (!bases_[slot]) return nullptr;
-    std::byte* to = bases_[slot] + at;
+    std::byte* to = bases_[slot] ? bases_[slot] + at : nullptr;
     if (checkpoint_) {
       const TensorView& tensor = checkpoint_->at(name);
       if (tensor.dtype != dtype || tensor.bytes != bytes)
         throw std::runtime_error(name + ": got " + dtype_name(tensor.dtype) + " (" + std::to_string(tensor.bytes) +
                                  " bytes), expected " + dtype_name(dtype) + " (" + std::to_string(bytes) + " bytes)");
-      jobs_.push_back({to, tensor.data, bytes});
+      if (to) {
+        jobs_.push_back({to, tensor.data, bytes});
+      } else {
+        auto& list = copies_[slot];
+        if (!list.empty() && list.back().host + list.back().bytes == tensor.data &&
+            list.back().offset + list.back().bytes == at)
+          list.back().bytes += bytes;
+        else
+          list.push_back({tensor.data, at, bytes});
+      }
     }
     return to;
   }
@@ -94,12 +99,14 @@ class Placer {
   const Safetensors* checkpoint() const { return checkpoint_; }
   std::size_t end(int slot) const { return ends_[slot]; }
   const std::vector<Job>& jobs() const { return jobs_; }
+  std::vector<std::vector<Copy>> take_copies() { return std::move(copies_); }
 
  private:
   std::vector<std::byte*> bases_;
   std::vector<std::size_t> ends_;
   const Safetensors* checkpoint_;
   std::vector<Job> jobs_;
+  std::vector<std::vector<Copy>> copies_;
 };
 
 const __nv_bfloat16* bf16s(Placer& at, int slot, const std::string& name, std::size_t count) {
@@ -217,8 +224,6 @@ Merger walk_merger(Placer& at, int slot, const std::string& p, int norm_width) {
           bf16s(at, slot, p + "norm.bias", norm_width)};
 }
 
-// INT8 uses 3 vision pieces (max V2 = 462 MiB <= 465 MiB INT8 LM layer). W4 splits vision into 5 balanced
-// pieces (241 / 231 / 231 / 204 / 229 MiB, all <= 262 MiB W4 LM layer) so vision never inflates Ring::slot_bytes.
 int vision_piece_for_block(int block, int v_pieces) {
   if (v_pieces == vision_pieces_w4) {
     if (block <= 7) return 0;
@@ -232,9 +237,9 @@ int vision_piece_for_block(int block, int v_pieces) {
 
 int vision_piece_for_deepstack(int tap, int v_pieces) {
   if (v_pieces == vision_pieces_w4) {
-    if (tap == 0) return 1;  // immediately after block 8 in piece 1
-    if (tap == 1) return 2;  // immediately after block 16 in piece 2
-    return 4;                // immediately after block 24 (end of piece 3), at start of piece 4
+    if (tap == 0) return 1;
+    if (tap == 1) return 2;
+    return 4;
   }
   return tap;
 }
@@ -266,7 +271,6 @@ Vision walk_vision(Placer& at, int v_pieces) {
   return v;
 }
 
-// Group-32 asymmetric uint4 [0..15] quantization with 2-ratio MSE clipping ({1.0, 0.92}).
 void pack_w4_rows(const W4Job& job, int row_begin, int row_end) {
   const int groups_per_row = job.cols / w4_group;
   constexpr float ratios[2] = {1.0f, 0.92f};
@@ -320,15 +324,15 @@ void pack_w4_rows(const W4Job& job, int row_begin, int row_end) {
 
 struct W4CacheHeader {
   char magic[8];
-  std::uint64_t version, total_bytes, ckpt_size, ckpt_mtime, pad[3];
+  std::uint64_t version, total_bytes, ckpt_bytes, ckpt_mtime, pad[3];
 };
 static_assert(sizeof(W4CacheHeader) == 64);
 
-fs::path w4_cache_path(const fs::path& ckpt_path, std::uint64_t& ckpt_size, std::uint64_t& ckpt_mtime) {
-  ckpt_size = ckpt_mtime = 0;
+fs::path w4_cache_path(const fs::path& ckpt_path, std::uint64_t& ckpt_bytes, std::uint64_t& ckpt_mtime) {
+  ckpt_bytes = ckpt_mtime = 0;
   std::error_code ec;
   if (ckpt_path.empty() || !fs::is_regular_file(ckpt_path, ec)) return {};
-  ckpt_size = fs::file_size(ckpt_path, ec);
+  ckpt_bytes = fs::file_size(ckpt_path, ec);
   if (ec) return {};
   const auto mt = fs::last_write_time(ckpt_path, ec);
   if (ec) return {};
@@ -336,10 +340,10 @@ fs::path w4_cache_path(const fs::path& ckpt_path, std::uint64_t& ckpt_size, std:
 
   const fs::path root = parse::default_cache_dir();
   if (root.empty()) return {};
-  return root / "text-w4a16" / (ckpt_path.stem().string() + "_w4g32_v4_" + std::to_string(ckpt_size) + ".bin");
+  return root / "text-w4a16" / (ckpt_path.stem().string() + "_w4g32_v4_" + std::to_string(ckpt_bytes) + ".bin");
 }
 
-bool try_load_w4_cache(const fs::path& path, std::byte* dst, std::size_t total, std::uint64_t ckpt_size,
+bool try_load_w4_cache(const fs::path& path, std::byte* dst, std::size_t total, std::uint64_t ckpt_bytes,
                        std::uint64_t ckpt_mtime) {
   std::error_code ec;
   if (path.empty() || !fs::is_regular_file(path, ec)) return false;
@@ -353,7 +357,7 @@ bool try_load_w4_cache(const fs::path& path, std::byte* dst, std::size_t total, 
   W4CacheHeader hdr{};
   std::memcpy(&hdr, mapped.data(), sizeof(hdr));
   if (std::memcmp(hdr.magic, k_w4_magic, 8) != 0 || hdr.version != k_w4_version ||
-      hdr.total_bytes != total || hdr.ckpt_size != ckpt_size || hdr.ckpt_mtime != ckpt_mtime)
+      hdr.total_bytes != total || hdr.ckpt_bytes != ckpt_bytes || hdr.ckpt_mtime != ckpt_mtime)
     return false;
 
   mapped.advise_sequential();
@@ -370,7 +374,7 @@ bool try_load_w4_cache(const fs::path& path, std::byte* dst, std::size_t total, 
           const std::size_t off = c * chunk;
           const std::size_t len = std::min(chunk, total - off);
           std::memcpy(dst + off, payload + off, len);
-          // Evict already-copied cache pages so 16 GB hosts do not accumulate 15 GB of page cache.
+
           mapped.advise_dontneed(sizeof(hdr) + off, len);
         }
       });
@@ -380,7 +384,7 @@ bool try_load_w4_cache(const fs::path& path, std::byte* dst, std::size_t total, 
   return true;
 }
 
-void try_save_w4_cache(const fs::path& path, const std::byte* src, std::size_t total, std::uint64_t ckpt_size,
+void try_save_w4_cache(const fs::path& path, const std::byte* src, std::size_t total, std::uint64_t ckpt_bytes,
                        std::uint64_t ckpt_mtime) {
   if (path.empty()) return;
   std::error_code ec;
@@ -395,7 +399,7 @@ void try_save_w4_cache(const fs::path& path, const std::byte* src, std::size_t t
     if (!out) return;
     W4CacheHeader hdr{};
     std::memcpy(hdr.magic, k_w4_magic, 8);
-    hdr.version = k_w4_version, hdr.total_bytes = total, hdr.ckpt_size = ckpt_size, hdr.ckpt_mtime = ckpt_mtime;
+    hdr.version = k_w4_version, hdr.total_bytes = total, hdr.ckpt_bytes = ckpt_bytes, hdr.ckpt_mtime = ckpt_mtime;
     auto write_all = [&](const void* buf, std::size_t len) {
       const auto* ptr = static_cast<const char*>(buf);
       while (len > 0) {
@@ -422,7 +426,7 @@ struct AllocatedHost {
 };
 
 template <class WalkLayer>
-AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&& walk_layer_fn) {
+AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&& walk_layer_fn, bool allow_pageable = true) {
   const int total_pieces = v_pieces + layers;
   Placer sizing(std::vector<std::byte*>(total_pieces, nullptr));
   walk_vision(sizing, v_pieces);
@@ -440,18 +444,25 @@ AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&&
 
   if (should_pin_host(out.total)) {
     try {
-      out.host.region = std::make_unique<Pinned>(out.total);
+      out.host.region = try_pin(out.total);
     } catch (const std::exception& ex) {
-      log("text_weights", std::format("pinned alloc failed ({}), falling back to pageable host RAM", ex.what()));
+      perf::state().note("text_weights_unpinned", allow_pageable ? "pinned_alloc_failed_pageable" : "pinned_alloc_failed_mmap");
+      log("[tela:perf]", std::format("event=text_weights_pin_fallback reason=pinned_alloc_failed impact={} err={}",
+                                     allow_pageable ? "pageable_bounce" : "mmap_stream", ex.what()));
     }
+  } else {
+    perf::state().note("text_weights_unpinned", allow_pageable ? "host_ram_budget_pageable" : "host_ram_budget_mmap");
+    log("[tela:perf]", std::format("event=text_weights_pin_fallback reason=host_ram_budget impact={}",
+                                   allow_pageable ? "pageable_bounce" : "mmap_stream"));
   }
-  if (!out.host.region) {
+  if (!out.host.region && allow_pageable) {
     out.host.pageable = std::make_unique<Pageable>(out.total);
     log("text_weights", std::format("host=pageable gb={:.2f} slot_mb={:.1f} (using pinned bounce staging)",
                                     double(out.total) / 1e9, double(out.host.pieces.slot_bytes) / 1048576.0));
   }
 
   std::byte* const base = out.host.data();
+  if (!base) return out;
   out.bases.resize(total_pieces);
   out.host.pieces.copies.resize(total_pieces);
   for (int p = 0; p < total_pieces; ++p) {
@@ -461,7 +472,7 @@ AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&&
   return out;
 }
 
-}  // namespace
+}
 
 Pageable::Pageable(std::size_t bytes) : size_(bytes) {
   if (bytes == 0) throw std::invalid_argument("Pageable: zero size");
@@ -498,8 +509,22 @@ Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2) 
 }
 
 Host load(const Safetensors& checkpoint) {
-  AllocatedHost alloc =
-      allocate_host(WeightPrecision::int8, vision_pieces, [](Placer& p, int slot) { walk_layer(p, slot, ""); });
+  AllocatedHost alloc = allocate_host(
+      WeightPrecision::int8, vision_pieces, [](Placer& p, int slot) { walk_layer(p, slot, ""); },
+       false);
+  if (!alloc.host.is_pinned()) {
+
+    Placer view(std::vector<std::byte*>(vision_pieces + layers, nullptr), &checkpoint);
+    walk_vision(view, vision_pieces);
+    for (int layer = 0; layer < layers; ++layer)
+      walk_layer(view, vision_pieces + layer, "model.layers." + std::to_string(layer) + ".");
+    alloc.host.pieces.copies = view.take_copies();
+    log("text_weights", std::format("host=mmap gb={:.2f} slot_mb={:.1f} pieces={}",
+                                    double(alloc.total) / 1e9, double(alloc.host.pieces.slot_bytes) / 1048576.0,
+                                    alloc.host.pieces.copies.size()));
+    return std::move(alloc.host);
+  }
+
   Placer loading(alloc.bases, &checkpoint);
   walk_vision(loading, vision_pieces);
   for (int layer = 0; layer < layers; ++layer)
@@ -512,9 +537,14 @@ Host load(const Safetensors& checkpoint) {
     threads.reserve(copy_threads);
     for (int t = 0; t < copy_threads; ++t)
       threads.emplace_back([&] {
-        for (std::size_t i; (i = next++) < jobs.size();) std::memcpy(jobs[i].to, jobs[i].from, jobs[i].bytes);
+        for (std::size_t i; (i = next++) < jobs.size();) {
+          std::memcpy(jobs[i].to, jobs[i].from, jobs[i].bytes);
+
+          checkpoint.advise_dontneed(jobs[i].from, jobs[i].bytes);
+        }
       });
   }
+  checkpoint.advise_dontneed();
   return std::move(alloc.host);
 }
 
@@ -523,9 +553,9 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
   AllocatedHost alloc =
       allocate_host(WeightPrecision::int4, vision_pieces_w4, [](Placer& p, int slot) { walk_layer_w4(p, slot, ""); });
 
-  std::uint64_t ckpt_size = 0, ckpt_mtime = 0;
-  const fs::path cache = w4_cache_path(checkpoint_path, ckpt_size, ckpt_mtime);
-  const bool hit = try_load_w4_cache(cache, alloc.host.data(), alloc.total, ckpt_size, ckpt_mtime);
+  std::uint64_t ckpt_bytes = 0, ckpt_mtime = 0;
+  const fs::path cache = w4_cache_path(checkpoint_path, ckpt_bytes, ckpt_mtime);
+  const bool hit = try_load_w4_cache(cache, alloc.host.data(), alloc.total, ckpt_bytes, ckpt_mtime);
   if (!hit) {
     Placer loading(alloc.bases, &checkpoint);
     std::vector<W4Job> w4_jobs;
@@ -553,7 +583,8 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
         });
       }
     }
-    try_save_w4_cache(cache, alloc.host.data(), alloc.total, ckpt_size, ckpt_mtime);
+    checkpoint.advise_dontneed();
+    try_save_w4_cache(cache, alloc.host.data(), alloc.total, ckpt_bytes, ckpt_mtime);
   }
 
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -564,4 +595,4 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
   return std::move(alloc.host);
 }
 
-}  // namespace h3::text_encoder
+}

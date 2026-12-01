@@ -1,6 +1,6 @@
-// Live terminal preview HUD: 3x24 latent-to-RGB projection, half-block ANSI / Kitty encoder, and telemetry.
 #pragma once
 
+#include "core/ring.h"
 #include "h3/engine.h"
 
 #include <array>
@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -18,7 +19,6 @@
 
 namespace h3::cli {
 
-// Ridge-fitted linear projection from normalized MiniMax-H3 24-ch keyframe latent (t_lat = 0) to RGB24 [0, 255].
 inline constexpr float kLatentToRgb[3][24] = {
     {-1.835213f, -3.177103f, +52.738117f, +19.085371f, +12.508756f, +15.373006f, +3.237653f, +4.915442f,
      +0.801089f, +27.720369f, -8.543862f, -5.024215f, +1.531772f, -1.665910f, -0.918495f, +0.659245f,
@@ -103,12 +103,22 @@ class PreviewHud {
   struct StepReady { PreviewHud* hud; int buf_idx, step, steps, num_frames, video_h, video_w; double step_ms, dit_ms; };
 
   void on_event(const h3_progress_event& ev);
+  void apply_common_locked(const h3_progress_event& ev);
+  void on_calibrate(const h3_progress_event& ev);
+  void on_stage_start(const h3_progress_event& ev, bool is_encode);
+  void on_step_x0(const h3_progress_event& ev);
+  void on_decode_done(const h3_progress_event& ev);
+  void on_done(const h3_progress_event& ev);
   void on_block_host(const BlockTick& tick);
   void on_step_ready_host(const StepReady& ready);
   void sync_stream();
   void clear_cal_line();
   void reset_grid_locked(int video_w, int video_h);
   void ensure_buffers(int video_h, int video_w, int num_frames = kMaxPreviewFrames);
+  float* pinned_ptr(int idx) const {
+    const auto& buf = pinned_z0_[std::size_t(idx)];
+    return buf ? reinterpret_cast<float*>(buf->data()) : nullptr;
+  }
   void refresh_vram();
   void start_worker();
   void stop_worker();
@@ -129,7 +139,7 @@ class PreviewHud {
   PreviewGrid grid_;
   std::chrono::steady_clock::time_point render_t0_{}, stage_t0_{}, last_anim_t_{};
 
-  float* pinned_z0_[2] = {nullptr, nullptr};
+  std::array<std::unique_ptr<Pinned>, 2> pinned_z0_;
   std::size_t pinned_floats_ = 0;
   int active_buf_ = 0, next_write_buf_ = 1, latent_h_ = 0, latent_w_ = 0, latent_frames_ = 0;
   bool has_latent_ = false, latent_dirty_ = false, has_decoded_rgb_ = false, kitty_enabled_ = false;
@@ -140,4 +150,4 @@ class PreviewHud {
   std::size_t anim_idx_ = 0;
 };
 
-}  // namespace h3::cli
+}

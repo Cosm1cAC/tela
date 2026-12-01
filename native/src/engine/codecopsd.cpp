@@ -1,4 +1,3 @@
-// Native C++ CodecOPSD (H.264 codec gazer + VLM mask mapping), training-free PCRG, and ref-mask resampling.
 #include "engine/codecopsd.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -40,20 +39,18 @@ constexpr double vlm_picture_scale = 0.25;
 struct KindConfig {
   const char* preset;
   int crf, gop;
-  double motion_px, residual, residual_short_side;  // 0 = none
+  double motion_px, residual, residual_short_side;
 };
 
 constexpr KindConfig video_cfg{"ultrafast", 33, 250, 5.0, 1.0, 0.0};
 constexpr KindConfig image_cfg{"superfast", 35, 1, 4.0, 1.5, 1024.0};
 
-// Covering input index range [lo, hi) for output cell `o` when mapping [0, in_len) -> [0, out_len).
 std::pair<int, int> cell_range(int o, int in_len, int out_len) {
   const int lo = (o * in_len) / out_len;
   const int hi = std::min(in_len, std::max(((o + 1) * in_len + out_len - 1) / out_len, lo + 1));
   return {lo, hi};
 }
 
-// Locate pinned FFmpeg 7.0.2 (matching imageio-ffmpeg==0.7.0 used in CodecOPSD training) for reproducible x264 MVs.
 std::string find_codec_ffmpeg(const fs::path& override_path) {
   auto usable = [](const fs::path& p) { return os::is_executable(p); };
   if (!override_path.empty()) {
@@ -98,7 +95,6 @@ fs::path make_temp_mp4() {
   return dir / ("h3_codecopsd_" + std::to_string(os::process_id()) + "_" + std::to_string(++counter) + ".mp4");
 }
 
-// Reflect-pad bottom/right to multiples of 32 without repeating the edge pixel (matching codec_gazer::to_rgb24).
 std::vector<std::uint8_t> reflect_pad_rgb(const std::uint8_t* rgb, int t, int h, int w, int hp, int wp) {
   auto reflect_idx = [](int i, int n) {
     if (n <= 1) return 0;
@@ -124,7 +120,7 @@ std::vector<std::uint8_t> reflect_pad_rgb(const std::uint8_t* rgb, int t, int h,
 void encode_h264(const std::uint8_t* rgb, int t, int h, int w, const KindConfig& cfg, const fs::path& mp4_path,
                  const fs::path& ffmpeg_override) {
   const std::string ffmpeg = find_codec_ffmpeg(ffmpeg_override);
-  // Pin x264 threads to one per two macroblock rows (matching codec_gazer/codec.py): x264 MV/skip choices depend on it.
+
   const std::string size_arg = std::to_string(w) + "x" + std::to_string(h);
   const std::string fps_arg = std::to_string(encode_fps), crf_arg = std::to_string(cfg.crf), gop_arg = std::to_string(cfg.gop);
   const std::string threads_arg = std::to_string(std::max(1, ((h + 15) / 16) / 2));
@@ -142,9 +138,9 @@ void encode_h264(const std::uint8_t* rgb, int t, int h, int w, const KindConfig&
 }
 
 struct Signals {
-  std::vector<std::int32_t> motion;  // [t * mb_h * mb_w]
-  std::vector<std::int32_t> res;     // [t * mb_h * mb_w]
-  std::vector<std::uint8_t> skip;    // [t * mb_h * mb_w]
+  std::vector<std::int32_t> motion;
+  std::vector<std::int32_t> res;
+  std::vector<std::uint8_t> skip;
 };
 
 #ifdef H3_HAVE_CODEC_GAZER
@@ -169,15 +165,9 @@ void check_av(int err, const char* what) {
   av_strerror(err, buf, sizeof(buf));
   throw std::runtime_error(std::string("codecopsd: ") + what + ": " + buf);
 }
-#endif
 
-Signals decode_signals(const fs::path& mp4_path, int t, int h, int w) {
-#ifndef H3_HAVE_CODEC_GAZER
-  (void)mp4_path; (void)t; (void)h; (void)w;
-  throw std::runtime_error("codecopsd: built without patched FFmpeg 5.1 codec_gazer static libraries");
-#else
+int open_h264_decoder(const fs::path& mp4_path, AvSession& av) {
   av_log_set_level(AV_LOG_QUIET);
-  AvSession av;
   const std::string mp4_utf8 = mp4_path.string();
   check_av(avformat_open_input(&av.fmt, mp4_utf8.c_str(), nullptr, nullptr), "avformat_open_input");
   check_av(avformat_find_stream_info(av.fmt, nullptr), "avformat_find_stream_info");
@@ -199,6 +189,70 @@ Signals decode_signals(const fs::path& mp4_path, int t, int h, int w) {
   av.pkt = av_packet_alloc();
   av.frame = av_frame_alloc();
   if (!av.pkt || !av.frame) throw std::runtime_error("codecopsd: av_packet_alloc/av_frame_alloc failed");
+  return stream_idx;
+}
+
+void extract_luma_residuals(const AVFrame* frame, int mb_h, int mb_w, std::int32_t* res_dst) {
+  const std::uint8_t* y_plane = frame->data[0];
+  const int stride = frame->linesize[0];
+  for (int my = 0; my < mb_h; ++my) {
+    for (int mx = 0; mx < mb_w; ++mx) {
+      int sum = 0;
+      for (int dy = 0; dy < mb_px; ++dy) {
+        const std::uint8_t* row = y_plane + std::size_t(my * mb_px + dy) * stride + mx * mb_px;
+        for (int dx = 0; dx < mb_px; ++dx) sum += std::abs(int(row[dx]) - 128);
+      }
+      res_dst[std::size_t(my) * mb_w + mx] = sum;
+    }
+  }
+}
+
+void extract_motion_vectors(const AVFrame* frame, int mb_h, int mb_w, int grid_h, int grid_w,
+                            std::vector<std::int16_t>& mv_grid, std::int32_t* motion_dst, std::uint8_t* skip_dst) {
+  std::fill(mv_grid.begin(), mv_grid.end(), std::int16_t(0));
+  if (const AVFrameSideData* sd = av_frame_get_side_data(frame, AV_FRAME_DATA_MOTION_VECTORS)) {
+    const int mv_count = int(sd->size / sizeof(AVMotionVector));
+    const auto* mvs = reinterpret_cast<const AVMotionVector*>(sd->data);
+    for (int i = 0; i < mv_count; ++i) {
+      const AVMotionVector& mv = mvs[i];
+      if (mv.flags & 1) {
+        const int mx = int(mv.dst_x) / mb_px, my = int(mv.dst_y) / mb_px;
+        if (mx >= 0 && mx < mb_w && my >= 0 && my < mb_h) skip_dst[std::size_t(my) * mb_w + mx] = 1;
+      }
+      if (mv.source > 0) continue;
+      const int hw4 = int(mv.w) / 8, hh4 = int(mv.h) / 8, cx = int(mv.dst_x) / 4, cy = int(mv.dst_y) / 4;
+      const auto dx = static_cast<std::int16_t>(mv.src_x - mv.dst_x);
+      const auto dy = static_cast<std::int16_t>(mv.src_y - mv.dst_y);
+      for (int ox = -hw4; ox < hw4; ++ox) {
+        const int gx = cx + ox;
+        if (gx < 0 || gx >= grid_w) continue;
+        for (int oy = -hh4; oy < hh4; ++oy) {
+          const int gy = cy + oy;
+          if (gy < 0 || gy >= grid_h) continue;
+          const std::size_t cell = (std::size_t(gy) * grid_w + gx) * 2;
+          mv_grid[cell] = dx, mv_grid[cell + 1] = dy;
+        }
+      }
+    }
+  }
+  for (int gy = 0; gy < grid_h; ++gy) {
+    for (int gx = 0; gx < grid_w; ++gx) {
+      const std::size_t cell = (std::size_t(gy) * grid_w + gx) * 2;
+      const int dx = mv_grid[cell], dy = mv_grid[cell + 1];
+      std::int32_t& dst = motion_dst[std::size_t(gy / 4) * mb_w + (gx / 4)];
+      dst = std::max(dst, dx * dx + dy * dy);
+    }
+  }
+}
+#endif
+
+Signals decode_signals(const fs::path& mp4_path, int t, int h, int w) {
+#ifndef H3_HAVE_CODEC_GAZER
+  (void)mp4_path; (void)t; (void)h; (void)w;
+  throw std::runtime_error("codecopsd: built without patched FFmpeg 5.1 codec_gazer static libraries");
+#else
+  AvSession av;
+  const int stream_idx = open_h264_decoder(mp4_path, av);
 
   const int mb_h = h / mb_px, mb_w = w / mb_px, grid_h = h / 4, grid_w = w / 4;
   const std::size_t total_mb = std::size_t(t) * mb_h * mb_w;
@@ -214,52 +268,9 @@ Signals decode_signals(const fs::path& mp4_path, int t, int h, int w) {
       check_av(ret, "avcodec_receive_frame");
       if (frame_idx < t) {
         const std::size_t f_off = std::size_t(frame_idx) * mb_h * mb_w;
-        const std::uint8_t* y_plane = av.frame->data[0];
-        const int stride = av.frame->linesize[0];
-        for (int my = 0; my < mb_h; ++my) {
-          for (int mx = 0; mx < mb_w; ++mx) {
-            int sum = 0;
-            for (int dy = 0; dy < mb_px; ++dy) {
-              const std::uint8_t* row = y_plane + std::size_t(my * mb_px + dy) * stride + mx * mb_px;
-              for (int dx = 0; dx < mb_px; ++dx) sum += std::abs(int(row[dx]) - 128);
-            }
-            out.res[f_off + std::size_t(my) * mb_w + mx] = sum;
-          }
-        }
-        std::fill(mv_grid.begin(), mv_grid.end(), std::int16_t(0));
-        if (const AVFrameSideData* sd = av_frame_get_side_data(av.frame, AV_FRAME_DATA_MOTION_VECTORS)) {
-          const int mv_count = int(sd->size / sizeof(AVMotionVector));
-          const auto* mvs = reinterpret_cast<const AVMotionVector*>(sd->data);
-          for (int i = 0; i < mv_count; ++i) {
-            const AVMotionVector& mv = mvs[i];
-            if (mv.flags & 1) {
-              const int mx = int(mv.dst_x) / mb_px, my = int(mv.dst_y) / mb_px;
-              if (mx >= 0 && mx < mb_w && my >= 0 && my < mb_h) out.skip[f_off + std::size_t(my) * mb_w + mx] = 1;
-            }
-            if (mv.source > 0) continue;
-            const int hw4 = int(mv.w) / 8, hh4 = int(mv.h) / 8, cx = int(mv.dst_x) / 4, cy = int(mv.dst_y) / 4;
-            const auto dx = static_cast<std::int16_t>(mv.src_x - mv.dst_x);
-            const auto dy = static_cast<std::int16_t>(mv.src_y - mv.dst_y);
-            for (int ox = -hw4; ox < hw4; ++ox) {
-              const int gx = cx + ox;
-              if (gx < 0 || gx >= grid_w) continue;
-              for (int oy = -hh4; oy < hh4; ++oy) {
-                const int gy = cy + oy;
-                if (gy < 0 || gy >= grid_h) continue;
-                const std::size_t cell = (std::size_t(gy) * grid_w + gx) * 2;
-                mv_grid[cell] = dx, mv_grid[cell + 1] = dy;
-              }
-            }
-          }
-        }
-        for (int gy = 0; gy < grid_h; ++gy) {
-          for (int gx = 0; gx < grid_w; ++gx) {
-            const std::size_t cell = (std::size_t(gy) * grid_w + gx) * 2;
-            const int dx = mv_grid[cell], dy = mv_grid[cell + 1];
-            std::int32_t& dst = out.motion[f_off + std::size_t(gy / 4) * mb_w + (gx / 4)];
-            dst = std::max(dst, dx * dx + dy * dy);
-          }
-        }
+        extract_luma_residuals(av.frame, mb_h, mb_w, out.res.data() + f_off);
+        extract_motion_vectors(av.frame, mb_h, mb_w, grid_h, grid_w, mv_grid,
+                               out.motion.data() + f_off, out.skip.data() + f_off);
       }
       ++frame_idx;
       av_frame_unref(av.frame);
@@ -295,7 +306,6 @@ std::vector<std::uint8_t> threshold_mask(const std::vector<float>& motion, const
   return keep;
 }
 
-// Tied-mean percentile rank in [0, 1] matching codec_gazer::_rank (0 when n <= 1 or constant).
 std::vector<float> percentile_rank(const std::vector<float>& values) {
   const std::size_t n = values.size();
   std::vector<float> out(n, 0.f);
@@ -318,7 +328,6 @@ std::vector<float> percentile_rank(const std::vector<float>& values) {
   return out;
 }
 
-// Pool 16x16 macroblock motion/residual signals onto the 32x32 token grid [t_tok, h_tok, w_tok].
 void pool_signals(const Signals& sig, const std::vector<int>& starts, int t, int h_tok, int w_tok,
                   std::vector<float>& motion_tok, std::vector<float>& res_tok) {
   const int t_tok = int(starts.size()), mb_h = h_tok * 2, mb_w = w_tok * 2;
@@ -361,9 +370,7 @@ void minmax_normalize(std::vector<float>& v) {
     std::fill(v.begin(), v.end(), 0.f);
 }
 
-}  // namespace
-
-// ---- CodecOPSD H.264 gazer & VLM mask mapping -----------------------------------------------------------------------
+}
 
 int Gaze::kept_count() const {
   return int(std::count_if(keep.begin(), keep.end(), [](std::uint8_t k) { return k != 0; }));
@@ -431,7 +438,7 @@ Gaze codec_gaze(const std::uint8_t* rgb, int t, int h, int w, std::optional<floa
   if (is_video && video_drop) {
     const std::size_t kept_floor = std::count_if(keep.begin(), keep.end(), [](std::uint8_t v) { return v != 0; });
     const double floor_drop = 1.0 - double(kept_floor) / double(n_tok);
-    // select="max" (CodecOPSD default): keep floor if threshold already drops at least target drop.
+
     if (floor_drop < double(*video_drop)) {
       const std::vector<float> r_rank = percentile_rank(res_tok), m_rank = percentile_rank(motion_tok);
       std::vector<float> score(n_tok);
@@ -518,8 +525,6 @@ std::vector<std::uint8_t> guide_vlm_keep(const Gaze& guide_gaze, int guide_frame
   }
   return out;
 }
-
-// ---- Training-Free PCRG (arXiv:2611.22717v3) 3-tier Keep / Cache-KV / Prune -----------------------------------------
 
 std::vector<float> pcrg_redundancy_scores(std::span<const float> latent, int t, int lh, int lw) {
   constexpr int C = 24;
@@ -614,8 +619,6 @@ PcrgAssignment pcrg_assign(std::span<const float> r_map, std::span<const float> 
   const std::vector<std::uint8_t> red = pcrg_block_rank(r_map, ph, pw, rho);
   const std::size_t n = std::size_t(ph) * pw;
 
-  // Geometric closing over active foreground KEEP tokens (lowest-30% redundancy): smooth cells with >= 2 active KEEP
-  // 8-neighbors are promoted from PRUNE to CACHE-KV to protect smooth interiors on any video.
   std::vector<float> r_sorted(r_map.begin(), r_map.end());
   std::sort(r_sorted.begin(), r_sorted.end());
   const float active_thresh = r_sorted[std::min(n - 1, (n * 30) / 100)];
@@ -645,8 +648,6 @@ PcrgAssignment pcrg_assign(std::span<const float> r_map, std::span<const float> 
   }
   return out;
 }
-
-// ---- Optional --ref-mask loading & resampling -----------------------------------------------------------------------
 
 std::vector<std::uint8_t> ref_mask_from_rgb(const std::uint8_t* rgb, int t, int h, int w, int target_t, int target_h,
                                             int target_w, int guide_frames) {
@@ -702,4 +703,4 @@ std::vector<std::uint8_t> load_ref_mask(const fs::path& path, int target_t, int 
   return ref_mask_from_rgb(clip.frames.data(), clip.count, clip.height, clip.width, target_t, target_h, target_w, guide_frames);
 }
 
-}  // namespace h3::engine
+}

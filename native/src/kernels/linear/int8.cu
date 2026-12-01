@@ -1,11 +1,10 @@
-// INT8 convrot rows: the row quantizer (rotation + per-row scale), the fused AdaLN + quantizer, the INT8 GEMM with its
-// dequantizing epilogue (plain and fused gated residual), and the weight codes' load-time round trip.
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/attn/common/ptx.cuh"
+#include "kernels/linear/blas.h"
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/linear.h"
 
-// Not alphabetical on purpose: the epilogue visitor header only compiles after the gemm headers.
 #include <cutlass/cutlass.h>
 #include <cutlass/gemm/device/gemm_universal_adapter.h>
 #include <cutlass/gemm/kernel/default_gemm_universal_with_visitor.h>
@@ -13,7 +12,6 @@
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
 #include <cutlass/epilogue/threadblock/fusion/visitors.hpp>
 
-#include <atomic>
 #include <stdexcept>
 #include <string>
 
@@ -21,19 +19,14 @@ namespace h3::linear {
 
 namespace {
 
-constexpr int group = 256;                  // ConvRot's rotation width: the checkpoint's, never 64
-constexpr int warps = 7;                    // one row per block; 7 divides 21 (hidden), 28 (attn) and 56 (ffn) groups
-constexpr int half_warps = warps * 2;       // 14 half-warps divide 28 (attn) and 56 (ffn) evenly for rotate_group16
-constexpr int max_passes = 8;               // up to 8 * 14 * 256 = 28,672 cols (text encoder down_proj = 25,600 = 100 groups)
-constexpr int max_norm_groups_per_warp = 8; // fused norm stages its row in shared memory: up to 14,336 wide
+constexpr int group = 256;
+constexpr int warps = 7;
+constexpr int half_warps = warps * 2;
+constexpr int max_passes = 8;
+constexpr int max_norm_groups_per_warp = 8;
 constexpr int smem_group_stride = 16 * 17;  // 272 floats per half-warp: gcd(17,32)=1 and 272%32=16 -> 0 bank conflicts across warp
 constexpr unsigned all_lanes = 0xffffffffu;
 
-// The regular Hadamard H = (H4 / 2)^⊗4 rotates each 256-wide group; symmetric and self-inverse. In base 4 an
-// element is e = d0 + 4 d1 + 16 d2 + 64 d3, and H4 = (all ones) - 2 (anti-identity), so one stage over a digit turns x
-// into S - 2 x[d ^ 3]. Both variants below run the exact stage order (d3, d2, d1, d0) and exact pair grouping (d2 over
-// bit 5 first; d3, d1, d0 over their low bit), so their outputs are bit-identical.
-//
 // rotate_group16 (half-warp = 1 group, 16 elems/lane, 2 zero-bank-conflict smem transposes) halves LSU traffic.
 __device__ void rotate_group16(float (&v)[16], float* sm, int t, unsigned half_mask) {
 #pragma unroll
@@ -43,13 +36,13 @@ __device__ void rotate_group16(float (&v)[16], float* sm, int t, unsigned half_m
   for (int r = 0; r < 16; ++r) v[r] = sm[r * 17 + t];
   __syncwarp(half_mask);
 #pragma unroll
-  for (int d2 = 0; d2 < 4; ++d2) {  // d3: bits 6 and 7
+  for (int d2 = 0; d2 < 4; ++d2) {
     const float a0 = v[d2], a1 = v[d2 + 4], a2 = v[d2 + 8], a3 = v[d2 + 12];
     const float s = (a0 + a1) + (a2 + a3);
     v[d2] = s - 2.f * a3, v[d2 + 4] = s - 2.f * a2, v[d2 + 8] = s - 2.f * a1, v[d2 + 12] = s - 2.f * a0;
   }
 #pragma unroll
-  for (int q = 0; q < 16; q += 4) {  // d2: bits 4 and 5, pairs over bit 5 first
+  for (int q = 0; q < 16; q += 4) {
     const float a0 = v[q], a1 = v[q + 1], a2 = v[q + 2], a3 = v[q + 3];
     const float s = (a0 + a2) + (a1 + a3);
     v[q] = s - 2.f * a3, v[q + 1] = s - 2.f * a2, v[q + 2] = s - 2.f * a1, v[q + 3] = s - 2.f * a0;
@@ -61,13 +54,13 @@ __device__ void rotate_group16(float (&v)[16], float* sm, int t, unsigned half_m
   for (int r = 0; r < 16; ++r) v[r] = sm[r * 17 + t];
   __syncwarp(half_mask);
 #pragma unroll
-  for (int d0 = 0; d0 < 4; ++d0) {  // d1: bits 2 and 3
+  for (int d0 = 0; d0 < 4; ++d0) {
     const float a0 = v[d0], a1 = v[d0 + 4], a2 = v[d0 + 8], a3 = v[d0 + 12];
     const float s = (a0 + a1) + (a2 + a3);
     v[d0] = s - 2.f * a3, v[d0 + 4] = s - 2.f * a2, v[d0 + 8] = s - 2.f * a1, v[d0 + 12] = s - 2.f * a0;
   }
 #pragma unroll
-  for (int q = 0; q < 16; q += 4) {  // d0: bits 0 and 1; four 1/2 factors of H4/2 applied once
+  for (int q = 0; q < 16; q += 4) {
     const float a0 = v[q], a1 = v[q + 1], a2 = v[q + 2], a3 = v[q + 3];
     const float s = (a0 + a1) + (a2 + a3);
     v[q] = (s - 2.f * a3) * 0.0625f, v[q + 1] = (s - 2.f * a2) * 0.0625f;
@@ -75,27 +68,25 @@ __device__ void rotate_group16(float (&v)[16], float* sm, int t, unsigned half_m
   }
 }
 
-// Warp-wide 8-elem/lane variant for quantize_norm_rows: at hidden=5376 (21 groups), 7 warps divide 21 evenly
-// (3 groups/warp) instead of leaving half of the second pass idle under 14 half-warps.
 __device__ void rotate_group8(float (&x)[8]) {
 #pragma unroll
-  for (int j = 0; j < 8; ++j) {  // d3: lane bits 3 and 4
+  for (int j = 0; j < 8; ++j) {
     const float t = x[j] + __shfl_xor_sync(all_lanes, x[j], 8), s = t + __shfl_xor_sync(all_lanes, t, 16);
     x[j] = s - 2.f * __shfl_xor_sync(all_lanes, x[j], 24);
   }
 #pragma unroll
-  for (int j = 0; j < 8; ++j) {  // d2: lane bits 1 and 2, pairs over bit 2 (element bit 5)
+  for (int j = 0; j < 8; ++j) {
     const float t = x[j] + __shfl_xor_sync(all_lanes, x[j], 4), s = t + __shfl_xor_sync(all_lanes, t, 2);
     x[j] = s - 2.f * __shfl_xor_sync(all_lanes, x[j], 6);
   }
 #pragma unroll
-  for (int j = 0; j < 4; ++j) {  // d1: register bit 2 and lane bit 0
+  for (int j = 0; j < 4; ++j) {
     const float p = x[j] + x[j + 4], s = p + __shfl_xor_sync(all_lanes, p, 1);
     const float other_low = __shfl_xor_sync(all_lanes, x[j + 4], 1), other_high = __shfl_xor_sync(all_lanes, x[j], 1);
     x[j] = s - 2.f * other_low, x[j + 4] = s - 2.f * other_high;
   }
 #pragma unroll
-  for (int q = 0; q < 8; q += 4) {  // d0: register bits 0 and 1
+  for (int q = 0; q < 8; q += 4) {
     const float s = (x[q] + x[q + 1]) + (x[q + 2] + x[q + 3]);
     const float a0 = x[q], a1 = x[q + 1], a2 = x[q + 2], a3 = x[q + 3];
     x[q] = (s - 2.f * a3) * 0.0625f, x[q + 1] = (s - 2.f * a2) * 0.0625f;
@@ -103,7 +94,6 @@ __device__ void rotate_group8(float (&x)[8]) {
   }
 }
 
-// Where a quantizer reads its values, 16 consecutive columns at a time: activations (plain or SwiGLU) or FP32 weights.
 struct Activations {
   Input input;
   const __nv_bfloat16* x;
@@ -127,7 +117,6 @@ struct Weights {
   }
 };
 
-// The counter-based noise of ComfyUI's stochastic rounding: element i of the tensor and the seed give one uniform value in [0, 1).
 __device__ float noise(std::uint64_t i, std::uint64_t seed) {
   const std::uint64_t key = i + seed;
   const std::uint32_t state = (std::uint32_t(key) ^ std::uint32_t(key >> 32)) * 747796405u + 2891336453u;
@@ -135,8 +124,6 @@ __device__ float noise(std::uint64_t i, std::uint64_t seed) {
   return float(((word >> 22u) ^ word) >> 8) * 0x1.0p-24f;
 }
 
-// One block per row; each half-warp owns groups hw, hw + 14, ... and keeps 16 consecutive rotated elements per lane
-// per pass in registers, writing one 16-byte uint4 store of INT8 codes per group.
 template <int Passes, class Load>
 __global__ void __launch_bounds__(warps * 32)
     quantize_rows(Load load, std::int8_t* codes, float* scale, int cols, bool is_stochastic, std::uint64_t seed) {
@@ -201,7 +188,6 @@ void quantize_to(Load load, std::int8_t* codes, float* scale, int rows, int cols
   launch_quantize_rows(div_up(n_groups, half_warps), load, codes, scale, rows, cols, is_stochastic, seed, stream);
 }
 
-// Weights back to FP32 values: code x row scale, rotated back.
 __global__ void __launch_bounds__(warps * 32) dequantize_rows(const std::int8_t* codes, const float* scale, float* out, int cols) {
   __shared__ float scratch[half_warps * smem_group_stride];
   const int row = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32, n_groups = cols / group;
@@ -223,8 +209,6 @@ __global__ void __launch_bounds__(warps * 32) dequantize_rows(const std::int8_t*
   }
 }
 
-// The block's AdaLN norm and the next linear's quantizer in one pass over the row: 7 warps x 3 groups/warp at
-// hidden=5376 (exact fit, low register count), matching gate -> modulate -> quantize(plain) bit for bit.
 struct NormArgs {
   const __nv_bfloat16* weight;
   float eps;
@@ -248,7 +232,7 @@ __device__ void load_floats8(const float* p, float (&v)[8]) {
 template <int Groups, bool HasResidual>
 __global__ void __launch_bounds__(warps * 32)
     quantize_norm_rows(NormArgs a, __nv_bfloat16* x, int begin, std::int8_t* codes, float* scale, int cols) {
-  extern __shared__ uint4 staged[];  // the row as BF16 vectors, vector 32 g + l = elements of group g, lane l
+  extern __shared__ uint4 staged[];
   __shared__ float warp_peak[warps], row_inverse;
   const int index = blockIdx.x, row = begin + index, warp = threadIdx.x / 32, lane = threadIdx.x % 32, n_groups = cols / group;
   int mod = 0;
@@ -343,8 +327,6 @@ void launch_quantize_norm(int groups_per_warp, const NormArgs& a, bool has_resid
   }
 }
 
-// CUTLASS EVT leaf visitor that gathers FP32 gate[mod(begin + m), n .. n + VecLength) per epilogue vector,
-// modeled on VisitorAuxLoad. Selected at runtime on large-L2 GPUs (>= 32 MiB) where the residual load stays in L2.
 template <class ThreadMap>
 struct VisitorGateGather {
   struct Arguments {
@@ -431,7 +413,7 @@ struct VisitorGateGather {
 struct GemmBase {
   using Output = cutlass::bfloat16_t;
   using Layout = cutlass::layout::RowMajor;
-  static constexpr int align = 16;  // int8 operands: 16 bytes per access
+  static constexpr int align = 16;
   static constexpr int align_out = 128 / cutlass::sizeof_bits<Output>::value;
   using Tile = cutlass::gemm::GemmShape<128, 256, 64>;
   using WarpTile = cutlass::gemm::GemmShape<64, 64, 64>;
@@ -473,28 +455,6 @@ struct GemmGate : GemmBase {
   using Adapter = AdapterFor<Epilogue, 8>;
 };
 
-// Cached per-device L2 cache size in bytes so runtime swizzle dispatch follows hardware facts without #ifs.
-std::size_t device_l2_bytes() {
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  static std::atomic<std::size_t> cache[32]{};
-  if (dev >= 0 && dev < 32) {
-    const std::size_t hit = cache[dev].load(std::memory_order_relaxed);
-    if (hit != 0) return hit;
-  }
-  int l2 = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev));
-  const std::size_t bytes = l2 > 0 ? std::size_t(l2) : 0;
-  if (dev >= 0 && dev < 32) cache[dev].store(bytes, std::memory_order_relaxed);
-  return bytes;
-}
-
-// Single-GEMM fused FC1 + SwiGLU: each 128x256x64 CTA pairs 128 gate columns (W[0..H)) with the matching 128 up
-// columns (W[H..2H)) using unmodified CUTLASS MmaMultistage. Because PitchLinearWarpRakedThreadMap assigns warps 0..3
-// exclusively to cols [0..127] and warps 4..7 exclusively to cols [128..255], a single init pointer shift on B feeds both
-// halves with zero mainloop overhead and no weight reordering. After the mainloop, all 8 warps dequantize gate and up in
-// parallel via four FP32 micro-passes over two [32, 132] float tiles reusing mainloop shared memory, computing silu(gate) * up
-// write coalesced 128-bit stores to y[M, H], halving DRAM traffic before FC2's quantizer.
 struct DualSwiGLU {
   using Tile = cutlass::gemm::GemmShape<128, 256, 64>;
   using WarpTile = cutlass::gemm::GemmShape<64, 64, 64>;
@@ -579,8 +539,6 @@ dual_swiglu_kernel(int m, int h, int k,
     }
   }
 
-  // Four FP32 micro-passes (32 rows/pass: 16 from wm=0, 16 from wm=1) keep gate and up in exact FP32 inside
-  // 34 KiB of mainloop shared memory, avoiding intermediate BF16 rounding before silu(gate) * up.
   const std::int32_t* acc = reinterpret_cast<const std::int32_t*>(accum.data());
   const int row_in_step = tid >> 4, col_vec = (tid & 15) * 8;
 #pragma unroll
@@ -635,7 +593,7 @@ void run_gemm(const typename Adapter::Arguments& args, cudaStream_t stream, cons
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace
+}
 
 namespace int8 {
 
@@ -694,8 +652,7 @@ void launch_multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (x.rows == 0) return;
-  // Smaller-L2 GPUs (< 32 MiB, e.g. 3090 6 MiB) prefer Swizzle<4> on tall/large-M projections to avoid L2 thrash,
-  // while large-L2 GPUs (>= 32 MiB, e.g. 4090 72 MiB) saturate L2 reuse with Swizzle<8>. Numerically bit-identical.
+  // GPUs with < 32 MiB L2 use Swizzle<4> for tall M >= 8192 to avoid L2 thrash; bit-identical to Swizzle<8>.
   if (device_l2_bytes() < (32ull << 20) && x.rows >= 8192) launch_multiply<4>(x, w, y, stream);
   else launch_multiply<8>(x, w, y, stream);
 }
@@ -731,13 +688,7 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   if (x.rows == 0) return;
   const int m = x.rows, h = w.rows / 2, k = w.cols;
   constexpr std::size_t smem_bytes = sizeof(DualSwiGLU::SharedStorage);
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  static std::atomic<std::uint64_t> configured_mask{0};
-  if (dev < 0 || dev >= 64 || ((configured_mask.load(std::memory_order_relaxed) >> dev) & 1ull) == 0) {
-    CUDA_CHECK(cudaFuncSetAttribute(dual_swiglu_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_bytes)));
-    if (dev >= 0 && dev < 64) configured_mask.fetch_or(1ull << dev, std::memory_order_relaxed);
-  }
+  h3::attn::ptx::configure_smem<dual_swiglu_kernel>(int(smem_bytes));
   DualSwiGLU::Swizzle swizzle;
   const cutlass::gemm::GemmCoord grid_shape = swizzle.get_tiled_shape({m, h, k}, {128, 128, 64}, 1);
   const dim3 grid = swizzle.get_grid_shape(grid_shape);
@@ -758,6 +709,6 @@ void dequantize_weight(const Weight& w, float* out, cudaStream_t stream) {
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace int8
+}
 
-}  // namespace h3::linear
+}

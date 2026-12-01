@@ -1,13 +1,10 @@
-// Spark's exact stage: sparse video query tiles walk their routed key tiles + unrouted summaries (4 warps/tile), while
-// dense/sink query tiles (>= sink_first) share K/V across 8-warp (128-row) CTAs. Uses full-rate f16.e4m3 MMA (660 TFLOPS,
-// two-level fp16->fp32 accum, S=256) on FP8-capable GPUs (cc >= 8.9) and u8x8 INT8 MMA elsewhere, with Stage-2 online
-// softmax-aware PV-skip on both paths.
 #include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/spark/buffers.h"
 #include "kernels/attn/spark/layout.cuh"
 
 #include "core/check.h"
 #include "core/math.h"
+#include "core/os.h"
 
 #include <cuda_fp16.h>
 
@@ -17,10 +14,10 @@
 namespace h3::attn::spark {
 namespace {
 
-constexpr int warps = tile / 16, threads = warps * 32;  // sparse CTA: 1 query tile (64 rows)
-constexpr int out_tiles = head_dim / 8;                 // n8 tiles of an output row
-constexpr int pv_chunks = tile / 32;                    // 8-bit k-chunks of O += P V
-constexpr int tile_bytes = tile * head_dim;             // a K tile (64 rows of 128 B) and a V^T tile (128 rows of 64 B)
+constexpr int warps = tile / 16, threads = warps * 32;
+constexpr int out_tiles = head_dim / 8;
+constexpr int pv_chunks = tile / 32;
+constexpr int tile_bytes = tile * head_dim;
 constexpr int fp8_flush_tiles = 4;
 
 struct ExactParams {
@@ -40,13 +37,11 @@ struct ExactParams {
   const std::int32_t* order;
   __nv_bfloat16* out;
   int video_tokens, queries, rows, heads, tiles, padded, sink_first;
-  float pv_tau;  // log2 threshold for Stage-2 PV-skip (e.g. -11.f; -1e30f disables)
+  float pv_tau;
 };
 
 namespace ptx = h3::attn::ptx;
 
-// In-place INT8 [-127, 127] -> E4M3 [-fp8_v_max, fp8_v_max] conversion of Spark's contiguous V^T and summary_v buffers
-// on sm_89 (vectorized 16B loads/stores, ~0.4 ms at 3s). Epilogue multiplies v_scale by 127 / fp8_v_max to restore exact scale.
 __global__ void __launch_bounds__(256) convert_v_to_e4m3(std::int8_t* __restrict__ data, std::size_t n_uint4) {
   const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
   uint4* ptr = reinterpret_cast<uint4*>(data);
@@ -154,8 +149,7 @@ __device__ __forceinline__ void tile_softmax_pv(float (&p)[score_tiles][4], floa
       has[1] |= __shfl_xor_sync(0xffffffffu, int(has[1]), off);
     }
   }
-  // SpargeAttn Stage-2 online softmax-aware PV-skip: if every live row in the warp has bmax <= m_r + pv_tau,
-  // all weights in this KV tile are <= 2^pv_tau of the running max, so skip exp2 + P-pack + P·V MMA completely.
+
   const bool need0 = (!is_guarded || has[0]) && (bmax[0] > m_r[0] + pv_tau);
   const bool need1 = (!is_guarded || has[1]) && (bmax[1] > m_r[1] + pv_tau);
   if (!__any_sync(0xffffffffu, need0 || need1)) return;
@@ -222,7 +216,6 @@ __device__ __forceinline__ void tile_softmax_pv(float (&p)[score_tiles][4], floa
     return;
   }
 
-  // INT8 u8 x s8 path (sm_86 + fallback): bmax already >= m_r - 20.f from init.
   if constexpr (is_guarded) {
     if (!has[0]) bmax[0] = c_r[0];
     if (!has[1]) bmax[1] = c_r[1];
@@ -353,8 +346,15 @@ __device__ __forceinline__ void store_epilogue(const ExactParams& pm, int h, int
   }
 }
 
-// 12-warp (192-row) CTA for Spark's dense/sink query tiles (q_block >= sink_first): every sink tile attends to all
-// key tiles 0..tiles-1 with no summaries, sharing each K/V tile across 192 query rows.
+template <bool use_fp8>
+__device__ __forceinline__ void zero_accum(float (&o_acc)[out_tiles][4], uint32_t (&o16)[out_tiles][2]) {
+#pragma unroll
+  for (int nt = 0; nt < out_tiles; ++nt) {
+    o_acc[nt][0] = 0.f, o_acc[nt][1] = 0.f, o_acc[nt][2] = 0.f, o_acc[nt][3] = 0.f;
+    if constexpr (use_fp8) o16[nt][0] = 0u, o16[nt][1] = 0u;
+  }
+}
+
 template <bool use_fp8, int d_warps>
 __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_kernel(const ExactParams pm) {
   constexpr int d_threads = d_warps * 32;
@@ -373,8 +373,8 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_kernel(const Exac
 
   extern __shared__ __align__(128) unsigned char smem[];
   const uint32_t base = ptx::to_smem(smem);
-  constexpr int stage_kv = 2 * tile_bytes;   // 16384 B (power of 2)
-  constexpr int ss_off = 2 * stage_kv;       // 32768 B
+  constexpr int stage_kv = 2 * tile_bytes;
+  constexpr int ss_off = 2 * stage_kv;
 
   if (int(threadIdx.x) < d_warps * 16) {
     const int r = min(pm.sink_first * tile + int(blockIdx.x) * (d_warps * 16) + int(threadIdx.x), pm.rows - 1);
@@ -390,11 +390,7 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_kernel(const Exac
   float o_acc[out_tiles][4];
   uint32_t o16[out_tiles][2];
   int acc_n = 0;
-#pragma unroll
-  for (int nt = 0; nt < out_tiles; ++nt) {
-    o_acc[nt][0] = 0.f, o_acc[nt][1] = 0.f, o_acc[nt][2] = 0.f, o_acc[nt][3] = 0.f;
-    if constexpr (use_fp8) o16[nt][0] = 0u, o16[nt][1] = 0u;
-  }
+  zero_accum<use_fp8>(o_acc, o16);
   float m_r[2] = {neg, neg}, l_r[2] = {0.f, 0.f}, c_r[2] = {neg, neg};
 
   auto stage_tile = [&](int kb, int buf) {
@@ -440,9 +436,7 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_kernel(const Exac
   store_epilogue<use_fp8>(pm, int(blockIdx.y), q_row0, lane, l_r, o_acc);
 }
 
-// Sparse video query tiles (q_block < sink_first): uniform routed tile count per CTA + unrouted summaries.
-// 2 CTAs/SM = 8 warps/SM (255 regs/thread, 0 spills on sm_86/sm_89) with 2-level K_ACC=4 FP16->FP32
-// accumulation on sm_89 (f16.e4m3.e4m3.f16, 660 TFLOPS) and Stage-2 online-softmax PV-skip on both archs.
+// 4-warp CTA x 2 CTAs/SM = 8 warps/SM (255 regs/thread, 0 spills on sm_86/sm_89) with 4-tile FP16->FP32 accum flush.
 template <bool use_fp8, int min_blocks>
 __global__ void __launch_bounds__(threads, min_blocks) exact_sparse_kernel(const ExactParams pm) {
   const int tid = threadIdx.x, lane = tid & 31;
@@ -471,11 +465,7 @@ __global__ void __launch_bounds__(threads, min_blocks) exact_sparse_kernel(const
   float o_acc[out_tiles][4];
   uint32_t o16[out_tiles][2];
   int acc_n = 0;
-#pragma unroll
-  for (int nt = 0; nt < out_tiles; ++nt) {
-    o_acc[nt][0] = 0.f, o_acc[nt][1] = 0.f, o_acc[nt][2] = 0.f, o_acc[nt][3] = 0.f;
-    if constexpr (use_fp8) o16[nt][0] = 0u, o16[nt][1] = 0u;
-  }
+  zero_accum<use_fp8>(o_acc, o16);
   float m_r[2] = {neg, neg}, l_r[2] = {0.f, 0.f}, c_r[2] = {neg, neg};
 
   const uint32_t k_off = ptx::swizzle_xor8(tid >> 3, tid & 7, k_row);
@@ -560,18 +550,18 @@ template <bool use_fp8>
 void launch_exact(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_already_fp8, cudaStream_t stream) {
   if constexpr (use_fp8) {
     if (!v_already_fp8) {
-    const std::size_t v_u4 = std::size_t(dims.heads) * dims.tiles * tile_bytes / 16;
-    const std::size_t sv_u4 = std::size_t(dims.heads) * (dims.padded / tile) * tile_bytes / 16;
-    const int grid_v = int(std::min<std::size_t>((v_u4 + 255) / 256, 65535));
-    const int grid_sv = int(std::min<std::size_t>((sv_u4 + 255) / 256, 65535));
-    if (v_u4 > 0) {
-      convert_v_to_e4m3<<<grid_v, 256, 0, stream>>>(b.v_t, v_u4);
-      CUDA_CHECK(cudaGetLastError());
-    }
-    if (sv_u4 > 0) {
-      convert_v_to_e4m3<<<grid_sv, 256, 0, stream>>>(b.summary_v, sv_u4);
-      CUDA_CHECK(cudaGetLastError());
-    }
+      const std::size_t v_u4 = std::size_t(dims.heads) * dims.tiles * tile_bytes / 16;
+      const std::size_t sv_u4 = std::size_t(dims.heads) * (dims.padded / tile) * tile_bytes / 16;
+      const int grid_v = int(std::min<std::size_t>((v_u4 + 255) / 256, 65535));
+      const int grid_sv = int(std::min<std::size_t>((sv_u4 + 255) / 256, 65535));
+      if (v_u4 > 0) {
+        convert_v_to_e4m3<<<grid_v, 256, 0, stream>>>(b.v_t, v_u4);
+        CUDA_CHECK(cudaGetLastError());
+      }
+      if (sv_u4 > 0) {
+        convert_v_to_e4m3<<<grid_sv, 256, 0, stream>>>(b.summary_v, sv_u4);
+        CUDA_CHECK(cudaGetLastError());
+      }
     }
   }
   const int dense_rows = dims.rows - dims.sink_first * tile;
@@ -587,12 +577,11 @@ void launch_exact(const Dims& dims, const Buffers& b, const ExactParams& pm, boo
   }
 }
 
-}  // namespace
+}
 
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
                __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8) {
-  float pv_tau = -11.0f;
-  if (const char* env = std::getenv("H3_ATTN_PV_TAU")) pv_tau = std::strtof(env, nullptr);
+  static const float pv_tau = env::floating_or("H3_ATTN_PV_TAU", -11.0f);
   const bool use_fp8 = (path == Path::mma_fp8) && ptx::device_has_fp8();
   const ExactParams pm{b.q, b.q_scale, b.k, b.k_scale, b.v_t, b.v_scale, b.keys, b.key_count,
                        b.summary_k, b.summary_scale, b.summary_v, b.unrouted, query_permutation, order,
@@ -607,9 +596,9 @@ void run_exact(const Dims& dims, const std::int32_t* query_permutation, const st
 
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
                __nv_bfloat16* out, cudaStream_t stream) {
-  Path path = ptx::device_has_fp8() ? Path::mma_fp8 : Path::mma_int8;
-  if (const char* env = std::getenv("H3_SPARK_FP8")) path = std::atoi(env) != 0 ? Path::mma_fp8 : Path::mma_int8;
+  static const std::optional<bool> env_fp8 = env::flag("H3_SPARK_FP8");
+  const Path path = env_fp8.value_or(ptx::device_has_fp8()) ? Path::mma_fp8 : Path::mma_int8;
   run_exact(dims, query_permutation, order, b, out, path, stream, false);
 }
 
-}  // namespace h3::attn::spark
+}

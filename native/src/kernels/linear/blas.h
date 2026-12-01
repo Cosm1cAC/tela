@@ -1,4 +1,3 @@
-// Shared cuBLASLt handle, RAII descriptors, and dense row-major GEMM: y [m, n] = x [m, k] * w^T [k, n] (+ bias) (+ beta * y).
 #pragma once
 
 #include <cublasLt.h>
@@ -11,14 +10,13 @@ namespace h3::linear {
 
 void check_blas(cublasStatus_t status, const char* what);
 cublasLtHandle_t blas_handle();
+std::size_t device_l2_bytes(int dev = -1);
 
-// Row-major dense GEMM (optionally strided-batched, with optional bias epilogue and beta accumulation).
-// Zero ldx/ldy default to k/n; zero min_align skips the alignment preference attribute.
 struct DenseGemm {
-  const void* w = nullptr;        // [n, k] row-major (shared across batches)
-  const void* x = nullptr;        // [m, k] row-major (or strided by ldx, stride_x)
-  void* y = nullptr;              // [m, n] row-major (or strided by ldy, stride_y)
-  const void* bias = nullptr;     // [n] in cd_type (null = no bias)
+  const void* w = nullptr;
+  const void* x = nullptr;
+  void* y = nullptr;
+  const void* bias = nullptr;
   int m = 0, n = 0, k = 0;
   cudaDataType ab_type = CUDA_R_32F;
   cudaDataType cd_type = CUDA_R_32F;
@@ -26,12 +24,20 @@ struct DenseGemm {
   std::int64_t ldx = 0, stride_x = 0;
   std::int64_t ldy = 0, stride_y = 0;
   int batches = 1;
+  float alpha = 1.f;
   float beta = 0.f;
   std::uint32_t min_align = 0;
   void* workspace = nullptr;
   std::size_t workspace_bytes = 0;
+  std::int64_t ldw = 0;
+  bool trans_w = true;
+  bool trans_x = false;
 };
 
+bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream);
 void dense_gemm(const DenseGemm& g, cudaStream_t stream);
+void sgemm_rm(bool trans_a, bool trans_b, int m, int n, int k, float alpha, const float* a, int lda, const float* b,
+              int ldb, float beta, float* c, int ldc, bool use_tf32, void* ws, std::size_t ws_bytes,
+              cudaStream_t stream);
 
-}  // namespace h3::linear
+}

@@ -1,10 +1,11 @@
-// Cross-platform OS primitives (Linux + Windows): mmap, 2 MiB hugepage RAM, host RAM queries, TTY, subprocess, paths.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -38,7 +39,6 @@ class MappedFile {
 #endif
 };
 
-// Direct argv child process without a shell, with optional stdin/stdout pipes.
 class Process {
  public:
   Process(const std::vector<std::string>& args, bool pipe_stdin, bool pipe_stdout, bool merge_stderr = false);
@@ -63,7 +63,6 @@ class Process {
 #endif
 };
 
-// 2 MiB-aligned anonymous host RAM (MADV_HUGEPAGE on Linux, VirtualAlloc on Windows).
 void* alloc_hugepage(std::size_t bytes);
 void free_hugepage(void* ptr, std::size_t bytes) noexcept;
 
@@ -82,7 +81,31 @@ bool is_executable(const std::filesystem::path& path) noexcept;
 std::FILE* popen_cmd(const char* cmd, const char* mode) noexcept;
 int pclose_cmd(std::FILE* pipe) noexcept;
 
-// Direct argv subprocess without a shell, piping `stdin_data` to child stdin and returning its exit code (-1 on signal).
 int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin_data, std::size_t stdin_bytes);
 
-}  // namespace h3::os
+}
+
+namespace h3::env {
+
+inline std::string str(const char* name) { return os::env_var(name); }
+
+inline std::optional<int> integer(const char* name) {
+  const std::string v = os::env_var(name);
+  return v.empty() ? std::nullopt : std::optional<int>(std::atoi(v.c_str()));
+}
+
+inline std::optional<float> floating(const char* name) {
+  const std::string v = os::env_var(name);
+  return v.empty() ? std::nullopt : std::optional<float>(std::strtof(v.c_str(), nullptr));
+}
+
+inline int integer_or(const char* name, int fallback) { return integer(name).value_or(fallback); }
+inline float floating_or(const char* name, float fallback) { return floating(name).value_or(fallback); }
+
+inline std::optional<bool> flag(const char* name) {
+  const std::string v = os::env_var(name);
+  if (v.empty()) return std::nullopt;
+  return std::atoi(v.c_str()) != 0;
+}
+
+}
