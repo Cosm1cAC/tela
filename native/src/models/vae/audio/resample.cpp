@@ -1,4 +1,4 @@
-// The clip's sound at the model's rate, and the two crops of it the render encodes.
+// Resamples clip audio to 32 kHz (Kaiser-windowed FIR) and computes the reference crop.
 #include "models/vae/audio/audio_vae.h"
 #include "core/math.h"
 

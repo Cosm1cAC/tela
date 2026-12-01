@@ -37,7 +37,7 @@ struct Options {
   int device = 0;
   bool is_cache = true;              // exact input encode cache + text-encoder sheet prefix KV cache (encode_cache=off forces fresh encode)
   bool is_vae_encode_int8 = true;    // ConvRot INT8 video VAE encoder for levels 0-1 (default true; quant=vae-enc=fp16 for FP16)
-  bool is_vae_decode_int4 = true;    // W4A4 + quantized-attn video VAE decoder (default true; quant=vae-dec=int8|fp16 to override)
+  bool is_vae_decode_int4 = true;    // W4A4 + quantized-attn video VAE decoder (default true; quant=vae-dec=int8 to override)
   bool is_text_int4 = false;         // Qwen3-VL 32B 4-bit weight streaming (default false = int8; quant=text=int4 enables W4)
   bool is_preload_codecs = false;    // open text/video/audio codecs eagerly at h3_open (used by `h3 serve` for 0s cold start)
   std::size_t vram_budget = 0;       // 0 = auto (free VRAM minus OS headroom); explicit bytes via vram_budget=8gb|12gb|16gb
@@ -52,7 +52,7 @@ struct Options {
   int steps = 0;                     // 0 = sampler default (4 for piflow, 6-knot default otherwise); >0 builds shifted schedule
   std::filesystem::path dwd_adapter; // optional pi-H3 DWD adapter safetensors path
   bool has_explicit_audio_mode = false;  // true if caller explicitly passed audio=...
-  gpu::Overrides overrides;          // quant=, weights=, dense=, sparse=, residency=; unset fields come from gpu::pick
+  gpu::Overrides overrides;          // quant=, weights=, linear=, dense=, sparse=, residency=; unset fields come from gpu::pick
   plan::Settings attention;
   PackSettings pack;
   CodecOpsdSettings codec_opsd;

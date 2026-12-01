@@ -37,13 +37,11 @@ struct PackedWindow {
   std::vector<float> cond_video;
   std::vector<float> cond_audio;
   std::vector<__nv_bfloat16> text;  // optional per-window prompt states (empty = use base_request.text)
-  int video_t = 0;
-  int audio_t = 0;
 };
 
 struct WindowPackContext {
   model::Request base_request;        // global x0, noise, clean, mask, step_noise, sigmas, text
-  std::vector<PackedWindow> windows;  // one per Window in WindowPlan (identical layout row count)
+  std::vector<PackedWindow> windows;  // one per Window in WindowPlan
 };
 
 // Snap a requested frame count to a valid MiniMax-H3 latent token count W = 5j + 2 (minimum W = 12 => 39 frames).

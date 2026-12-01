@@ -5,7 +5,7 @@
 #include "core/arena.h"
 #include "core/bump.h"
 #include "core/check.h"
-#include "core/log.h"
+#include "core/parse.h"
 #include "core/safetensors.h"
 #include "models/text/config.h"
 #include "models/text/layer.h"
@@ -15,10 +15,8 @@
 #include "models/text/weights.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cstdlib>
 #include <cstring>
-#include <format>
 #include <stdexcept>
 #include <string>
 
@@ -54,25 +52,9 @@ constexpr std::size_t k_auto_tight_total_vram = std::size_t(13) << 30;
 constexpr std::size_t k_w4_layer_slot_bytes = 274600000ULL;
 constexpr std::size_t k_i8_layer_slot_bytes = 487920000ULL;
 
-std::size_t parse_byte_env(const char* name) {
-  const char* env = std::getenv(name);
-  if (!env || !*env) return 0;
-  std::string s(env);
-  for (char& ch : s) ch = char(std::tolower(static_cast<unsigned char>(ch)));
-  char* end = nullptr;
-  const double val = std::strtod(s.c_str(), &end);
-  if (end == s.c_str() || val <= 0.0) return 0;
-  while (*end == ' ') ++end;
-  if (std::strcmp(end, "gb") == 0 || std::strcmp(end, "gib") == 0 || std::strcmp(end, "g") == 0)
-    return std::size_t(val * double(std::size_t(1) << 30));
-  if (std::strcmp(end, "mb") == 0 || std::strcmp(end, "mib") == 0 || std::strcmp(end, "m") == 0)
-    return std::size_t(val * double(std::size_t(1) << 20));
-  return std::size_t(val);
-}
-
 std::size_t effective_budget(std::size_t explicit_budget) {
   if (explicit_budget > 0) return explicit_budget;
-  return parse_byte_env("H3_VRAM_BUDGET");
+  return parse::parse_byte_env("H3_VRAM_BUDGET");
 }
 
 struct PassPlan {
@@ -237,11 +219,7 @@ std::size_t index_bytes(const Stack& s) {
 
 // Carve non-overlapping attention, MLP gate_up, and MLP down scratch inside one shared lm_work region.
 // All three sub-phases are strictly sequential inside every layer, so qkv/attn never overlap gate_up/w_unpack(250 MiB).
-struct LmWorkSizes {
-  std::size_t attn = 0, gate = 0, down = 0, total = 0;
-};
-
-LmWorkSizes measure_lm_work(WeightPrecision precision, int rows, int attn_chunk, int mlp_chunk_rows) {
+std::size_t measure_lm_work(WeightPrecision precision, int rows, int attn_chunk, int mlp_chunk_rows) {
   const bool w4 = precision == WeightPrecision::int4;
   Bump ba = Bump::measure();
   ba.alloc<__nv_bfloat16>(std::size_t(rows) * qkv_rows);
@@ -263,8 +241,7 @@ LmWorkSizes measure_lm_work(WeightPrecision precision, int rows, int attn_chunk,
   bd.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::swiglu, mlp_chunk_rows, ffn));
 
   const std::size_t out_bf16 = std::size_t(rows) * row_bytes;
-  const std::size_t total = std::max({ba.bytes(), bg.bytes(), bd.bytes(), out_bf16});
-  return {ba.bytes(), bg.bytes(), bd.bytes(), total};
+  return std::max({ba.bytes(), bg.bytes(), bd.bytes(), out_bf16});
 }
 
 // Device memory of one pass, placed by lifetime in a local arena:
@@ -293,7 +270,7 @@ Layout lay_out(const Host& host, const Stack& s, int cached_rows, const PassPlan
   l.slots[Layout::ds2] = Slot{std::size_t(vrows) * row_bytes, 0, plan.offload_ds12 ? 0 : 2};
   l.slots[Layout::embeds] = Slot{s.embeds.size() * sizeof(__nv_bfloat16), 1, 1};
   l.slots[Layout::h] = Slot{std::size_t(s.rows) * hidden * sizeof(float), 1, 2};
-  l.slots[Layout::lm_work] = lm(measure_lm_work(host.precision, s.rows, plan.attn_chunk, plan.mlp_chunk_rows).total);
+  l.slots[Layout::lm_work] = lm(measure_lm_work(host.precision, s.rows, plan.attn_chunk, plan.mlp_chunk_rows));
   const std::size_t attn_bytes = s.capture_saliency ? std::size_t(cached_rows + s.capture_clip_rows) * sizeof(float) : 0;
   l.slots[Layout::attn_l24] = lm(attn_bytes);
   l.slots[Layout::attn_l40] = lm(attn_bytes);
@@ -320,12 +297,11 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
 
   cudaStream_t copy_stream = nullptr;
   CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
-  cudaEvent_t copied[2] = {}, freed[2] = {}, bounce_done[2] = {}, start = nullptr;
+  cudaEvent_t copied[2] = {}, freed[2] = {}, start = nullptr;
   CUDA_CHECK(cudaEventCreateWithFlags(&start, cudaEventDisableTiming));
   for (int i = 0; i < 2; ++i) {
     CUDA_CHECK(cudaEventCreateWithFlags(&copied[i], cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&freed[i], cudaEventDisableTiming));
-    CUDA_CHECK(cudaEventCreateWithFlags(&bounce_done[i], cudaEventDisableTiming));
   }
   CUDA_CHECK(cudaEventRecord(start, compute));
   CUDA_CHECK(cudaStreamWaitEvent(copy_stream, start));
@@ -337,7 +313,6 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
       CUDA_CHECK(cudaMemcpyAsync(dev[slot_idx] + c.offset, bounce[slot_idx] + c.offset, c.bytes, cudaMemcpyHostToDevice, copy_stream));
     }
     CUDA_CHECK(cudaEventRecord(copied[slot_idx], copy_stream));
-    CUDA_CHECK(cudaEventRecord(bounce_done[slot_idx], copy_stream));
   };
 
   try {
@@ -350,7 +325,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
 
       if (layer + 1 < layers) {
         if (layer >= 1) {
-          CUDA_CHECK(cudaEventSynchronize(bounce_done[nxt]));
+          CUDA_CHECK(cudaEventSynchronize(copied[nxt]));
           CUDA_CHECK(cudaStreamWaitEvent(copy_stream, freed[nxt]));
         }
         stage_piece(layer + 1, nxt);
@@ -363,7 +338,6 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
     for (int i = 0; i < 2; ++i) {
       cudaEventDestroy(copied[i]);
       cudaEventDestroy(freed[i]);
-      cudaEventDestroy(bounce_done[i]);
     }
     cudaStreamDestroy(copy_stream);
     throw;
@@ -373,7 +347,6 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
   for (int i = 0; i < 2; ++i) {
     CUDA_CHECK(cudaEventDestroy(copied[i]));
     CUDA_CHECK(cudaEventDestroy(freed[i]));
-    CUDA_CHECK(cudaEventDestroy(bounce_done[i]));
   }
   CUDA_CHECK(cudaStreamDestroy(copy_stream));
 }
@@ -644,7 +617,7 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
   const std::size_t phase0 = ring_bytes + kv_bytes + 4 * ds_one + vision_scratch;
   const std::size_t lm_ds = p.offload_ds12 ? ds_one : 3 * ds_one;
   const std::size_t h_bytes = std::size_t(std::max(rows, 1)) * hidden * sizeof(float);
-  const std::size_t lm_work = measure_lm_work(precision, std::max(rows, 1), p.attn_chunk, p.mlp_chunk_rows).total;
+  const std::size_t lm_work = measure_lm_work(precision, std::max(rows, 1), p.attn_chunk, p.mlp_chunk_rows);
   const std::size_t phase2 = ring_bytes + kv_bytes + lm_ds + h_bytes + lm_work + std::size_t(rows) * 512;
   return std::max(phase0, phase2);
 }

@@ -53,8 +53,7 @@ struct Request {
   float audio_scale = 1;             // the sampler carries audio on the video schedule; 1 = none
   std::vector<float> noise_video, noise_audio;  // the initial noise: masked rows are re-noised from it every step
   std::vector<float> clean_video, clean_audio;  // the latent before noise: masked rows end on it
-  std::vector<float> mask_video, mask_audio;    // denoise masks, latent-shaped; empty = generate everything. Renders run
-                                                // forced audio only: the audio mask all zero, the video mask empty or one
+  std::vector<float> mask_video, mask_audio;    // denoise masks, latent-shaped; empty = generate everything (0 = pinned/forced, 1 = generated)
   std::vector<std::vector<float>> step_noise_video, step_noise_audio;  // noise_count(sampler, steps) each
   std::vector<float> sigmas;         // steps + 1
   Sampler sampler = Sampler::lcm;
@@ -171,8 +170,8 @@ struct Model {
   plan::Resources plan;  // the plan seam's engine-lifetime state
   Weights weights;
   std::size_t vram_budget = 0;  // active VRAM ceiling in bytes (0 = auto)
-  int resident_blocks = block_count;
-  Progress* progress = nullptr;  // blocks [0, resident_blocks) resident in heap; [resident_blocks, 50) streamed
+  int resident_blocks = block_count;  // blocks [0, resident_blocks) resident in heap; [resident_blocks, 50) streamed
+  Progress* progress = nullptr;
   Pieces stream_pieces;
   std::unique_ptr<Pinned> refiner_pinned;  // non-null when token_refiner (1,470 MiB BF16) is offloaded to pinned RAM
   std::unique_ptr<lora::RefBranch> ref_lora;  // CodecOPSD ref-row-only streamed branch LoRA (null when off)

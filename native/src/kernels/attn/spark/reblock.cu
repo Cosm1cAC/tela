@@ -1135,7 +1135,7 @@ void launch_level(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_
   CUDA_CHECK(cudaGetLastError());
 }
 
-int pick_reblock_head_group(int heads, int) {
+int pick_reblock_head_group(int heads) {
   if (const char* env = std::getenv("H3_REBLOCK_GROUP"); env && *env) {
     const int g = std::atoi(env);
     if (g > 0) return std::min(heads, g);
@@ -1211,7 +1211,7 @@ void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16
   std::vector<Level> levels;
   walk(leaves, 0, levels);
 
-  const int group = pick_reblock_head_group(heads, tokens);
+  const int group = pick_reblock_head_group(heads);
   for (int h0 = 0; h0 < heads; h0 += group) {
     const int g_heads = std::min(group, heads - h0);
     project_kernel<<<dim3(g_heads, div_up(tokens, project_rows * project_chunks)), project_threads, project_bytes, stream>>>(

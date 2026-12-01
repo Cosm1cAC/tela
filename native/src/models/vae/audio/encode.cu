@@ -1,4 +1,4 @@
-// The audio VAE's encoder on the GPU, in FP32: the DAC convolution stack, then the attention head that pools it to 32
+// The audio VAE's encoder on the GPU (FP32/TF32): the DAC convolution stack, then the attention head that pools it to 32
 // channels. Stereo is a batch of 2 mono sequences. Activations are [time, channels] rows, so a convolution is one GEMM per tap
 // on shifted (and, for the strided ones, spaced) views of its input.
 #include "models/vae/audio/audio_vae.h"

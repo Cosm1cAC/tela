@@ -36,18 +36,11 @@ void launch_embed_norm0_quant(const float* z, int B, int T, int H, int W, bool a
 void launch_add_scaled_norm_quant(int rows, __half* x, const __nv_bfloat16* y, const float* scale,
                                   const float* next_norm, std::int8_t* q_codes, float* q_scale, cudaStream_t stream);
 
-// W4A4 (group 64 or 128, rank 0) decoder kernels matching kernels/linear/int4.cu Walsh-Hadamard & nibble layout.
+// W4A4 (group 64 or 128, rank 0) decoder kernels matching kernels/linear/int4_common.cuh Walsh-Hadamard & nibble layout.
 void launch_quantize_weight_w4a4(const float* w_f32, int rows, int cols, int group, std::uint8_t* q_out,
                                  __half* s_out_gn, cudaStream_t stream);
 void launch_embed_norm0_quant_int4(const float* z, int B, int T, int H, int W, bool apply_post_quant,
                                    const StaticWeights& sw, int group, __half* x_out, std::uint8_t* q_codes,
-                                   __half* q_scale_gn, int scale_stride, cudaStream_t stream);
-void launch_add_scaled_norm_quant_int4(int rows, int group, __half* x, const __nv_bfloat16* y, const float* scale,
-                                       const float* next_norm, std::uint8_t* q_codes, __half* q_scale_gn,
-                                       int scale_stride, cudaStream_t stream);
-void launch_quantize_bf16_int4(const __nv_bfloat16* x, int rows, int cols, int group, std::uint8_t* q_codes,
-                               __half* q_scale_gn, int scale_stride, cudaStream_t stream);
-void launch_swiglu_quant_bf16_int4(const __nv_bfloat16* x_w1, int rows, int half_cols, int group, std::uint8_t* q_codes,
                                    __half* q_scale_gn, int scale_stride, cudaStream_t stream);
 
 // Quantized D=64 decoder FlashAttention: single-pass RMSNorm + 3D RoPE + INT8 Q/K + V^T (FP8 E4M3 on sm_89+,
@@ -71,21 +64,18 @@ struct alignas(8) TileCover {
 };
 
 void launch_dec_attend_quant(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
-                             __nv_bfloat16* out, cudaStream_t stream, int t_win = 0,
-                             std::uint8_t* q_out = nullptr, __half* s_out = nullptr, int s_out_stride = 0,
+                             std::uint8_t* q_out, __half* s_out, int s_out_stride, cudaStream_t stream,
                              TileShareGather gather = {});
 
-// Fused W4A4 (group=128, rank=0) w1 GEMM + bias + SwiGLU + Walsh-Hadamard H_128 + INT4 quantize for w2,
-// eliminating the [M, 16384] BF16 intermediate write/read and standalone swiglu_quant launch.
-// Fused W4A4 (group=128 input -> group=64 output, rank=0) 128x128x128 3-stage w1 GEMM + bias + SwiGLU +
-// Walsh-Hadamard H_64 + INT4 quantize for w2 (zero HBM intermediate, 4 warps = 255 regs/thread -> 0 spills).
+// Fused W4A4 (group=128, rank=0) 64x256x128 2-stage w1 GEMM + bias + SwiGLU + Walsh-Hadamard H_128 + INT4 quantize
+// for w2, eliminating the [M, 16384] BF16 intermediate write/read.
 void launch_dec_w4a4_swiglu_quant(const std::uint8_t* q_x, const __half* s_x, int s_x_stride,
                                   const std::uint8_t* q_w, const __half* s_w, const __nv_bfloat16* bias,
                                   int M, int N_half, int K, std::uint8_t* q_out, __half* s_out, int s_out_stride,
                                   cudaStream_t stream);
 
 // Fused W4A4 (group 64 or 128, rank 0) GEMM + bias + scaled residual add directly into FP16 x
-// (x[r,c] = fp16(x[r,c] + (y[r,c] + bias[c]) * scale[c])), eliminating [M, 2048] BF16 HBM roundtrips for out & w2.
+// (x[r,c] = fp16(x[r,c] + fp16((y[r,c] + bias[c]) * scale[c]))), eliminating [M, 2048] BF16 roundtrips for out & w2.
 void launch_dec_w4a4_res(const std::uint8_t* q_x, const __half* s_x, int s_x_stride,
                          const std::uint8_t* q_w, const __half* s_w, const __nv_bfloat16* bias,
                          const float* scale, int M, int N, int K, int group, __half* x_inout, cudaStream_t stream);
@@ -117,5 +107,12 @@ void launch_copy_rect(const __half* src, int sh, int sw, int sy0, int sx0, __hal
 void launch_blend_temporal(const __half* prev, __half* cur, int ext, int CHW, cudaStream_t stream);
 void launch_finalize_frames(const __half* src, int F, int H, int W, std::uint8_t* out_u8, float* out_f32,
                             cudaStream_t stream);
+
+struct Tiles;
+// Shared 2D cosine-feathered tile stitcher (defined in decode.cpp, reused by image_vae.cu).
+void blend_tiles_2d(const Tiles& ty, const Tiles& tx, int th, int tw, int H, int W, int fc,
+                    __half* canvas, __half* left, __half*& strip, __half*& new_strip,
+                    int& out_y, int& out_x, __half* tiles_px, int first_tile, int batch_tiles,
+                    cudaStream_t stream);
 
 }  // namespace h3::vae

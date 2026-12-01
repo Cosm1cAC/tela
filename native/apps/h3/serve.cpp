@@ -1,9 +1,7 @@
 // tela serve: persistent local HTTP/JSON render daemon over raw TCP sockets (POSIX + Windows Winsock2).
 #include "serve.h"
 
-#include "engine/media.h"
 #include "engine/options.h"
-#include "h3/engine.h"
 
 #include <cuda_runtime.h>
 

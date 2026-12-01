@@ -18,7 +18,7 @@ namespace h3::linear::int4::detail {
 inline constexpr unsigned kAllLanes = 0xffffffffu;
 inline constexpr int kBM = 128;
 inline constexpr int kBN = 128;
-inline constexpr int kBK = 128;  // 64 bytes/row = 4 x 16B chunks = 1 group-128 or 2 group-64
+inline constexpr int kBK = 128;  // 64 bytes/row = 4 x 16B chunks (half of group-256, 1 group-128, or 2 group-64)
 inline constexpr int kStages = 2;
 inline constexpr int kThreads = 128;  // 4 warps: 2 along M (WM=64), 2 along N (WN=64); 2 CTAs/SM
 inline constexpr int kRankTile = 64;
@@ -74,7 +74,7 @@ __device__ __forceinline__ unsigned subgroup_mask() {
 template <int GroupSize>
 __device__ __forceinline__ void walsh_hadamard(float (&v)[8], int lane_in_grp) {
   static_assert(GroupSize == 64 || GroupSize == 128 || GroupSize == 256);
-  // Bits 0..2 run in registers (0 shuffles); bits 3..5 (H_64) or 3..6 (H_128) via __shfl_xor_sync.
+  // Bits 0..2 run in registers (0 shuffles); bits 3..5 (H_64), 3..6 (H_128), or 3..7 (H_256) via __shfl_xor_sync.
   hadamard_local8(v);
   const unsigned grp_mask = subgroup_mask<GroupSize>();
   constexpr int kMaxMask = (GroupSize == 256) ? 16 : ((GroupSize == 128) ? 8 : 4);

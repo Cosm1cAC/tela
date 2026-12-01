@@ -4,9 +4,9 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "models/text/config.h"
-#include "models/text/vision.h"
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
 
-#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>

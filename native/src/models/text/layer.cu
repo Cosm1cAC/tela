@@ -1,5 +1,5 @@
 // The LM's small kernels over the FP32 residual stream: scatter (embeds, merged vision, DeepStack), single-read
-// FP32->BF16 RMSNorm, FP32 += BF16 residual add, final FP32->BF16 conversion, NF4->INT8 weight unpack, and PCRG
+// FP32->BF16 RMSNorm, FP32 += BF16 residual add, final FP32->BF16 conversion, W4G32->INT8 weight unpack, and PCRG
 // prompt-to-reference attention reduction.
 #include "models/text/layer.h"
 
@@ -105,8 +105,8 @@ __global__ void to_bf16_kernel(const float* h, __nv_bfloat16* out, std::size_t v
   reinterpret_cast<uint2*>(out)[i] = packed;
 }
 
-// Coalesced group-32 NF4 -> INT8 unpack: each thread unpacks 8 consecutive weights (4B read -> 8B write);
-// 4 consecutive threads share one uint8 amax scale in L1 cache and read kNf4Lut from constant cache.
+// Coalesced group-32 asymmetric uint4 -> INT8 unpack: each thread unpacks 8 consecutive weights (4B read -> 8B write);
+// 4 consecutive threads share one packed {int8 lo, uint8 span} parameter word in L1 cache.
 __global__ void __launch_bounds__(block_threads)
     unpack_w4g32_kernel(const std::uint32_t* __restrict__ codes, const std::uint16_t* __restrict__ params,
                         std::size_t chunks, uint2* __restrict__ out) {
@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(block_threads)
 
 __global__ void __launch_bounds__(head_dim)
     reduce_prompt_attn_kernel(const __nv_bfloat16* __restrict__ clip_qkv, const __nv_bfloat16* __restrict__ prefix_k,
-                              int cached_rows, int clip_rows, int prompt_begin, int q_stride, int q_samples,
+                              int cached_rows, int prompt_begin, int q_stride, int q_samples,
                               float* __restrict__ out_attn) {
   const int q_idx = blockIdx.x;
   const int h = blockIdx.y;
@@ -226,7 +226,7 @@ void reduce_prompt_attn(const __nv_bfloat16* clip_qkv, const __nv_bfloat16* pref
   const int q_stride = std::max(1, prompt_len / 64);
   const int q_samples = (prompt_len + q_stride - 1) / q_stride;
   dim3 grid(q_samples, q_heads);
-  reduce_prompt_attn_kernel<<<grid, head_dim, 0, stream>>>(clip_qkv, prefix_k, cached_rows, clip_rows, prompt_begin,
+  reduce_prompt_attn_kernel<<<grid, head_dim, 0, stream>>>(clip_qkv, prefix_k, cached_rows, prompt_begin,
                                                            q_stride, q_samples, out_attn);
   CUDA_CHECK(cudaGetLastError());
 }

@@ -69,7 +69,7 @@ fs::path resolve(const fs::path& file, const fs::path& models, const char* folde
 }
 
 bool is_ref_lora_active(const CodecOpsdSettings& co) {
-  return !co.lora.empty() && (co.is_enabled || co.lora.filename() != "codecopsd_minimax_h3_ref2va.safetensors");
+  return !co.lora.empty() && (co.is_enabled || co.lora.filename() != k_default_ref_lora);
 }
 
 Options resolved(Options options) {
@@ -300,20 +300,8 @@ void load_weights(h3_engine& e) {
   };
   if (dwd_has_dit) log("dwd_adapter", std::format("folding DiT adapter overlay + LoRA from {}", e.options.dwd_adapter.filename().string()));
   if (e.progress_fn && e.model.profile.precision.weights == linear::Format::int4 && e.options.w4a4_weights.empty()) {
-    std::string cal_key;
-    try {
-      linear::int4::CacheKeyInputs key_in{
-          .checkpoint = e.options.checkpoint, .fold_loras = {}, .act_scales = linear::int4::find_act_scales({}),
-          .adapter_overlay = w4a4_opts.adapter_overlay};
-      for (const lora::File& lf : fold_loras) {
-        std::error_code ec;
-        const auto sz = fs::file_size(lf.path, ec);
-        key_in.fold_loras.push_back({lf.path.filename().string(), lf.strength, ec ? 0ull : std::uint64_t(sz)});
-      }
-      cal_key = linear::int4::compute_cache_key(key_in);
-    } catch (...) {}
     w4a4_opts.on_calibrate = make_calibrate_cb(e.progress_fn, e.progress_ctx, e.model.profile.facts.cc, e.gpu_name,
-                                               e.options.vram_budget, e.stream, std::move(cal_key));
+                                               e.options.vram_budget, e.stream, {});
   }
   model::load(e.model, e.options.checkpoint, e.stack, e.stream, w4a4_opts);
   if (!loras_with(eff, lora::Apply::branch).empty()) model::attach_branches(e.model, e.stack, e.stream);
@@ -408,8 +396,12 @@ model::Request pack_with_pcrg(const Encoded& encoded, const h3_inputs& eff, cons
 model::Request pack_with_codec_gaze(const Encoded& encoded, const GazeSet& gazes, double gaze_ms,
                                     const h3_inputs& eff, const Geometry& geometry, const Options& options) {
   Encoded pruned = encoded;
-  if (pruned.sheets.empty()) pruned.sheet.keep = gazes.sheets[0].keep;
-  else for (std::size_t i = 0; i < pruned.sheets.size(); ++i) pruned.sheets[i].keep = gazes.sheets[i].keep;
+  if (pruned.sheets.empty()) {
+    if (!gazes.sheets.empty()) pruned.sheet.keep = gazes.sheets[0].keep;
+  } else {
+    for (std::size_t i = 0; i < std::min(pruned.sheets.size(), gazes.sheets.size()); ++i)
+      pruned.sheets[i].keep = gazes.sheets[i].keep;
+  }
   pruned.guide.keep = gazes.guide.keep;
   if (!options.codec_opsd.ref_mask.empty()) {
     const auto rmask = load_ref_mask(options.codec_opsd.ref_mask, pruned.guide.t, pruned.guide.h / 2, pruned.guide.w / 2, geometry.guide_frames);
@@ -564,7 +556,7 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
                    "tela: context windowing enabled (single-pass needs ~%.1f GiB > %.1f GiB VRAM budget; %zu windows of %df, blend=%s).%s%s\n",
                    need_gb, bud_gb, s.wplan.windows.size(), window_pixel_frames(s.wplan.window_t),
                    use_pin ? "pin" : "average",
-                   has_guide ? "" : " Tip: use `(at X.X s)` anchors or `||` delimiters so each window gets its own beat.",
+                   has_guide ? "" : " Tip: separate per-window prompt beats with `||` (or `|`) so each window gets its own prompt.",
                    is_int4 ? " Lower --size/--frames or raise --vram-budget for single-pass."
                            : " Consider --quant dit=w4a8 with an INT4/W4A4 checkpoint (~11.8 GB) or lower --size/--frames for single-pass.");
     }

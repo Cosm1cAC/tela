@@ -1,5 +1,5 @@
 // The video VAE ViT3D decoder: normalized [24, T, H_lat, W_lat] latents to RGB24 frames via 36 ViT layers (INT8 ConvRot
-// or group-128 W4A4), kept resident in caller-borrowed scratch when capacity allows (with core::Ring fallback), using
+// or W4A4: g=128 qkv/w1/w2, g=64 out), kept resident in caller-borrowed scratch when capacity allows (with Ring fallback), using
 // overlap-32 spatial tiling and temporal chunk blending.
 #include "models/vae/video/config.h"
 #include "models/vae/video/decode_kernels.h"
@@ -333,8 +333,7 @@ DecodeScratch carve_decode(Bump& b, const DecodePlan& p, std::size_t static_byte
     s.dev_ts_owned_counts = b.alloc<int>(std::size_t(p.total_tiles));
     s.dev_ts_owned_lyx = b.alloc<std::int16_t>(std::size_t(p.total_tiles) * p.th_lat * p.tw_lat);
     // TileShare keeps unique shared activations alive across both the ViT pass (p1) and final proj_out/unpatchify (p2),
-    // eliminating dev_tiles_px and pixel-space blend strips. In micro-batched low-VRAM mode, buf_x (layers 0..k-1) aliases
-    // buf_attn_shared (layers k..35) since their lifetimes are strictly disjoint.
+    // eliminating dev_tiles_px and pixel-space blend strips.
     s.buf_x_shared = b.alloc<__half>(std::size_t(p.n_shared) * k_dec_dim);
 
     const bool micro_batch = (p.B_max < p.total_tiles);
@@ -555,8 +554,8 @@ void run_layer_int4(int l, const StaticWeights& sw, const LayerWeights& lw, cons
   for (int t0 = 0; t0 < B; t0 += ab) {
     const int nb = std::min(ab, B - t0), r0 = t0 * rows_per_tile;
     launch_dec_attend_quant(ws.buf_qkv + std::size_t(r0) * k_dec_qkv_dim, ws.buf_rope, nb, rows_per_tile,
-                            ws.buf_attn_ws, ws.buf_attn + std::size_t(r0) * k_dec_dim, stream, 0,
-                            out4.codes + std::size_t(r0) * (k_dec_dim / 2), out4.scale + r0, out4.stride);
+                            ws.buf_attn_ws, out4.codes + std::size_t(r0) * (k_dec_dim / 2), out4.scale + r0,
+                            out4.stride, stream);
   }
   launch_dec_w4a4_res(out4.codes, out4.scale, out4.stride, static_cast<const std::uint8_t*>(lw.out.codes),
                       lw.out.w_scale, lw.out.bias, sw.scale1 + vec_off,
@@ -564,9 +563,12 @@ void run_layer_int4(int l, const StaticWeights& sw, const LayerWeights& lw, cons
   launch_rms_norm_quant_int4(total_rows, k_w4_group, ws.buf_x, sw.norm2 + vec_off,
                              cur4.codes, cur4.scale, cur4.stride, stream);
 
-  const int slice_tiles = std::min(ff_slice, B);
-  for (int t0 = 0; t0 < B; t0 += slice_tiles) {
-    const int nt = std::min(slice_tiles, B - t0), r0 = t0 * rows_per_tile, sr = nt * rows_per_tile;
+  // Round FFN row slice down to a multiple of 8 so scale slice pointers (cur4.scale + r0, alt4.scale + r0)
+  // remain 16-byte aligned for cp.async.cg.shared.global in decode_w4a4.cu (rows_per_tile is 5 mod 8).
+  const int raw_ff = std::min(ff_slice, B) * rows_per_tile;
+  const int ff_cap = (raw_ff >= total_rows) ? total_rows : std::max(8, (raw_ff / 8) * 8);
+  for (int r0 = 0; r0 < total_rows; r0 += ff_cap) {
+    const int sr = std::min(ff_cap, total_rows - r0);
     const CodedInt4Buf w2_in = coded_int4_at(ws.buf_attn, sr, k_dec_ff_dim, k_w4_group);
     const linear::Coded x1 = cur4.view(r0, sr);
     launch_dec_w4a4_swiglu_quant(static_cast<const std::uint8_t*>(x1.codes), x1.group_scale, x1.scale_stride,
@@ -627,7 +629,7 @@ void run_layer_int4_tileshare(int l, const StaticWeights& sw, const LayerWeights
   const CodedInt4Buf alt4 = coded_int4_at(buf_alt, n_shared, k_dec_dim, k_w4_group);
 
   // TileShare layers k..35: QKV, Out-proj, Norm2, and SwiGLU run once on unique shared rows (~38.5% fewer tokens);
-  // attention runs exact per-tile FlashAttention with direct QKV gather + lock-free overlap scatter-blend fused with H_64 quant.
+  // attention runs exact per-tile FlashAttention with direct QKV gather + Voronoi-owned Q write fused with H_64 quant.
   linear::int4::multiply(cur4.view(), lw.qkv, ws.buf_qkv, stream);
 
   const int tile_hw = p.th_lat * p.tw_lat;
@@ -640,8 +642,8 @@ void run_layer_int4_tileshare(int l, const StaticWeights& sw, const LayerWeights
         ws.dev_ts_owned_lyx + std::size_t(tg) * tile_hw,
         p.max_owned,
         tg, ct, p.h_lat, p.w_lat, p.th_lat, p.tw_lat};
-    launch_dec_attend_quant(ws.buf_qkv, ws.buf_rope, B, rows_per_tile, ws.buf_attn_ws, ws.buf_attn, stream, 0,
-                            out4.codes, out4.scale, out4.stride, gather);
+    launch_dec_attend_quant(ws.buf_qkv, ws.buf_rope, B, rows_per_tile, ws.buf_attn_ws,
+                            out4.codes, out4.scale, out4.stride, stream, gather);
   }
 
   launch_dec_w4a4_res(out4.codes, out4.scale, out4.stride, static_cast<const std::uint8_t*>(lw.out.codes),

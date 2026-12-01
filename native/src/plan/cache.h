@@ -62,7 +62,7 @@ class ReuseCache {
 };
 
 
-// Pinned-host cross-step cache for Spark reblock permutations (0 extra GPU VRAM): even Spark steps compute
+// Pinned-host cross-step cache for Spark reblock permutations (1 ~5.8 MiB device staging slot): even Spark steps compute
 // reblock() and async-D2H key_permutation behind attend(); odd Spark steps restore it via H2D, halving reblock cost.
 class ReblockCache {
  public:

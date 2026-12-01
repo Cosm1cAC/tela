@@ -20,7 +20,7 @@ struct Grid {
 
 struct Tokens {
   std::vector<std::int32_t> ids;     // [rows]; vision rows hold 0, the vision tower fills them
-  std::vector<Grid> grids;           // per span: the sheet, then the guide blocks
+  std::vector<Grid> grids;           // per span in this Tokens slice (sheets in prefix, guide blocks in clip)
   std::vector<std::int32_t> vision;  // row of each merged vision row, spans in order (where merged and DeepStack land)
   std::vector<std::uint8_t> tags;    // [rows]: 0 on vision rows and their start/end tokens, 1 elsewhere
   std::vector<float> positions;      // [3, rows]: T, H, W, exactly qwen2vl_mrope_position_ids

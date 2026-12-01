@@ -49,7 +49,7 @@ struct DenseOperands {
   float* k_mean = nullptr;   // [heads, 128]
   float* v_peak = nullptr;   // 8-bit P·V paths: [heads, tiles, 128], each tile's max |v| per channel (mma_int8: its
                              // V scale is v_peak / 127, per tile)
-  float* v_scale = nullptr;  // 8-bit P·V paths: [heads, 128], max |v| / (448 or 127) per channel
+  float* v_scale = nullptr;  // FP8 P·V path: [heads, 128], max |v| / fp8_v_max per channel (unused by mma_int8)
 };
 
 // The key slot of logical key `key` inside its 64-key tile on the 8-bit P·V paths: the score layout gives a

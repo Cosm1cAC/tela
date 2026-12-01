@@ -379,7 +379,6 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
     sl.den_a = p; p += den_a_slot;
   }
   std::vector<float> prev_den_v(win_v_floats);
-  std::vector<float> prev_den_a(win_a_floats);
   std::vector<float> chain_clean_v(has_chain ? win_v_floats : 0, 0.f);
   std::vector<float> chain_clean_a(has_chain && !audio_forced ? win_a_floats : 0, 0.f);
   std::vector<float> chain_noise_v(has_chain ? win_v_floats : 0, 0.f);

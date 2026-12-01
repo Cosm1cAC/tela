@@ -12,21 +12,6 @@ namespace {
 
 constexpr int warps = 8, threads = warps * 32;  // 256 threads: 8 warps hide strided QKV gather latency
 constexpr int vt_stride = tile / 4 + 1;         // 17 uint32 words per channel: bank-conflict-free transpose in smem
-[[maybe_unused]] constexpr float fp8_v_max = 0.98f;              // matches exact.cu: 4 * 64 * 256 * 0.98 < 65,504 FP16 max
-
-__device__ __forceinline__ uint32_t s8x4_to_e4m3x4(uint32_t w) {
-#if __CUDA_ARCH__ >= 890
-  constexpr float s = fp8_v_max / 127.0f;
-  return ptx::pack_e4m3(float(static_cast<std::int8_t>(w & 0xffu)) * s,
-                        float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * s,
-                        float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * s,
-                        float(static_cast<std::int8_t>(w >> 24)) * s);
-#else
-  (void)w;
-  __trap();
-  return 0;
-#endif
-}
 
 __device__ __forceinline__ std::int8_t s8_to_e4m3(std::int8_t q) {
 #if __CUDA_ARCH__ >= 890

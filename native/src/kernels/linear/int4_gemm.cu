@@ -424,7 +424,7 @@ __global__ void __launch_bounds__(kThreads, 2)
 
 
 // Group-256 W4A4 GEMM: BM=256, BN=128, BK=256, 8 warps (4x2 -> WM=64, WN=64), 2 stages = 99,840 B SMEM
-// (<= 101,376 B on sm_86/sm_89). Accumulates 4x mma.m16n8k64 per group-256 scale (#pragma unroll 1 on ks=0..3 keeps
+// (<= 101,376 B on sm_86/sm_89). Accumulates 4x mma.m16n8k64 per group-256 scale (keeping
 // live registers <= 255 with 0 spills on both sm_86 and sm_89) while cutting L2 traffic by 25% and halving barriers.
 __device__ __forceinline__ __half2 i32x2_to_h2(std::int32_t a, std::int32_t b) {
   return __halves2half2(__int2half_rn(a), __int2half_rn(b));

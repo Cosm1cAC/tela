@@ -201,56 +201,6 @@ quantize_weight_w4a4_kernel(const float* __restrict__ w, int rows, int cols, std
 
 template <int GroupSize>
 __global__ void __launch_bounds__(256)
-add_scaled_rms_norm_quant_int4_kernel(__half* __restrict__ x, const __nv_bfloat16* __restrict__ y,
-                                      const float* __restrict__ scale, const float* __restrict__ next_norm,
-                                      std::uint8_t* __restrict__ q_codes, __half* __restrict__ q_scale_gn,
-                                      int scale_stride) {
-  constexpr int kLanes = GroupSize / 8;
-  const int row = blockIdx.x, tid = threadIdx.x;
-  const int grp = tid / kLanes, lane_in_grp = tid & (kLanes - 1), col0 = tid * 8;
-
-  uint4* x_ptr = reinterpret_cast<uint4*>(x + std::size_t(row) * k_dec_dim) + tid;
-  const uint4 xraw = *x_ptr;
-  const uint4 yraw = reinterpret_cast<const uint4*>(y + std::size_t(row) * k_dec_dim)[tid];
-  const float4 s0 = *reinterpret_cast<const float4*>(scale + col0);
-  const float4 s1 = *reinterpret_cast<const float4*>(scale + col0 + 4);
-  const float sc[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
-
-  const __half2* xh = reinterpret_cast<const __half2*>(&xraw);
-  const __nv_bfloat162* yb = reinterpret_cast<const __nv_bfloat162*>(&yraw);
-  uint4 ovec;
-  __half2* oh = reinterpret_cast<__half2*>(&ovec);
-  float v[8], ss = 0.f;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const float2 xf = __half22float2(xh[i]), yf = __bfloat1622float2(yb[i]);
-    const __half2 nh2 = __float22half2_rn({fmaf(yf.x, sc[2 * i], xf.x), fmaf(yf.y, sc[2 * i + 1], xf.y)});
-    oh[i] = nh2;
-    const float2 nf = __half22float2(nh2);
-    v[2 * i] = nf.x, v[2 * i + 1] = nf.y;
-    ss += nf.x * nf.x + nf.y * nf.y;
-  }
-  *x_ptr = ovec;
-  if (!next_norm) return;
-
-  __shared__ float wbuf[8];
-  const float total_ss = block_reduce_sum_8(ss, wbuf);
-  const float rstd = rsqrtf(total_ss * (1.f / float(k_dec_dim)) + k_dec_eps);
-
-  const float4 n0 = *reinterpret_cast<const float4*>(next_norm + col0);
-  const float4 n1 = *reinterpret_cast<const float4*>(next_norm + col0 + 4);
-  const float nw[8] = {n0.x, n0.y, n0.z, n0.w, n1.x, n1.y, n1.z, n1.w};
-#pragma unroll
-  for (int j = 0; j < 8; ++j) v[j] *= rstd * nw[j];
-  walsh_hadamard_w4<GroupSize>(v, lane_in_grp);
-  __half sh;
-  const std::uint32_t packed = pack_int4_group<GroupSize>(v, 1.0f, sh);
-  reinterpret_cast<std::uint32_t*>(q_codes + std::size_t(row) * (k_dec_dim / 2))[tid] = packed;
-  if (lane_in_grp == 0) q_scale_gn[std::size_t(grp) * scale_stride + row] = sh;
-}
-
-template <int GroupSize>
-__global__ void __launch_bounds__(256)
 rms_norm_quant_int4_kernel(const __half* __restrict__ x, const float* __restrict__ norm_w,
                            std::uint8_t* __restrict__ q_codes, __half* __restrict__ q_scale_gn, int scale_stride) {
   constexpr int kLanes = GroupSize / 8;
@@ -282,47 +232,6 @@ rms_norm_quant_int4_kernel(const __half* __restrict__ x, const float* __restrict
   if (lane_in_grp == 0) q_scale_gn[std::size_t(grp) * scale_stride + row] = sh;
 }
 
-template <int GroupSize, bool IsSwiGLU>
-__global__ void __launch_bounds__(256)
-quantize_bf16_int4_kernel(const __nv_bfloat16* __restrict__ x, int rows, int cols, std::uint8_t* __restrict__ q_codes,
-                          __half* __restrict__ q_scale_gn, int scale_stride) {
-  constexpr int kLanes = GroupSize / 8;
-  constexpr int kGrpsPerBlock = 256 / kLanes;
-  const int n_groups = cols / GroupSize;
-  const int g_global = blockIdx.x * kGrpsPerBlock + (threadIdx.x / kLanes);
-  if (g_global >= rows * n_groups) return;
-  const int row = g_global / n_groups, g = g_global % n_groups, lane_in_grp = threadIdx.x & (kLanes - 1);
-  const int col = g * GroupSize + lane_in_grp * 8;
-
-  float v[8];
-  if constexpr (IsSwiGLU) {
-    const __nv_bfloat16* rptr = x + std::size_t(row) * (2 * cols) + col;
-    const uint4 graw = *reinterpret_cast<const uint4*>(rptr);
-    const uint4 uraw = *reinterpret_cast<const uint4*>(rptr + cols);
-    const __nv_bfloat162* gb = reinterpret_cast<const __nv_bfloat162*>(&graw);
-    const __nv_bfloat162* ub = reinterpret_cast<const __nv_bfloat162*>(&uraw);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float2 gf = __bfloat1622float2(gb[i]), uf = __bfloat1622float2(ub[i]);
-      v[2 * i] = (gf.x / (1.f + __expf(-gf.x))) * uf.x;
-      v[2 * i + 1] = (gf.y / (1.f + __expf(-gf.y))) * uf.y;
-    }
-  } else {
-    const uint4 raw = *reinterpret_cast<const uint4*>(x + std::size_t(row) * cols + col);
-    const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&raw);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float2 xf = __bfloat1622float2(xb[i]);
-      v[2 * i] = xf.x, v[2 * i + 1] = xf.y;
-    }
-  }
-  walsh_hadamard_w4<GroupSize>(v, lane_in_grp);
-  __half sh;
-  const std::uint32_t packed = pack_int4_group<GroupSize>(v, 1.0f, sh);
-  *reinterpret_cast<std::uint32_t*>(q_codes + std::size_t(row) * (cols / 2) + col / 2) = packed;
-  if (lane_in_grp == 0) q_scale_gn[std::size_t(g) * scale_stride + row] = sh;
-}
-
 }  // namespace
 
 void launch_add_scaled_norm_quant(int rows, __half* x, const __nv_bfloat16* y, const float* scale,
@@ -341,48 +250,9 @@ void launch_quantize_weight_w4a4(const float* w_f32, int rows, int cols, int gro
   CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_add_scaled_norm_quant_int4(int rows, int group, __half* x, const __nv_bfloat16* y, const float* scale,
-                                       const float* next_norm, std::uint8_t* q_codes, __half* q_scale_gn,
-                                       int scale_stride, cudaStream_t stream) {
-  if (group == 128)
-    add_scaled_rms_norm_quant_int4_kernel<128><<<rows, 256, 0, stream>>>(
-        x, y, scale, next_norm, q_codes, q_scale_gn, scale_stride);
-  else
-    add_scaled_rms_norm_quant_int4_kernel<64><<<rows, 256, 0, stream>>>(
-        x, y, scale, next_norm, q_codes, q_scale_gn, scale_stride);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void launch_rms_norm_quant_int4(int rows, int group, const __half* x, const float* norm_w,
+void launch_rms_norm_quant_int4(int rows, int /*group*/, const __half* x, const float* norm_w,
                                 std::uint8_t* q_codes, __half* q_scale_gn, int scale_stride, cudaStream_t stream) {
-  if (group == 128)
-    rms_norm_quant_int4_kernel<128><<<rows, 256, 0, stream>>>(x, norm_w, q_codes, q_scale_gn, scale_stride);
-  else
-    rms_norm_quant_int4_kernel<64><<<rows, 256, 0, stream>>>(x, norm_w, q_codes, q_scale_gn, scale_stride);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void launch_quantize_bf16_int4(const __nv_bfloat16* x, int rows, int cols, int group, std::uint8_t* q_codes,
-                               __half* q_scale_gn, int scale_stride, cudaStream_t stream) {
-  const int n_groups = rows * (cols / group);
-  if (group == 128)
-    quantize_bf16_int4_kernel<128, false><<<blocks_for(n_groups, 16), 256, 0, stream>>>(
-        x, rows, cols, q_codes, q_scale_gn, scale_stride);
-  else
-    quantize_bf16_int4_kernel<64, false><<<blocks_for(n_groups, 32), 256, 0, stream>>>(
-        x, rows, cols, q_codes, q_scale_gn, scale_stride);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void launch_swiglu_quant_bf16_int4(const __nv_bfloat16* x_w1, int rows, int half_cols, int group, std::uint8_t* q_codes,
-                                   __half* q_scale_gn, int scale_stride, cudaStream_t stream) {
-  const int n_groups = rows * (half_cols / group);
-  if (group == 128)
-    quantize_bf16_int4_kernel<128, true><<<blocks_for(n_groups, 16), 256, 0, stream>>>(
-        x_w1, rows, half_cols, q_codes, q_scale_gn, scale_stride);
-  else
-    quantize_bf16_int4_kernel<64, true><<<blocks_for(n_groups, 32), 256, 0, stream>>>(
-        x_w1, rows, half_cols, q_codes, q_scale_gn, scale_stride);
+  rms_norm_quant_int4_kernel<128><<<rows, 256, 0, stream>>>(x, norm_w, q_codes, q_scale_gn, scale_stride);
   CUDA_CHECK(cudaGetLastError());
 }
 

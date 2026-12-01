@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "kernels/linear/blas.h"
 
 #include <cublasLt.h>
@@ -490,14 +491,8 @@ std::string compute_cache_key(const CacheKeyInputs& in) {
 }
 
 std::filesystem::path default_cache_path(std::string_view key) {
-  std::filesystem::path root;
-  if (const std::string env = os::env_var("H3_CACHE"); !env.empty()) {
-    root = std::filesystem::path(env);
-  } else if (const std::filesystem::path home = os::home_dir(); !home.empty()) {
-    root = home / ".cache" / "h3";
-  } else {
-    root = std::filesystem::temp_directory_path() / "h3";
-  }
+  std::filesystem::path root = parse::default_cache_dir();
+  if (root.empty()) root = std::filesystem::temp_directory_path() / "h3";
   return root / "w4a4" / (std::string(key) + ".safetensors");
 }
 
@@ -521,7 +516,7 @@ std::filesystem::path find_act_scales(const std::filesystem::path& preferred) {
 }
 
 // ---------------------------------------------------------------------------
-// Calibrator: Randomized Truncated SVD (r=64, q=80, niter=4) + H_64 + INT4
+// Calibrator: Randomized Truncated SVD + Walsh-Hadamard H_g + per-group INT4
 // ---------------------------------------------------------------------------
 
 Calibrator::Calibrator(int max_n, int max_k, int rank)
@@ -720,7 +715,7 @@ Calibrator::RawDeviceOut Calibrator::calibrate_layer(float* w_fp32, const __nv_b
   if (cfg.iters <= 0) {
     quantize_residual_weight(w_fp32, n, k, cfg.clip_w, qw_dev, d_wscale_nk_, stream, cfg.grp);
   } else {
-    // Coupled alternating HSVDQuant: quantize R = W_sm - L^(t) in H_128 domain, form exact total residual
+    // Coupled alternating HSVDQuant: quantize R = W_sm - L^(t) in H_g domain, form exact total residual
     // W_sm - W_q^(t) in-place (zero extra VRAM), then refit rank-r Hessian-weighted BF16 factors L^(t+1).
     for (int t = 0; t < cfg.iters; ++t) {
       quantize_residual_weight_err(w_fp32, n, k, cfg.clip_w, qw_dev, d_wscale_nk_, stream, cfg.grp);

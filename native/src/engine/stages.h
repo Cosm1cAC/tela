@@ -69,7 +69,7 @@ enum class AudioMode : std::uint8_t { forced, generate, none };
 // pack's settings and their defaults (the workflow's values); engine::Options holds one by value.
 struct PackSettings {
   model::Sampler sampler = model::Sampler::lcm;
-  std::vector<float> knots;           // the sigma knots; required (the preset gives Pika's)
+  std::vector<float> knots;           // sigma knots (optional; defaults generated per sampler when empty)
   float shift_video = model::shift_video, shift_audio = model::shift_audio;
   double megapixels = 0.92;           // output size when the inputs give none, at the guide's aspect
   double guide_megapixels = 0.23;     // the guide feed's size, before the reference canvas rounds it

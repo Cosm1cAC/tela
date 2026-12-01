@@ -12,7 +12,6 @@
 #include "kernels/linear/blas.h"
 #include "models/vae/video/config.h"
 #include "models/vae/video/decode_common.cuh"
-#include "models/vae/video/decode_kernels.h"
 #include "models/vae/video/vae.h"
 
 #include <cuda_bf16.h>
@@ -20,20 +19,13 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstring>
 #include <numbers>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace h3::vae {
-
-void blend_tiles_2d(const Tiles& ty, const Tiles& tx, int th, int tw, int H, int W, int fc,
-                    __half* canvas, __half* left, __half*& strip, __half*& new_strip,
-                    int& out_y, int& out_x, __half* tiles_px, int first_tile, int batch_tiles,
-                    cudaStream_t stream);
 
 namespace {
 
@@ -641,7 +633,7 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
                                                     ws.sw.x_emb_w, ws.sw.x_emb_b, ws.sw.reg_tokens, ws.dev_x);
     CUDA_CHECK(cudaGetLastError());
 
-    // 2. 24 Transformer blocks.
+    // 2. Transformer blocks.
     std::unique_ptr<Ring> ring;
     if (!p.resident) {
       ring = std::make_unique<Ring>(impl_->ring_pieces, k_ring_slots, ws.dev_weights + impl_->static_bytes, stream);

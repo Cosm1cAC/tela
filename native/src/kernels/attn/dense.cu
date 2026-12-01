@@ -290,7 +290,7 @@ __device__ __forceinline__ bool track_max_or_skip(const float (&t)[8][4], const 
   return true;
 }
 
-// Rare slow path for lazy PvF16/PvFp8 (<1% of tiles): streams tile max without allocating float t[8][4], updates m/l/o.
+// Rare slow path for lazy PvF16 (<1% of tiles): streams tile max without allocating float t[8][4], updates m/l/o.
 __device__ __forceinline__ void scores_track_max(uint32_t kt, const float2* ks, const uint32_t (&qa)[4][4],
                                                  const float (&qs)[2], float (&m)[2], float (&l)[2], float (&o)[16][4],
                                                  int lane) {
@@ -530,8 +530,8 @@ void launch(const Params& p, cudaStream_t stream) {
 }  // namespace
 
 // 12-warp CTAs (3 warps/SMSP, 168 regs/thread, 0 spills) give +50% occupancy and 33% less K/V global bandwidth
-// than 8-warp CTAs. PvF16 uses 3 stages (75.3 KB smem) to hide 2x larger FP16 V loads; PvFp8 and PvInt8 use 2 stages
-// (33.8 KB smem) to leave L1 headroom and keep register pressure low for QMMA/IMMA saturation.
+// than 8-warp CTAs. PvF16 uses 3 stages (75.3 KB smem) to hide 2x larger FP16 V loads; PvInt8 uses 12x2 (33.8 KB smem)
+// and PvFp8 uses 8x3 to balance L1 headroom and MMA saturation.
 Shape pick_shape(Path path, const Device& device) {
   switch (path) {
     case Path::mma_int8_f16:
@@ -549,7 +549,6 @@ void dispatch(const Params& p, Shape shape, cudaStream_t stream) {
   switch (shape.warps * 10 + shape.stages) {
     case 43: return launch<Pv, 4, 3>(p, stream);
     case 83: return launch<Pv, 8, 3>(p, stream);
-    case 84: return launch<Pv, 8, 4>(p, stream);
     case 122:
       if constexpr (!Pv::has_f16_buf) return launch<Pv, 12, 2>(p, stream);
       return launch<Pv, 8, 3>(p, stream);

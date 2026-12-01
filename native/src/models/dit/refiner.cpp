@@ -39,6 +39,10 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
   // attention reads no RoPE (an identity rotation) and keeps the text rows in order (an identity plan).
   const attn::Plan plan{.keys = attn::Keys::all, .order = b.text_order, .inverse = b.text_order,
                         .rows = {rows, attn::Reuse::none}};
+  const auto ws_base = reinterpret_cast<std::uintptr_t>(b.attn_workspace);
+  const auto qkv_at = reinterpret_cast<std::uintptr_t>(b.qkv);
+  const std::size_t prefix_bytes =
+      qkv_at > ws_base && qkv_at - ws_base < b.attn_workspace_bytes ? qkv_at - ws_base : b.attn_workspace_bytes;
 
   if (!model.refiner_pinned) {
     for (const RefinerBlock& block : w.refiner) {
@@ -47,7 +51,7 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
       const attn::Args args{.qkv = b.qkv, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.text_rope, .eps = eps,
                             .rows = rows, .heads = heads, .device = gpu::device(model.profile.facts),
                             .path = model.profile.precision.dense,
-                            .workspace = b.attn_workspace, .workspace_bytes = b.attn_workspace_bytes, .out = b.attn};
+                            .workspace = b.attn_workspace, .workspace_bytes = prefix_bytes, .out = b.attn};
       attn::attend(args, plan, stream);
       run_linear(model, format, block.out, block.branch[1], b.attn, rows, b.codes_out, b.y, stream);
       norm::gate(x, b.y, b.ones, 0, b.text_range, 1, hidden, stream);
@@ -109,7 +113,7 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
     const attn::Args args{.qkv = b.qkv, .q_norm = d_q_norm, .k_norm = d_k_norm, .rope = b.text_rope, .eps = eps,
                           .rows = rows, .heads = heads, .device = gpu::device(model.profile.facts),
                           .path = model.profile.precision.dense,
-                          .workspace = b.attn_workspace, .workspace_bytes = b.attn_workspace_bytes, .out = b.attn};
+                          .workspace = b.attn_workspace, .workspace_bytes = prefix_bytes, .out = b.attn};
     attn::attend(args, plan, stream);
     run_linear(model, format, stage_linear(block.out), block.branch[1], b.attn, rows, b.codes_out, b.y, stream);
     norm::gate(x, b.y, b.ones, 0, b.text_range, 1, hidden, stream);

@@ -1,6 +1,7 @@
 // Native C++ CodecOPSD (H.264 codec gazer + VLM mask mapping), training-free PCRG, and ref-mask resampling.
 #include "engine/codecopsd.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "engine/media.h"
 
 #include <algorithm>
@@ -691,8 +692,7 @@ std::vector<std::uint8_t> load_ref_mask(const fs::path& path, int target_t, int 
                                         int guide_frames) {
   if (path.empty()) return {};
   if (!fs::exists(path)) throw std::runtime_error("ref_mask not found: " + path.string());
-  std::string ext = path.extension().string();
-  for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  const std::string ext = parse::ascii_lower(path.extension().string());
   constexpr std::array<std::string_view, 5> img_exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp"};
   if (std::find(img_exts.begin(), img_exts.end(), ext) != img_exts.end()) {
     const Picture pic = read_picture(path);

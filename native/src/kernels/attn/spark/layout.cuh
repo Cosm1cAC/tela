@@ -2,6 +2,7 @@
 // Each function keeps Spark's operation order, which is what makes the output Spark's bits.
 #pragma once
 
+#include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/rows.cuh"
 
@@ -12,6 +13,7 @@
 namespace h3::attn::spark {
 
 constexpr float neg = -3.0e38f;     // a dead key's bias: finite, so neg - neg is 0 where -inf would give NaN
+constexpr float fp8_v_max = 0.98f;  // 4 * 64 * 256 * 0.98 = 64,225 < 65,504 FP16 max (arXiv:2606.06521)
 constexpr float masked = -1.0e37f;  // scores at or below this belong to dead keys (neg lands here)
 constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;  // 1/sqrt(128) * log2(e): scores are in log2 units
 constexpr int staged_stride = head_dim + 8;  // elements per staged BF16 row: keeps the 16-byte stores aligned
@@ -38,6 +40,20 @@ __device__ __forceinline__ uint32_t pack_clamped_s8x4(float a, float b, float c,
   const uint32_t qc = static_cast<uint32_t>(static_cast<std::uint8_t>(to_int8(c, inv)));
   const uint32_t qd = static_cast<uint32_t>(static_cast<std::uint8_t>(to_int8(d, inv)));
   return qa | (qb << 8) | (qc << 16) | (qd << 24);
+}
+
+__device__ __forceinline__ uint32_t s8x4_to_e4m3x4(uint32_t w) {
+#if __CUDA_ARCH__ >= 890
+  constexpr float s = fp8_v_max / 127.0f;
+  return ptx::pack_e4m3(float(static_cast<std::int8_t>(w & 0xffu)) * s,
+                        float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * s,
+                        float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * s,
+                        float(static_cast<std::int8_t>(w >> 24)) * s);
+#else
+  (void)w;
+  __trap();
+  return 0;
+#endif
 }
 
 // Kernel row t of head h -> Spark-order row s via reblock permutation -> engine row e via optional plan.order.

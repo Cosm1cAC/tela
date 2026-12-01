@@ -94,7 +94,7 @@ typedef struct h3_progress_event {
   float spark_topk;
   int cc;                          // GPU compute capability (e.g. 89, 86)
   const char* gpu_name;
-  const char* quant;               // "W4A4", "W8A8", or "BF16"
+  const char* quant;               // "W4A4", "W4A8", "W8A8", or "BF16"
   size_t vram_budget;              // active VRAM ceiling in bytes (0 = auto / full card)
   size_t stream_bytes;             // streamed weight bytes per step when resident_blocks < total_blocks
   double stage_ms;                 // elapsed ms for the completed stage / step

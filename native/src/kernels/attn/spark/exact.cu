@@ -1,5 +1,5 @@
 // Spark's exact stage: sparse video query tiles walk their routed key tiles + unrouted summaries (4 warps/tile), while
-// dense/sink query tiles (>= sink_first) share K/V across 12-warp (192-row) CTAs. Uses full-rate f16.e4m3 MMA (660 TFLOPS,
+// dense/sink query tiles (>= sink_first) share K/V across 8-warp (128-row) CTAs. Uses full-rate f16.e4m3 MMA (660 TFLOPS,
 // two-level fp16->fp32 accum, S=256) on FP8-capable GPUs (cc >= 8.9) and u8x8 INT8 MMA elsewhere, with Stage-2 online
 // softmax-aware PV-skip on both paths.
 #include "kernels/attn/common/ptx.cuh"
@@ -21,7 +21,6 @@ constexpr int warps = tile / 16, threads = warps * 32;  // sparse CTA: 1 query t
 constexpr int out_tiles = head_dim / 8;                 // n8 tiles of an output row
 constexpr int pv_chunks = tile / 32;                    // 8-bit k-chunks of O += P V
 constexpr int tile_bytes = tile * head_dim;             // a K tile (64 rows of 128 B) and a V^T tile (128 rows of 64 B)
-constexpr float fp8_v_max = 0.98f;                      // 4 * 64 * 256 * 0.98 = 64,225 < 65,504 FP16 max (arXiv:2606.06521)
 constexpr int fp8_flush_tiles = 4;
 
 struct ExactParams {
@@ -46,22 +45,8 @@ struct ExactParams {
 
 namespace ptx = h3::attn::ptx;
 
-__device__ __forceinline__ uint32_t s8x4_to_e4m3x4(uint32_t w) {
-#if __CUDA_ARCH__ >= 890
-  constexpr float s = fp8_v_max / 127.0f;
-  return ptx::pack_e4m3(float(static_cast<std::int8_t>(w & 0xffu)) * s,
-                        float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * s,
-                        float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * s,
-                        float(static_cast<std::int8_t>(w >> 24)) * s);
-#else
-  (void)w;
-  __trap();
-  return 0;
-#endif
-}
-
-// In-place INT8 [-127, 127] -> E4M3 [-3.93, 3.93] conversion of Spark's contiguous V^T and summary_v buffers on
-// sm_89 (vectorized 16B loads/stores, ~0.4 ms at 3s). Epilogue multiplies v_scale by 127 / 3.93 to restore exact scale.
+// In-place INT8 [-127, 127] -> E4M3 [-fp8_v_max, fp8_v_max] conversion of Spark's contiguous V^T and summary_v buffers
+// on sm_89 (vectorized 16B loads/stores, ~0.4 ms at 3s). Epilogue multiplies v_scale by 127 / fp8_v_max to restore exact scale.
 __global__ void __launch_bounds__(256) convert_v_to_e4m3(std::int8_t* __restrict__ data, std::size_t n_uint4) {
   const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
   uint4* ptr = reinterpret_cast<uint4*>(data);

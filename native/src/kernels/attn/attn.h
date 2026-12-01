@@ -18,7 +18,7 @@ inline constexpr int tile = 64;  // rows per query and key tile
 enum class Path : std::uint8_t {
   mma_int8_f16,  // INT8 QK + FP16 P·V, FP16 accumulate per tile: dense without FP8 hardware
   mma_fp8,       // INT8 QK + e4m3 P·V, FP16 accumulate per tile: dense on has_fp8
-  mma_int8,      // INT8 QK + u8 x s8 P·V: Spark on every GPU
+  mma_int8,      // INT8 QK + u8 x s8 P·V: dense & Spark on Ampere (sm_86); fallback on FP8 GPUs
 };
 inline constexpr std::pair<std::string_view, Path> path_names[] = {
     {"mma_int8_f16", Path::mma_int8_f16}, {"mma_fp8", Path::mma_fp8}, {"mma_int8", Path::mma_int8}};

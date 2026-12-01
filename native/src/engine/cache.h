@@ -24,7 +24,7 @@ struct Encoders {
 
 class Cache {
  public:
-  // `identity` names what the encoders run on (their weight files, path and size); a piece made by other encoders never hits.
+  // `identity` names active codec paths and options; a piece made by other encoders never hits.
   explicit Cache(std::string identity = {}, Encoders encoders = {}) : identity_(std::move(identity)), encoders_(std::move(encoders)) {}
 
   struct Result {

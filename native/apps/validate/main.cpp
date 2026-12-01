@@ -5,7 +5,6 @@
 // reference's latent entering the next step (--bar-step: one value for every step, or one per step, comma-separated). Free-run: the whole render from the request's step-1 inputs; its final latent
 // must be within --bar-final of the reference's. One JSON line per step; exit 0 only when every bar holds.
 #include "core/safetensors.h"
-#include "engine/stages.h"
 #include "engine/request.h"
 #include "h3/engine.h"
 

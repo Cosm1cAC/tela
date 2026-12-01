@@ -1,6 +1,5 @@
 // request.safetensors: read and write the DiT's input, one tensor per model::Request field under the field's name.
 #include "engine/request.h"
-#include "engine/stages.h"
 
 #include "core/parse.h"
 #include "core/safetensors.h"

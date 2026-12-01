@@ -1,4 +1,4 @@
-// Spatial tile partitioning shared by the video VAE encoder (overlap 64) and decoder (overlap 32).
+// Spatial tile partitioning shared by the video VAE encoder (overlap 64), video decoder (overlap 32), and image decoder (overlap 64).
 #include "models/vae/video/vae.h"
 
 #include <stdexcept>

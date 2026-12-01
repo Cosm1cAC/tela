@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/parse.h"
 
 #include <algorithm>
 #include <atomic>
@@ -333,10 +334,8 @@ fs::path w4_cache_path(const fs::path& ckpt_path, std::uint64_t& ckpt_size, std:
   if (ec) return {};
   ckpt_mtime = static_cast<std::uint64_t>(mt.time_since_epoch().count());
 
-  fs::path root;
-  if (const std::string env = os::env_var("H3_CACHE"); !env.empty()) root = fs::path(env);
-  else if (const fs::path home = os::home_dir(); !home.empty()) root = home / ".cache" / "h3";
-  else return {};
+  const fs::path root = parse::default_cache_dir();
+  if (root.empty()) return {};
   return root / "text-w4a16" / (ckpt_path.stem().string() + "_w4g32_v4_" + std::to_string(ckpt_size) + ".bin");
 }
 
