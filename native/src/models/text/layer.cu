@@ -223,7 +223,7 @@ void reduce_prompt_attn(const __nv_bfloat16* clip_qkv, const __nv_bfloat16* pref
   const int prompt_len = clip_rows - prompt_begin;
   if (prompt_len <= 0 || !out_attn) return;
   // Uniformly sample up to 64 prompt query tokens so saliency capture stays <15 ms even on 900-token prompts.
-  const int q_stride = std::max(1, prompt_len / 64);
+  const int q_stride = div_up(prompt_len, 64);
   const int q_samples = (prompt_len + q_stride - 1) / q_stride;
   dim3 grid(q_samples, q_heads);
   reduce_prompt_attn_kernel<<<grid, head_dim, 0, stream>>>(clip_qkv, prefix_k, cached_rows, prompt_begin,

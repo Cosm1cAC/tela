@@ -12,9 +12,6 @@ namespace {
 namespace ptx = h3::attn::ptx;
 namespace w4 = h3::linear::int4::detail;
 
-__device__ __forceinline__ int dec_w4_swizzle64(int row, int col16) {
-  return (row << 6) | ((col16 ^ (row & 3)) << 4);
-}
 
 // BM=64, BN=256 (128 gate + 128 up), BK=128, 2-stage (41.2 KB -> 2 CTAs/SM with 100 KB carveout, 0 spills):
 // Hoists fa0[2][4] + fa1[2][4] once outside ni2, uses __frcp_rn for SwiGLU, and fuses H_128 + INT4 quant directly in smem
@@ -47,20 +44,16 @@ __global__ void __launch_bounds__(128, 2)
 gemm_dec_w4a4_swiglu_quant_kernel(const std::uint8_t* __restrict__ q_x, const __half* __restrict__ s_x, int s_x_stride,
                                   const std::uint8_t* __restrict__ q_w, const __half* __restrict__ s_w,
                                   const __nv_bfloat16* __restrict__ bias, int M, int N_half, int K,
-                                  std::uint8_t* __restrict__ q_out, __half* __restrict__ s_out, int s_out_stride) {
+                                  std::uint8_t* __restrict__ q_out, __half* __restrict__ s_out, int s_out_stride,
+                                  bool n_serpentine) {
   extern __shared__ std::uint8_t smem_raw[];
   DecW4Swi128Smem& sm = *reinterpret_cast<DecW4Swi128Smem*>(smem_raw);
 
-  constexpr int kBM = 64, kSwizM = 16;
+  constexpr int kBM = 64;
   const int n_tiles = N_half >> 7;
   const int m_tiles = (M + kBM - 1) / kBM;
-  const int group_ctas = kSwizM * n_tiles;
-  const int gid_blk = blockIdx.x / group_ctas;
-  const int first_m = gid_blk * kSwizM;
-  const int gm = min(kSwizM, m_tiles - first_m);
-  const int in_grp = blockIdx.x - gid_blk * group_ctas;
-  const int tile_m = first_m + (in_grp % gm);
-  const int tile_n = in_grp / gm;
+  int tile_m = 0, tile_n = 0;
+  w4::map_cta_swizzle(int(blockIdx.x), m_tiles, n_tiles, n_serpentine, tile_m, tile_n);
 
   const int bm = tile_m * kBM, bn = tile_n * 128;
   const int N_total = N_half * 2, k_bytes = K >> 1, num_k = K >> 7;
@@ -76,14 +69,14 @@ gemm_dec_w4a4_swiglu_quant_kernel(const std::uint8_t* __restrict__ q_x, const __
       const int r = idx >> 2, c = idx & 3;
       const int gr = bm + r;
       const bool pred = gr < M;
-      w4::cp_async_cg_16(sm.main.A[st] + dec_w4_swizzle64(r, c),
+      w4::cp_async_cg_16(sm.main.A[st] + w4::swizzle64_offset(r, c),
                   q_x + std::size_t(min(gr, M - 1)) * k_bytes + k_off + c * 16, pred);
     }
 #pragma unroll
     for (int it = 0; it < 8; ++it) {
       const int idx = tid + it * 128;
       const int r = idx >> 2, c = idx & 3;
-      w4::cp_async_cg_16(sm.main.B[st] + dec_w4_swizzle64(r, c),
+      w4::cp_async_cg_16(sm.main.B[st] + w4::swizzle64_offset(r, c),
                   q_w + std::size_t(glob_n(r)) * k_bytes + k_off + c * 16, true);
     }
     if (tid < 8) {
@@ -116,16 +109,16 @@ gemm_dec_w4a4_swiglu_quant_kernel(const std::uint8_t* __restrict__ q_x, const __
       sa[mi][1] = __half2float(sm.main.sA[st][r0 + 8]);
       const int ra = wm * 32 + mi * 16 + (lane & 15);
       const int ca = lane >> 4;
-      ptx::ldsm4(fa0[mi], ptx::to_smem(sm.main.A[st] + dec_w4_swizzle64(ra, ca)));
-      ptx::ldsm4(fa1[mi], ptx::to_smem(sm.main.A[st] + dec_w4_swizzle64(ra, 2 + ca)));
+      ptx::ldsm4(fa0[mi], ptx::to_smem(sm.main.A[st] + w4::swizzle64_offset(ra, ca)));
+      ptx::ldsm4(fa1[mi], ptx::to_smem(sm.main.A[st] + w4::swizzle64_offset(ra, 2 + ca)));
     }
 #pragma unroll
     for (int ni2 = 0; ni2 < 8; ++ni2) {
       const int b_base = (ni2 < 4) ? (wn * 64 + ni2 * 16) : (128 + wn * 64 + (ni2 - 4) * 16);
       const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
       std::uint32_t fb0[4], fb1[4];
-      ptx::ldsm4(fb0, ptx::to_smem(sm.main.B[st] + dec_w4_swizzle64(br, (lane >> 3) & 1)));
-      ptx::ldsm4(fb1, ptx::to_smem(sm.main.B[st] + dec_w4_swizzle64(br, 2 + ((lane >> 3) & 1))));
+      ptx::ldsm4(fb0, ptx::to_smem(sm.main.B[st] + w4::swizzle64_offset(br, (lane >> 3) & 1)));
+      ptx::ldsm4(fb1, ptx::to_smem(sm.main.B[st] + w4::swizzle64_offset(br, 2 + ((lane >> 3) & 1))));
       const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
       const float2 sb0 = __half22float2(*reinterpret_cast<const __half2*>(&sm.main.sB[st][b_base + t4 * 2]));
       const float2 sb1 = __half22float2(*reinterpret_cast<const __half2*>(&sm.main.sB[st][b_base + 8 + t4 * 2]));
@@ -191,19 +184,14 @@ __global__ void __launch_bounds__(128, 2)
 gemm_dec_w4a4_res_kernel(const std::uint8_t* __restrict__ q_x, const __half* __restrict__ s_x, int s_x_stride,
                          const std::uint8_t* __restrict__ q_w, const __half* __restrict__ s_w,
                          const __nv_bfloat16* __restrict__ bias, const float* __restrict__ scale,
-                         int M, int N, int K, __half* __restrict__ x_inout) {
+                         int M, int N, int K, __half* __restrict__ x_inout, bool n_serpentine) {
   extern __shared__ std::uint8_t smem_raw[];
   DecW4ResSmem& sm = *reinterpret_cast<DecW4ResSmem*>(smem_raw);
-  constexpr int kBM = 128, kBN = 128, kSwizM = 8;
+  constexpr int kBM = 128, kBN = 128;
   const int n_tiles = N >> 7;
   const int m_tiles = (M + kBM - 1) / kBM;
-  const int group_ctas = kSwizM * n_tiles;
-  const int gid_blk = blockIdx.x / group_ctas;
-  const int first_m = gid_blk * kSwizM;
-  const int gm = min(kSwizM, m_tiles - first_m);
-  const int in_grp = blockIdx.x - gid_blk * group_ctas;
-  const int tile_m = first_m + (in_grp % gm);
-  const int tile_n = in_grp / gm;
+  int tile_m = 0, tile_n = 0;
+  w4::map_cta_swizzle(int(blockIdx.x), m_tiles, n_tiles, n_serpentine, tile_m, tile_n);
 
   const int bm = tile_m * kBM, bn = tile_n * kBN;
   const int k_bytes = K >> 1, num_k = K >> 7;
@@ -218,14 +206,14 @@ gemm_dec_w4a4_res_kernel(const std::uint8_t* __restrict__ q_x, const __half* __r
       const int r = idx >> 2, c = idx & 3;
       const int gr = bm + r;
       const bool pred = gr < M;
-      w4::cp_async_cg_16(sm.main.A[st] + dec_w4_swizzle64(r, c),
+      w4::cp_async_cg_16(sm.main.A[st] + w4::swizzle64_offset(r, c),
                   q_x + std::size_t(min(gr, M - 1)) * k_bytes + k_off + c * 16, pred);
     }
 #pragma unroll
     for (int it = 0; it < 4; ++it) {
       const int idx = tid + it * 128;
       const int r = idx >> 2, c = idx & 3;
-      w4::cp_async_cg_16(sm.main.B[st] + dec_w4_swizzle64(r, c),
+      w4::cp_async_cg_16(sm.main.B[st] + w4::swizzle64_offset(r, c),
                   q_w + std::size_t(bn + r) * k_bytes + k_off + c * 16, true);
     }
     if constexpr (GroupSize == 128) {
@@ -269,16 +257,16 @@ gemm_dec_w4a4_res_kernel(const std::uint8_t* __restrict__ q_x, const __half* __r
         sa[mi][1] = __half2float(sm.main.sA[st][0][wm * 64 + mi * 16 + gid + 8]);
         const int ra = wm * 64 + mi * 16 + (lane & 15);
         const int ca = lane >> 4;
-        ptx::ldsm4(fa0[mi], ptx::to_smem(sm.main.A[st] + dec_w4_swizzle64(ra, ca)));
-        ptx::ldsm4(fa1[mi], ptx::to_smem(sm.main.A[st] + dec_w4_swizzle64(ra, 2 + ca)));
+        ptx::ldsm4(fa0[mi], ptx::to_smem(sm.main.A[st] + w4::swizzle64_offset(ra, ca)));
+        ptx::ldsm4(fa1[mi], ptx::to_smem(sm.main.A[st] + w4::swizzle64_offset(ra, 2 + ca)));
       }
 #pragma unroll
       for (int ni2 = 0; ni2 < 4; ++ni2) {
         const int b_base = wn * 64 + ni2 * 16;
         const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
         std::uint32_t fb0[4], fb1[4];
-        ptx::ldsm4(fb0, ptx::to_smem(sm.main.B[st] + dec_w4_swizzle64(br, (lane >> 3) & 1)));
-        ptx::ldsm4(fb1, ptx::to_smem(sm.main.B[st] + dec_w4_swizzle64(br, 2 + ((lane >> 3) & 1))));
+        ptx::ldsm4(fb0, ptx::to_smem(sm.main.B[st] + w4::swizzle64_offset(br, (lane >> 3) & 1)));
+        ptx::ldsm4(fb1, ptx::to_smem(sm.main.B[st] + w4::swizzle64_offset(br, 2 + ((lane >> 3) & 1))));
         const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
         const float2 sb0 = __half22float2(*reinterpret_cast<const __half2*>(&sm.main.sB[st][0][b_base + t4 * 2]));
         const float2 sb1 = __half22float2(*reinterpret_cast<const __half2*>(&sm.main.sB[st][0][b_base + 8 + t4 * 2]));
@@ -305,14 +293,14 @@ gemm_dec_w4a4_res_kernel(const std::uint8_t* __restrict__ q_x, const __half* __r
         std::uint32_t fa[4][4];
 #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
-          ptx::ldsm4(fa[mi], ptx::to_smem(sm.main.A[st] + dec_w4_swizzle64(wm * 64 + mi * 16 + (lane & 15), sub * 2 + (lane >> 4))));
+          ptx::ldsm4(fa[mi], ptx::to_smem(sm.main.A[st] + w4::swizzle64_offset(wm * 64 + mi * 16 + (lane & 15), sub * 2 + (lane >> 4))));
         }
 #pragma unroll
         for (int ni2 = 0; ni2 < 4; ++ni2) {
           const int b_base = wn * 64 + ni2 * 16;
           const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
           std::uint32_t fb[4];
-          ptx::ldsm4(fb, ptx::to_smem(sm.main.B[st] + dec_w4_swizzle64(br, sub * 2 + ((lane >> 3) & 1))));
+          ptx::ldsm4(fb, ptx::to_smem(sm.main.B[st] + w4::swizzle64_offset(br, sub * 2 + ((lane >> 3) & 1))));
           const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
           const float2 sb0 = __half22float2(*reinterpret_cast<const __half2*>(&sm.main.sB[st][sub][b_base + t4 * 2]));
           const float2 sb1 = __half22float2(*reinterpret_cast<const __half2*>(&sm.main.sB[st][sub][b_base + 8 + t4 * 2]));
@@ -385,9 +373,12 @@ void launch_dec_w4a4_swiglu_quant(const std::uint8_t* q_x, const __half* s_x, in
                                   cudaStream_t stream) {
   const int grid = ((M + 63) / 64) * (N_half / 128);
   if (grid <= 0) return;
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  const bool n_serpentine = w4::use_n_serpentine_swizzle(dev);
   ptx::configure_smem<gemm_dec_w4a4_swiglu_quant_kernel, true>(int(sizeof(DecW4Swi128Smem)));
   gemm_dec_w4a4_swiglu_quant_kernel<<<grid, 128, int(sizeof(DecW4Swi128Smem)), stream>>>(
-      q_x, s_x, s_x_stride, q_w, s_w, bias, M, N_half, K, q_out, s_out, s_out_stride);
+      q_x, s_x, s_x_stride, q_w, s_w, bias, M, N_half, K, q_out, s_out, s_out_stride, n_serpentine);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -396,14 +387,17 @@ void launch_dec_w4a4_res(const std::uint8_t* q_x, const __half* s_x, int s_x_str
                          const float* scale, int M, int N, int K, int group, __half* x_inout, cudaStream_t stream) {
   const int grid = ((M + 127) / 128) * (N / 128);
   if (grid <= 0) return;
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  const bool n_serpentine = w4::use_n_serpentine_swizzle(dev);
   if (group == 128) {
     ptx::configure_smem<gemm_dec_w4a4_res_kernel<128>, true>(int(sizeof(DecW4ResSmem)));
     gemm_dec_w4a4_res_kernel<128><<<grid, 128, int(sizeof(DecW4ResSmem)), stream>>>(
-        q_x, s_x, s_x_stride, q_w, s_w, bias, scale, M, N, K, x_inout);
+        q_x, s_x, s_x_stride, q_w, s_w, bias, scale, M, N, K, x_inout, n_serpentine);
   } else {
     ptx::configure_smem<gemm_dec_w4a4_res_kernel<64>, true>(int(sizeof(DecW4ResSmem)));
     gemm_dec_w4a4_res_kernel<64><<<grid, 128, int(sizeof(DecW4ResSmem)), stream>>>(
-        q_x, s_x, s_x_stride, q_w, s_w, bias, scale, M, N, K, x_inout);
+        q_x, s_x, s_x_stride, q_w, s_w, bias, scale, M, N, K, x_inout, n_serpentine);
   }
   CUDA_CHECK(cudaGetLastError());
 }

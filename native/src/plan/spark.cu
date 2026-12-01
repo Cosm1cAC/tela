@@ -90,18 +90,18 @@ attn::Plan make_spark(const Settings& settings, const Position& at, const attn::
   const attn::Domain domain{.rows = order, .samples = q_samples, .video_tokens = sparse, .heads = heads};
   attn::Source src = attn::source(args, rows.active_rows);
   if (rows.reuse == attn::Reuse::load) src.input = attn::Input::normed;
-  // Cross-step reblock reuse: even Spark steps compute reblock() and async-D2H cache key_permutation behind
-  // attend(); odd Spark steps restore the cached permutation via H2D, cutting reblock cost in half (4x -> 2x).
+  // Cross-step reblock reuse: any computed Spark step whose previous step was cached restores key_permutation via H2D
+  // (leaving cached_step unchanged so the following step recomputes & stores); survives step-cache (tea/taylor) skips.
   if (reblock_cache) reblock_cache->wait_d2h(stream);
   const int warmup = warmup_steps(settings, at.steps);
   const int spark_idx = at.step - warmup;
-  const bool want_reuse = reblock_cache && at.steps >= warmup + 2 && spark_idx > 0 && ((spark_idx & 1) == 1) &&
+  const bool want_reuse = reblock_cache && at.steps >= warmup + 2 && spark_idx > 0 &&
                           reblock_cache->can_reuse(at.block, at.step, sparse, heads);
   if (want_reuse) {
     reblock_cache->load_async(at.block, at.step, key_permutation, stream);
   } else {
     attn::reblock(src, domain, nullptr, args.workspace, key_permutation, key_permutation, stream);
-    if (reblock_cache && at.steps >= warmup + 2 && spark_idx >= 0 && ((spark_idx & 1) == 0))
+    if (reblock_cache && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
       reblock_cache->store_async(at.block, at.step, key_permutation, stream);
   }
   if (rows.reuse == attn::Reuse::load)
