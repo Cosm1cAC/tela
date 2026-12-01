@@ -1,11 +1,17 @@
-# Full-Hessian Coupled HSVDQuant + Hadamard-Domain GPTQ Calibration
+# Full-Hessian Coupled HSVDQuant + Hadamard-Domain GPTQ & Per-Modality Audio-Video Calibration
 
-This document details the quantization mathematics, empirical activation/Hessian capture, ablation studies, and reproducible calibration recipes behind the flagship **`11.77 GB`** checkpoint published at [**`sfumato-ai/MiniMax-H3-INT4`**](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) (`dit/minimax-h3-ref2va-v1.3-int4.safetensors`).
+This document details the quantization mathematics, empirical activation/Hessian capture, **per-modality Audio+Video balancing**, ablation studies, and reproducible calibration recipes behind the pre-calibrated INT4/W4A8 checkpoints and activation scales published at [**`sfumato-ai/MiniMax-H3-INT4`**](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4):
 
-The exact same quantized weight file (`group_size = 256`, Walsh-Hadamard `H_256`, rank `r = 32`, signed INT4 `[-8, +7]`) runs **both** native `tela` kernels with zero conversion and `1.02–1.24 s` load time:
+| Published Artifact (`sfumato-ai/MiniMax-H3-INT4`) | Size | Base / Role | Calibration |
+|---|---:|---|---|
+| [**`dit/minimax-h3-ref2va-int4.safetensors`**](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-ref2va-int4.safetensors) | `11.77 GB` | `Ref2VA` 6-step (`Singularity v1.3`) | 18-clip Full-Hessian HSVDQuant + Hadamard-GPTQ (`g=256, r=32, T=3`) |
+| [**`dit/minimax-h3-fl2va-int4.safetensors`**](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-fl2va-int4.safetensors) | `11.78 GB` | `FL2VA` 25-step base T2V/I2V/Speech (`minimax_h3_fl2va_pruned_int8_convrot`) | **Per-modality Audio+Video balanced** Full-Hessian (`λ=0.15`, `av15_c4`); **50/50 resident on 24 GB even at 15–25 s** |
+| [**`calibration/h3-act-scales.safetensors`**](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/calibration/h3-act-scales.safetensors) | `3.24 MB` | Bundled default (`native/assets/h3-act-scales.safetensors`) | Audio+Video modality-balanced RMS scales (`av15_c4`, cap `≤ 4×`; prior video-only revision in HF Git history) |
 
-- **`--quant dit=int4` (`W4A4` Fast):** `s4×s4→s32` Tensor Core GEMM (`1,003.8 TOPS` isolated on RTX 4090, `0` spills)
+Each quantized weight file (`group_size = 256`, Walsh-Hadamard `H_256`, rank `r = 32`, signed INT4 `[-8, +7]`) runs **both** native `tela` kernels with zero conversion and `1.02–1.24 s` load time:
+
 - **`--quant dit=w4a8` (`W4A8` High Quality):** `s8×s4→s32` Tensor Core GEMM (`408–424 TOPS` on RTX 4090, `0` spills), closing **73–74%** of the remaining Step 5–6 fine-detail gap vs `INT8` and cutting static background temporal flicker by **`−31.6%`**
+- **`--quant dit=int4` (`W4A4` Fast):** `s4×s4→s32` Tensor Core GEMM (`1,003.8 TOPS` isolated on RTX 4090, `0` spills)
 
 ---
 
@@ -31,7 +37,7 @@ Early W4A4 SmoothQuant + SVDQuant pipelines calibrated diagonal per-channel acti
    - `blocks.23.mlp.fc2` ch `5844`: `1.5156 → 43.0000` (**`28.37×`**)
    - `blocks.19.mlp.fc2` ch `13879`: `0.5312 → 14.6875` (**`27.65×`**)
 
-   Those missed channels caused severe out-of-distribution collapse on dark/high-contrast scenes (e.g., `ood02_tokyo_neon` dropped to `13.81 dB` PSNR with `v1`, jumping **`+4.57 dB`** to `18.38 dB` simply by upgrading to `h3-act-scales-diverse-v2.safetensors`, now bundled as `native/assets/h3-act-scales.safetensors`).
+   Those missed channels caused severe out-of-distribution collapse on dark/high-contrast scenes (e.g., `ood02_tokyo_neon` dropped to `13.81 dB` PSNR with `v1`, jumping **`+4.57 dB`** to `18.38 dB` simply by upgrading to multi-domain `v2` scales; `calibration/h3-act-scales.safetensors` / `native/assets/h3-act-scales.safetensors` further extends `v2` with Audio+Video balancing — see Section 5).
 
 2. **Cross-Channel Covariance & Uncoupled SVD+RTN Error:**
    Diagonal `x_rms` ignores off-diagonal feature correlations in `H = E[X^T X]`, and unweighted SVD spends its 32 BF16 low-rank components reconstructing weight directions that carry low activation energy while leaving high-energy correlated residuals quantized by naive RTN.
@@ -44,7 +50,7 @@ We also measured `x_rms` with `Pika 1.0 + RealismSlider 1.5` active. While 44 of
 
 ## 2. Calibration Dataset & Held-Out Evaluation Split
 
-> **Note:** The raw 18-clip calibration inputs, packed `30 GB` FP32 upper-triangle Hessians, and manifests are archived privately in `sfumato-ai/tela-calibration-suite`. The derived `3.24 MB` `h3-act-scales.safetensors` ships directly in `native/assets/h3-act-scales.safetensors` and the resulting `11.77 GB` checkpoint is public at [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4).
+> **Note:** The raw 18-clip calibration inputs, packed `30 GB` FP32 upper-triangle Hessians, and manifests are archived privately in `sfumato-ai/tela-calibration-suite`. The derived `3.24 MB` modality-balanced activation scales ship directly in `native/assets/h3-act-scales.safetensors` ([`calibration/h3-act-scales.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/calibration/h3-act-scales.safetensors)) alongside both `11.77–11.78 GB` checkpoints (`dit/minimax-h3-ref2va-int4.safetensors` + `dit/minimax-h3-fl2va-int4.safetensors`) at [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4).
 
 ### 18-Clip Multi-Domain Calibration Suite (`295.3M` Token Evaluations)
 
@@ -148,11 +154,30 @@ All three variants below execute on the **identical `g=256, r=32` W4A4 runtime k
 
 ---
 
-## 5. How `W4A8` Closes 73–74% of the Remaining Detail Gap (Zero Re-Calibration)
+## 5. Per-Modality Audio-Video Calibration (`FL2VA` INT4 / W4A8)
+
+In MiniMax-H3's unified joint audio-video DiT, video and audio tokens share all **200 linear layers** (`50 blocks × {qkv_proj, out_proj, fc1, fc2}`), yet `Kind::audio` represents only **`~1%`** of total sequence tokens (`~17,568` tokens/layer across 6 diverse speech + SFX clips vs. `1.48M` video tokens). As a result, standard video-only calibration (`v2` / `H_v`) severely starves audio channels:
+
+- **Severe modality mismatch & late-block SwiGLU blind spots:** Cosine similarity between pure audio `x_rms` and video-only `v2` `x_rms` is only **`0.59–0.74`** across all 200 linear layers, with **`25×–52×` SwiGLU blind spots** in `blocks.41..49.mlp.fc2` (up to `2,589.5` vs. `68.0` on `blocks.49.mlp.fc2 ch=6861`).
+- **Lip-sync collapse under video-only `H_v`:** In full-Hessian `FL2VA` quantization (`g=256, r=32, T=3`), video-only `H_v` yields **`3.0×` higher audio Hessian error** (`0.10454` vs. `0.03511` video) and causes lip-sync collapse on held-out speech (`+416.7 ms` lag, `4` audio bursts on `d02_male`).
+- **Per-modality balanced recipe (`av15_c4`):** We combine trace-normalized video and pure-audio Hessians at the **`λ = 0.15` Pareto knee**:
+  $$H_{\text{bal}} = \frac{H_v}{\operatorname{tr}(H_v)} + 0.15\,\frac{H_a}{\operatorname{tr}(H_a)}$$
+  paired with ratio-capped audio-balanced diagonal SmoothQuant scales (`av15_c4`, ratio capped `≤ 4×` to prevent `w_scale` inflation; published at [`calibration/h3-act-scales.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/calibration/h3-act-scales.safetensors) and bundled as `native/assets/h3-act-scales.safetensors`).
+
+| `FL2VA` Full-Hessian Calibration (`g=256, r=32, T=3`) | Video Hessian Error ↓ | Audio Hessian Error ↓ | Held-Out Speech (`d02_male`) | Footprint & Residency |
+|---|---:|---:|---|---|
+| Video-only Hessian `H_v` (`v2` scales) | `0.03511` | `0.10454` (`3.0×` worse) | Collapse (`+416.7 ms` lag, `4` bursts) | `11.78 GB` |
+| **Per-Modality Balanced `H_bal` (`λ = 0.15`, `av15_c4`)** | **`0.03622`** (`+3.2%`) | **`0.03272` (`−68.7%` / `3.19×`)** | **INT8-grade (`−32.8 ms` lag, `0` bursts, `+16%` FaceSharp)** | **`11.78 GB` (50/50 resident on 24 GB at 15–25 s)** |
+
+The resulting **`11.78 GB`** checkpoint ([`dit/minimax-h3-fl2va-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-fl2va-int4.safetensors)) drives **both** `--quant dit=w4a8` and `--quant dit=int4` with zero conversion, and the bundled `avbal` scales also improve `crush-05mp` Ref2VA W4A8 free-run `rel_l2` (`0.4859 → 0.4562`).
+
+---
+
+## 6. How `W4A8` Closes 73–74% of the Remaining Detail Gap (Zero Re-Calibration)
 
 Even with optimal Full-Hessian 4-bit weights, 4-bit dynamic activation quantization (`A4`, 16 levels per `H_256` group) dominates fine-detail error during the final low-noise denoising steps (`Step 5` and `Step 6`).
 
-Passing `--quant dit=w4a8` executes the **exact same `11.77 GB` INT4 checkpoint** through `tela`'s native `s8×s4→s32` Tensor Core path (`w4a8_quant.cu` + `w4a8_gemm.cu`), quantizing post-Hadamard activations to symmetric **INT8 (`[-127, +127]`)** while keeping weights 4-bit in HBM:
+Passing `--quant dit=w4a8` executes the **exact same `11.77–11.78 GB` INT4 checkpoint** through `tela`'s native `s8×s4→s32` Tensor Core path (`w4a8_quant.cu` + `w4a8_gemm.cu`), quantizing post-Hadamard activations to symmetric **INT8 (`[-127, +127]`)** while keeping weights 4-bit in HBM:
 
 | Mode (`crush-092mp`, RTX 4090) | DiT VRAM | Free-Run `rel_l2` ↓ | TF Step 1 ↓ | TF Step 5 ↓ | TF Step 6 ↓ | `sample_ms` |
 |---|---:|---:|---:|---:|---:|---:|
@@ -164,17 +189,17 @@ On Step 5 and Step 6, `W4A8` eliminates **73–74%** of the gap between `W4A4` a
 
 ---
 
-## 6. Reproducible Calibration Commands
+## 7. Reproducible Calibration Commands
 
 ### Fast Local Self-Contained Export (`tela quantize`, `~22 s` on RTX 4090)
 
-Produces a ready-to-load `11.77 GB` self-contained INT4 checkpoint using the bundled `diverse-v2` activation scales (`native/assets/h3-act-scales.safetensors`) and fast GPU HSVDQuant, with optional LoRA folding:
+Produces a ready-to-load `11.77–11.78 GB` self-contained INT4 checkpoint using the bundled Audio+Video balanced `avbal` activation scales (`native/assets/h3-act-scales.safetensors`) and fast GPU HSVDQuant, with optional LoRA folding:
 
 ```bash
 # Pure base export (works with runtime :branch LoRAs)
 tela quantize \
   --in Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
-  -o minimax-h3-ref2va-v1.3-int4.safetensors
+  -o minimax-h3-ref2va-int4.safetensors
 
 # Custom LoRA-folded export (~22 s on RTX 4090, ~850 MiB peak VRAM)
 tela quantize \
@@ -193,37 +218,37 @@ python3 tools/calibrate_full_hessian.py \
   --checkpoint /path/to/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
   --act-scales native/assets/h3-act-scales.safetensors \
   --hessians /path/to/hessians \
-  --output minimax-h3-ref2va-v1.3-w4a4-gold.safetensors \
+  --output minimax-h3-ref2va-int4.safetensors \
   --metrics-out calib_gold_200L.json \
   --rank 32 --group-size 256 --damping 0.01 --outer-iters 3 --group-actorder
 ```
 
 To fold LoRAs during offline Full-Hessian calibration, pass repeatable `--lora path:strength` flags (and `--rescale-hessian` if matching rescaled diagonal scales).
 
-### Running the Calibrated Checkpoint in `tela`
+### Running the Calibrated Checkpoints in `tela`
 
 ```bash
-# Fast W4A4
-tela render --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors \
+# FL2VA 25-step Base T2V + Synchronized Speech (11.78 GB Audio+Video balanced; 50/50 resident at 15-25 s)
+# Use --quant dit=w4a8 (HQ) or --quant dit=int4 (W4A4 fast) on the exact same file!
+tela render --checkpoint minimax-h3-fl2va-int4.safetensors \
+  --quant dit=w4a8 --quant vae-dec=int8 \
+  --spark on --spark-topk 0.15 --spark-warmup 0.12 \
+  --step-cache tea --step-cache-thresh 0.30 \
+  --lora none --sampler euler --cfg 1.0 --shift 6/3 \
+  --size 736x1312 --frames 362 --audio generate \
+  --prompt @speech_15s_prompt.txt -o fl2va_w4a8.mp4
+
+# Ref2VA Fast W4A4
+tela render --checkpoint minimax-h3-ref2va-int4.safetensors \
   --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --lora MMH3-RealismSlider-V1.safetensors:1.5:branch \
   --ref face.png --ref guide.mp4 --prompt @prompt.txt \
   --quant dit=int4 -o out_w4a4.mp4
 
-# High-Quality W4A8 (exact same checkpoint file!)
-tela render --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors \
+# Ref2VA High-Quality W4A8 (exact same checkpoint file!)
+tela render --checkpoint minimax-h3-ref2va-int4.safetensors \
   --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --lora MMH3-RealismSlider-V1.safetensors:1.5:branch \
   --ref face.png --ref guide.mp4 --prompt @prompt.txt \
   --quant dit=w4a8 -o out_w4a8.mp4
 ```
-
-
----
-
-## 5. Modality-Balanced Audio-Video Calibration (`FL2VA` INT4/W4A8)
-
-In MiniMax-H3's unified joint audio-video DiT, `Kind::audio` tokens represent ~1% of total sequence tokens (`~17,568` tokens/layer across 6 diverse speech+SFX clips vs. `1.48M` video tokens), causing video-only calibration (`v2`) to starve audio channels:
-- Cosine similarity between pure audio `x_rms` and video-only `v2` `x_rms` is only **`0.59–0.74`** across all 200 linear layers, with **`25×–52×` SwiGLU blind spots** in `blocks.41..49.mlp.fc2` (up to `2,589.5` vs. `68.0` on `blocks.49.mlp.fc2 ch=6861`).
-- In full-Hessian `FL2VA` quantization (`g=256, r=32, T=3`), video-only `H_v` yields `3.0×` higher audio Hessian error (`0.10454` vs. `0.03511`) and causes lip-sync collapse on held-out speech (`+416.7 ms` lag, `4` bursts on `d02_male`).
-- Combining trace-normalized video + audio Hessians $H_{\text{bal}} = H_v / \text{tr}(H_v) + \lambda \, H_a / \text{tr}(H_a)$ at the **$\lambda = 0.15$ Pareto knee** with ratio-capped audio-balanced diagonal scales (`av15_c4`, ratio capped `<= 4×` to prevent `w_scale` inflation) reduces **Audio Hessian error by `−68.7%` (`3.19×`: `0.10454 → 0.03272`)** at only `+3.2%` video error (`0.03511 → 0.03622`), improves `crush-05mp` Ref2VA W4A8 free-run `rel_l2` (`0.4859 → 0.4562` on the bundled 6-clip `native/assets/h3-act-scales.safetensors`), and restores INT8-grade lip-sync (`-32.8 ms` lag, `0` bursts, `+16%` FaceSharp) on an `11.78 GB` 50/50-resident `FL2VA` checkpoint.

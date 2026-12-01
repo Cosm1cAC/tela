@@ -7,9 +7,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/sfumato-ai/tela/releases"><strong>Release v0.1.0</strong></a>
+  <a href="https://github.com/sfumato-ai/tela/releases"><strong>Release v0.2.0</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><strong>Weights (11.77 GB INT4)</strong></a>
+  <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><strong>Weights (Ref2VA 11.77 GB &amp; FL2VA 11.78 GB INT4/W4A8)</strong></a>
   &nbsp;·&nbsp;
   <a href="https://huggingface.co/datasets/sfumato-ai/tela-showcase"><strong>Full-HD Showcase &amp; Metrics</strong></a>
   &nbsp;·&nbsp;
@@ -32,7 +32,7 @@
 
 - **+81% faster than ComfyUI (apples-to-apples):** 26.7 s vs 48.3 s on RTX 4090 (1.81×), and 67.2 s vs 117.4 s on RTX 3090 (1.75×) on identical 6-step 0.92 MP Ref2VA — zero step-cache tricks.
 - **6 GB VRAM zero-OOM streaming:** Hardware-verified under real driver VRAM caps (5.44–5.56 GiB net peak) via 2 MiB hugepage double-buffered streaming from host RAM (32–64 GB host RAM recommended).
-- **One 11.77 GB INT4 checkpoint, two Tensor Core precisions:** Loads in 1.02 s (0 s calibration) and drives both **W4A4** (1,004 TOPS isolated) and **W4A8** (8-bit activations, −31.6% flicker, closes 73–74% of Step-5/6 detail gap).
+- **Pre-calibrated `11.77–11.78 GB` INT4 checkpoints (`Ref2VA` + Audio+Video Balanced `FL2VA`), two Tensor Core precisions:** Load in 1.02 s (0 s calibration) and drive **both** **W4A4** (`--quant dit=int4`, 1,004 TOPS isolated) and **W4A8** (`--quant dit=w4a8`, 8-bit activations, −31.6% flicker, closes 73–74% of Step-5/6 detail gap) with zero conversion. `FL2VA` uses **per-modality Audio+Video Full-Hessian calibration** (`H_bal = H_v/tr(H_v) + 0.15·H_a/tr(H_a)` + `av15_c4`, **−68.7% / 3.19×** audio Hessian error) and stays **50/50 resident on 24 GB GPUs even at 15–25 s**.
 - **Native 4 MP, 8.09 MP & 16.15 MP stills with zero upscaler (`--image-vae`):** 25-step base H3 at 4 MP runs in **15.1 s** warm on RTX 4090 (faster and +43% sharper than 8-step ComfyUI Krea 2 Turbo at 17.5 s), native **8.09 MP (`2432×3328`)** renders in **29.6 s** (**0.38 s** decode via native 2D `MiniMaxH3ImageVAE` FP16, **−68% 16 px grid**), and native **16.15 MP (`3456×4672`, Spark auto-ON)** renders single-pass in **54.8 s** (**0.73 s** decode, **8.7× faster** than 3D Video VAE).
 - **60 s+ flat-VRAM long video & decoder-free `pi-H3` (2 / 4 / 8 steps + audio):** MultiDiffusion temporal windows hold constant O(1) VRAM (−0.01% delta from 6 s to 60 s), while native full-adapter Stanford `pi-H3` DWD (`--dwd-adapter`) runs **1.73× faster than PyTorch `ComfyUI-piFlow`** (`33.1 s` vs `56.9 s` on RTX 3090) with **0 Video VAE Decoder** and synchronized **32 kHz stereo BigVGAN audio**.
 - **Zero-leak production hardened:** 29/29 CPU CTests PASS under ASan+UBSan+LSan (plus 6/6 GPU Image VAE parity tests at **60.05–61.74 dB** vs PyTorch FP16), `compute-sanitizer` 0 errors / 0 hazards, 0 register spills across all 161 CUDA kernels, 0 MiB drift across 10-render server soak, and inline **Kitty Graphics Protocol** sharp final preview inside Ghostty / Kitty / WezTerm.
@@ -45,11 +45,12 @@
 
 ## Visual Proof of Work — The *La Dama* Stress-Test Story
 
-> **Checkpoints Used (Zero Subject LoRA Training):**
-> - **INT4 (`W4A4` / `W4A8` / `6 GB`):** [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) (`minimax-h3-ref2va-v1.3-int4.safetensors`, 11.77 GB Full-Hessian HSVDQuant + Hadamard-GPTQ quant of `Singularity v1.3`)
-> - **INT8 Oracle (`Ref2VA`, `I2V`, `1.5–16.15 MP` Stills):** `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors` (21.0 GB)
-> - **Pure `T2V` + Audio:** `minimax_h3_fl2va_pruned_int8_convrot.safetensors` + `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors`
-> - **Decoder-Free `pi-H3` DWD + Audio:** `minimax_h3_fl2va_pruned_int8_convrot.safetensors` + `pi_h3_{2,4}step_dwd_adapter_int8_convrot.safetensors` (all 544 tensors loaded natively: 97 DiT full-weight overrides + 276 rank-64 LoRAs + 171 `SolH3DWDHead` pixel-refiner weights, **0 Video VAE Decoder**)
+> **Pre-Calibrated Checkpoints (`Ref2VA` & `FL2VA` — Zero Subject LoRA Training):**
+> - **`Ref2VA` INT4 (`W4A8` / `W4A4` / `6 GB`):** [`sfumato-ai/MiniMax-H3-INT4/dit/minimax-h3-ref2va-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-ref2va-int4.safetensors) (`11.77 GB` Full-Hessian HSVDQuant + Hadamard-GPTQ quant of `Singularity v1.3`; drives both `--quant dit=w4a8` and `--quant dit=int4`)
+> - **`FL2VA` INT4 (`W4A8` / `W4A4` · 25-Step Base T2V/I2V/Speech):** [`sfumato-ai/MiniMax-H3-INT4/dit/minimax-h3-fl2va-int4.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/dit/minimax-h3-fl2va-int4.safetensors) (`11.78 GB` **per-modality Audio+Video balanced** Full-Hessian quant of `minimax_h3_fl2va_pruned_int8_convrot`; 50/50 resident on 24 GB even at 15–25 s; drives both `--quant dit=w4a8` and `--quant dit=int4`)
+> - **`FL2VA` INT8 Oracle (Pure `T2V` + Audio & `pi-H3`):** [`Comfy-Org/MiniMax-H3`](https://huggingface.co/Comfy-Org/MiniMax-H3) (`minimax_h3_fl2va_pruned_int8_convrot.safetensors`, 21.0 GB) + optional `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors` or `pi_h3_{2,4}step_dwd_adapter_int8_convrot.safetensors` (544 tensors loaded natively, **0 Video VAE Decoder**)
+> - **`Ref2VA` INT8 Oracle (`Ref2VA`, `I2V`, `1.5–16.15 MP` Stills):** `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors` (21.0 GB)
+> - **Why per-modality calibration matters for `FL2VA`:** In MiniMax-H3's unified joint DiT, `Kind::audio` is only `~1%` of tokens — video-only calibration (`0.59–0.74` cos sim to audio `x_rms`) misses `25×–52×` SwiGLU outliers in `blocks.41..49.mlp.fc2`, causing `3×` higher audio Hessian error and lip-sync collapse. Our trace-normalized joint Hessian `H_bal = H_v/tr(H_v) + 0.15·H_a/tr(H_a)` + ratio-capped `av15_c4` scales ([`calibration/h3-act-scales.safetensors`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/blob/main/calibration/h3-act-scales.safetensors)) cuts audio Hessian error by **`−68.7%` (`3.19×`)** at only `+3.2%` video delta — restoring INT8-grade lip-sync in `11.78 GB` (see [`docs/calibration.md`](docs/calibration.md)).
 >
 > *Sfumato* ("in the manner of smoke") is Leonardo da Vinci's painting technique. We pull his public-domain *Lady with an Ermine* (c. 1489) out of her painting into one studio character sheet (`dama_sheet_final.png`, front + back + close-up) and pass that single `<Picture 1>` into every swap, animation, and ultra-high-res still below — **zero subject LoRA training**. **Click any GIF or preview for the full HD MP4 (with audio) or lossless PNG on [`sfumato-ai/tela-showcase`](https://huggingface.co/datasets/sfumato-ai/tela-showcase).**
 
@@ -184,7 +185,7 @@ Drop every reference image — and then drop the entire **2.4B Video VAE Decoder
 # Download tela-linux-x86_64.tar.gz (or tela-windows-x86_64.zip) from GitHub Releases
 tar -xzf tela-linux-x86_64.tar.gz -C ~/.local
 export PATH="$HOME/.local/bin:$PATH"
-tela --version   # sfumato tela 0.1.0 (abi v2)
+tela --version   # sfumato tela 0.2.0 (abi v2)
 ```
 
 **Runtime requirements (prebuilt binaries):**
@@ -213,9 +214,10 @@ ctest --test-dir build -L cpu --output-on-failure
 ```text
 $H3_MODELS/
 ├── diffusion_models/
-│   ├── minimax-h3-ref2va-v1.3-int4.safetensors                    # 11.77 GB Sfumato INT4 (W4A4 + W4A8)
-│   ├── Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors # optional 21 GB INT8 oracle (Ref2VA & stills)
-│   └── minimax_h3_fl2va_pruned_int8_convrot.safetensors           # optional 21 GB FL2VA base (pure T2V & pi-H3)
+│   ├── minimax-h3-ref2va-int4.safetensors                    # 11.77 GB Sfumato INT4 Ref2VA (W4A8 + W4A4)
+│   ├── minimax-h3-fl2va-int4.safetensors                       # 11.78 GB Sfumato INT4 FL2VA Audio+Video balanced (W4A8 + W4A4)
+│   ├── minimax_h3_fl2va_pruned_int8_convrot.safetensors           # optional 21 GB FL2VA INT8 base (pure T2V & pi-H3)
+│   └── Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors # optional 21 GB Ref2VA INT8 oracle (Ref2VA & stills)
 ├── text_encoders/
 │   └── qwen3vl_32b_minimax_h3_int8_convrot.safetensors            # Qwen3-VL 32B multimodal encoder
 ├── vae/
@@ -244,11 +246,20 @@ huggingface-cli download Comfy-Org/MiniMax-H3 \
   vae/minimax_h3_audio_vae_fp32.safetensors \
   --local-dir "$H3_MODELS"
 
-# 2. Flagship 11.77 GB Sfumato INT4 DiT (drives both W4A4 & W4A8; 0 s calib, 1.02 s load)
+# 2. Flagship Sfumato INT4/W4A8 DiT checkpoints (each drives BOTH --quant dit=w4a8 & dit=int4; 0 s calib, 1.02 s load)
+#    - Ref2VA 6-step (11.77 GB): dit/minimax-h3-ref2va-int4.safetensors
+#    - FL2VA 25-step base T2V/I2V/Speech, Audio+Video balanced (11.78 GB, 50/50 resident on 24 GB at 15-25 s): dit/minimax-h3-fl2va-int4.safetensors
 huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
-  dit/minimax-h3-ref2va-v1.3-int4.safetensors \
+  dit/minimax-h3-ref2va-int4.safetensors \
+  dit/minimax-h3-fl2va-int4.safetensors \
   --local-dir /tmp/h3-dl
-mv /tmp/h3-dl/dit/minimax-h3-ref2va-v1.3-int4.safetensors "$H3_MODELS/diffusion_models/"
+mv /tmp/h3-dl/dit/minimax-h3-*.safetensors "$H3_MODELS/diffusion_models/"
+
+# 2b. Optional 21 GB FL2VA INT8 oracle & LightX2V 8-step LoRA (also used as base for decoder-free pi-H3)
+huggingface-cli download Comfy-Org/MiniMax-H3 \
+  diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  loras/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors \
+  --local-dir "$H3_MODELS"
 
 # 3. Optional 1.11 GB 2D Image VAE (auto-used for --frames 1 stills: 8x faster, -68% grid)
 huggingface-cli download ostris/ostris_h3_image_vae \
@@ -259,11 +270,7 @@ huggingface-cli download Comfy-Org/MiniMax-H3-Image \
   vae/minimax_h3_image_vae_fp16.safetensors \
   --local-dir "$H3_MODELS"
 
-# 4. Optional pure T2V (FL2VA + LightX2V 8-step) & decoder-free Stanford pi-H3 DWD adapters
-huggingface-cli download Comfy-Org/MiniMax-H3 \
-  diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors \
-  loras/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors \
-  --local-dir "$H3_MODELS"
+# 4. Optional decoder-free Stanford pi-H3 DWD adapters (uses FL2VA INT8 from step 2b)
 huggingface-cli download Lakonik/pi-H3 \
   pi_h3_4step_dwd_adapter_int8_convrot.safetensors \
   pi_h3_2step_dwd_adapter_int8_convrot.safetensors \
@@ -284,7 +291,7 @@ One copy-paste command per task. Omit `-o` to auto-save timestamped files into `
 ```bash
 # 1. Ref2VA Character Swap (W4A8 HQ · 11.9 GB DiT · forced guide audio)
 tela render \
-  --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --seed 1489 \
   --prompt "Replace the person in <Video 1> with the woman from <Picture 1>, matching exact camera motion, lighting, and lip-sync." \
@@ -292,7 +299,7 @@ tela render \
 
 # 2. Multi-Ref Compositional Video (<Picture 1> character + <Picture 2> prop + generated stereo audio)
 tela render \
-  --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref character.png:0.92mp --ref prop.png:512x512 --size 736x1024 --frames 73 --audio generate \
   --prompt "The woman from <Picture 1> wears the sunglasses and lifts the espresso cup from <Picture 2> at a sunlit Milanese cafe." \
@@ -300,7 +307,7 @@ tela render \
 
 # 3. Image-to-Video (I2V + BigVGAN stereo audio · 14.5–15.7 s warm in W4A4 on RTX 4090)
 tela render \
-  --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=int4 \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=int4 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref start_frame.png:736x1024 --size 736x1024 --frames 73 --audio generate \
   --prompt "Animate <Picture 1>: gentle breeze moves her hair as she takes a slow sip of espresso, soft street chatter and porcelain clink." \
@@ -315,10 +322,11 @@ tela render \
   --size 1280x704 --frames 73 --audio generate \
   --prompt @t2v_prompt.txt -o t2v.mp4
 
-# 4b. Fast 25-Step Base FL2VA T2V + Synchronized Speech (1.62× W4A8 / 1.96× W4A4; also works on INT8/BF16, 0 extra VRAM)
-#     Swap --checkpoint + --quant dit=int8 for INT8, dit=w4a8 for 11.8 GB HQ, or dit=int4 for fastest W4A4.
+# 4b. Fast 25-Step Base FL2VA T2V + Synchronized Speech (11.78 GB Audio+Video balanced, 50/50 resident at 15-25 s!)
+#     1.62× with --quant dit=w4a8 (HQ) or 1.96× with --quant dit=int4 (W4A4 fast) on minimax-h3-fl2va-int4.safetensors;
+#     also works on minimax_h3_fl2va_pruned_int8_convrot.safetensors with --quant dit=int8.
 tela render \
-  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors --quant dit=int8 --quant vae-dec=int8 \
+  --checkpoint minimax-h3-fl2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
   --spark on --spark-topk 0.15 --spark-warmup 0.12 \
   --step-cache tea --step-cache-thresh 0.30 \
   --lora none --sampler euler --cfg 1.0 --shift 6/3 \
@@ -355,13 +363,13 @@ tela render \
 
 # 8. 6 GB GPU Zero-OOM Streaming (5.5 GiB net peak VRAM · +0.0% DiT overhead vs resident W4A8)
 tela render --vram-budget 6gb \
-  --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref sheet.png:0.92mp --ref guide.mp4 --audio forced --prompt @prompt.txt -o swap_6gb.mp4
 
 # 9. 15 s–60 s+ Long Video (Single-Pass by Default; MultiDiffusion Context Windows on Overflow or Explicit --window-frames)
 tela render --window-frames 141 --window-overlap 39 --window-blend auto --window-rope local \
-  --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
+  --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref sheet.png:0.92mp --ref guide_10s.mp4 --audio forced --prompt @prompt.txt -o long_10s.mp4
 ```
@@ -397,9 +405,10 @@ tela render \
 
 | Goal | Exact Flags | Notes |
 |---|---|---|
-| **Fastest INT4 (`W4A4`)** | `--checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=int4` | 11.9 GB DiT · 1.02 s load · 0 s calib |
-| **HQ Skin / Low Flicker (`W4A8`)** | `--checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8` | Same 11.77 GB file · −31.6% flicker |
-| **Full INT8 Oracle** | `--checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors --quant dit=int8 --quant vae-dec=int8` | 21.0 GB DiT · best for 25-step 4–8 MP stills |
+| **Fastest Ref2VA (`W4A4`)** | `--checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=int4` | 11.77 GB · 1.02 s load · 0 s calib |
+| **HQ Ref2VA / Low Flicker (`W4A8`)** | `--checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-dec=int8` | Same 11.77 GB file · −31.6% flicker |
+| **FL2VA Base T2V / Speech (`W4A8` / `W4A4`)** | `--checkpoint minimax-h3-fl2va-int4.safetensors --quant dit=w4a8` (or `dit=int4`) | 11.78 GB Audio+Video balanced · 50/50 resident 15–25 s |
+| **Full INT8 Oracle** | `--checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors --quant dit=int8 --quant vae-dec=int8` | 21.0 GB DiT · best for 25-step 4–8 MP stills (or `minimax_h3_fl2va_pruned_int8_convrot.safetensors` for FL2VA/pi-H3) |
 | **LoRA on INT4 (`:branch`)** | `--lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch` | Runtime BF16 branch — no re-quantization |
 | **LoRA on INT8 (`:fold`)** | `--lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0` | 0 ms runtime cost (`--lora none` clears preset) |
 | **Ref-Only CodecOPSD LoRA** | `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref --ref-tokens codec` | Prunes reference tokens (18.9 s DiT on 4090) |
@@ -411,7 +420,7 @@ Keep DiT weights, codecs, and the Qwen3-VL `<Picture 1..N>` KV prefix cache warm
 
 ```bash
 tela serve \
-  --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors \
+  --checkpoint minimax-h3-ref2va-int4.safetensors \
   --quant dit=w4a8 --quant vae-dec=int8 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --listen 127.0.0.1:8765
@@ -593,7 +602,7 @@ Every paper, algorithm, model, and open-source reference implemented or used in 
 | **BigVGAN** | [`arXiv:2206.04658`](https://arxiv.org/abs/2206.04658) | Chunked native C++/CUDA audio neural vocoder (32 kHz stereo AAC output) |
 | **Kitty Graphics Protocol** | [sw.kovidgoyal.net/kitty/graphics-protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) | Zero-dependency inline RGB24 terminal rendering (`a=T,f=24`) for Ghostty, Kitty, WezTerm & Konsole |
 | **Pika Flex & LightX2V Turbo LoRAs** | [Pika Flex](https://huggingface.co/pika-art) · [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo) | 6-step Pika Ref2VA and 8-step LightX2V FL2VA distilled LoRAs evaluated in video & still benchmarks |
-| **Sfumato INT4 Weights & Showcase** | [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) · [`sfumato-ai/tela-showcase`](https://huggingface.co/datasets/sfumato-ai/tela-showcase) | Pre-calibrated Full-Hessian INT4 checkpoint (11.77 GB) and full-HD showcase dataset with raw JSON metrics |
+| **Sfumato INT4 Weights & Showcase** | [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4) · [`sfumato-ai/tela-showcase`](https://huggingface.co/datasets/sfumato-ai/tela-showcase) | Pre-calibrated Full-Hessian INT4/W4A8 checkpoints (`Ref2VA` 11.77 GB + Audio+Video balanced `FL2VA` 11.78 GB) and full-HD showcase dataset |
 | ***Lady with an Ermine* (c. 1489)** | Leonardo da Vinci (Public Domain · Wikimedia Commons) | Reference painting for zero-shot *Sfumato / Tela* multi-modality verification |
 
 ---

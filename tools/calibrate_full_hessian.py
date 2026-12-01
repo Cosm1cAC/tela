@@ -552,7 +552,7 @@ def main():
     ap = argparse.ArgumentParser(description="Full-Hessian Coupled HSVDQuant + Hadamard-GPTQ Calibrator")
     ap.add_argument("--checkpoint", required=True, help="Base MiniMax-H3 .safetensors checkpoint")
     ap.add_argument("--lora", action="append", default=[], help="Optional LoRA to fold: path:strength (repeatable)")
-    ap.add_argument("--act-scales", required=True, help="h3-act-scales-diverse-v2.safetensors")
+    ap.add_argument("--act-scales", required=True, help="h3-act-scales.safetensors")
     ap.add_argument("--hessians", required=True, help="Directory with manifest.json + block_XX.bin")
     ap.add_argument("--output", required=True, help="Output W4A4 .safetensors path")
     ap.add_argument("--metrics-out", required=True, help="Output JSON metrics report path")

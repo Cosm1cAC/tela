@@ -14,7 +14,7 @@ description: Run bare-metal MiniMax-H3 video and image generation with the sfuma
 ### Check Readiness First
 
 ```bash
-tela --version          # expected: sfumato tela 0.1.0 (abi v2)
+tela --version          # expected: sfumato tela 0.2.0 (abi v2)
 tela doctor --json      # checks GPU, sm_arch, VRAM, 6-24 GB residency, models, cache, ffmpeg
 ```
 
@@ -61,10 +61,14 @@ huggingface-cli download Comfy-Org/MiniMax-H3 \
   vae/minimax_h3_audio_vae_fp32.safetensors \
   --local-dir "$H3_MODELS"
 
-# 2. Flagship 11.77 GB Sfumato INT4 DiT (drives both W4A4 and W4A8; loads in ~1 s, 0 s calib)
+# 2. Flagship Sfumato INT4/W4A8 DiT checkpoints (each drives BOTH --quant dit=w4a8 & dit=int4; ~1 s load, 0 s calib)
+#    - Ref2VA 6-step (11.77 GB): dit/minimax-h3-ref2va-int4.safetensors
+#    - FL2VA 25-step base T2V/I2V/Speech, Audio+Video balanced (11.78 GB, 50/50 resident at 15-25 s): dit/minimax-h3-fl2va-int4.safetensors
 huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
-  dit/minimax-h3-ref2va-v1.3-int4.safetensors --local-dir /tmp/h3-dl
-mv /tmp/h3-dl/dit/minimax-h3-ref2va-v1.3-int4.safetensors "$H3_MODELS/diffusion_models/"
+  dit/minimax-h3-ref2va-int4.safetensors \
+  dit/minimax-h3-fl2va-int4.safetensors \
+  --local-dir /tmp/h3-dl
+mv /tmp/h3-dl/dit/minimax-h3-*.safetensors "$H3_MODELS/diffusion_models/"
 
 # 3. Recommended for stills: 1.11 GB 2D Image VAE (8x faster decode, eliminates 16x16 grid)
 huggingface-cli download ostris/ostris_h3_image_vae \
@@ -99,16 +103,17 @@ Place community Ref2VA LoRA `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$H3_MO
 
 | Need | Flag | Checkpoint | VRAM | Tradeoff |
 |---|---|---|---:|---|
-| **Fastest video (`W4A4`)** | `--quant dit=int4` | `minimax-h3-ref2va-v1.3-int4.safetensors` | `11.9 GB` | Fastest DiT (`26.7 s` warm 3 s `0.92 MP` on 4090) |
-| **★ Best skin / lowest flicker (`W4A8`)** | `--quant dit=w4a8 --quant vae-dec=int8` | **Same** `minimax-h3-ref2va-v1.3-int4.safetensors` | `11.9 GB` | Highest INT4 quality (`−31.6%` flicker); also works for 25-step 4–16 MP stills & 6–16 GB GPUs |
+| **Fastest Ref2VA (`W4A4`)** | `--quant dit=int4` | `minimax-h3-ref2va-int4.safetensors` | `11.9 GB` | Fastest DiT (`26.7 s` warm 3 s `0.92 MP` on 4090) |
+| **★ Best skin / lowest flicker Ref2VA (`W4A8`)** | `--quant dit=w4a8 --quant vae-dec=int8` | **Same** `minimax-h3-ref2va-int4.safetensors` | `11.9 GB` | Highest INT4 quality (`−31.6%` flicker); also works for 25-step 4–16 MP stills & 6–16 GB GPUs |
+| **★ FL2VA Base T2V / Speech (`W4A8` / `W4A4`)** | `--quant dit=w4a8` (or `dit=int4`) | `minimax-h3-fl2va-int4.safetensors` | `11.9 GB` | Per-modality Audio+Video balanced (`−68.7%` audio error); **50/50 resident on 24 GB even at 15–25 s** |
 | **INT8 oracle / 25-step stills** | `--quant dit=int8 --quant vae-dec=int8` | `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors` | `21.0 GB` | Reference quality on 24 GB+ GPUs |
-| **Pure T2V & `pi-H3` DWD** | `--quant dit=int8` | `minimax_h3_fl2va_pruned_int8_convrot.safetensors` | `21.0 GB` | Required base for FL2VA 8-step T2V and `pi-H3` DWD |
+| **FL2VA INT8 & `pi-H3` DWD** | `--quant dit=int8` | `minimax_h3_fl2va_pruned_int8_convrot.safetensors` | `21.0 GB` | Required base for `pi-H3` DWD and INT8 FL2VA oracle |
 
 ### Critical LoRA & Sampler Rules
 
 - **NEVER run 6-step `lcm` with `--lora none`!** 6-step `lcm` requires a distilled 6-step LoRA (`pika_h3_flex_ref2va_v1_bf16.safetensors:1.0`). With `--lora none` (undistilled base), always use `--sampler euler` with 25-step knots.
 - **Always pass `--lora none` first** before adding explicit `--lora` flags to clear preset LoRAs.
-- **Pre-quantized INT4 (`minimax-h3-ref2va-v1.3-int4.safetensors`) requires `:branch` LoRAs** (`:fold` is rejected):
+- **Pre-quantized INT4 (`minimax-h3-ref2va-int4.safetensors`) requires `:branch` LoRAs** (`:fold` is rejected):
   ```bash
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch
   ```
@@ -141,7 +146,7 @@ Place community Ref2VA LoRA `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$H3_MO
 
 ```bash
 tela render \
-  --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors \
+  --checkpoint minimax-h3-ref2va-int4.safetensors \
   --quant dit=w4a8 --quant vae-dec=int8 --spark on \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref /abs/sheet.png:0.92mp \
@@ -157,7 +162,7 @@ tela render \
 
 ```bash
 tela render \
-  --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors \
+  --checkpoint minimax-h3-ref2va-int4.safetensors \
   --quant dit=w4a8 --quant vae-dec=int8 --spark on \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref /abs/character.png:0.92mp --ref /abs/prop.png:512x512 \
@@ -170,7 +175,7 @@ tela render \
 
 ```bash
 tela render \
-  --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors \
+  --checkpoint minimax-h3-ref2va-int4.safetensors \
   --quant dit=int4 --spark on \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --ref /abs/start_frame.png:736x1024 \
@@ -179,9 +184,23 @@ tela render \
   -o /abs/i2v.mp4
 ```
 
-### 4. Pure Text-to-Video + Audio (`FL2VA` + LightX2V 8-Step)
+### 4. Pure Text-to-Video + Synchronized Speech/Audio (`FL2VA` INT4/W4A8 or INT8)
 
 ```bash
+# 4a. 25-step Base FL2VA T2V + Speech (11.78 GB Audio+Video balanced, 50/50 resident on 24 GB at 15-25 s!)
+#     Use --quant dit=w4a8 (HQ) or --quant dit=int4 (fastest W4A4) on minimax-h3-fl2va-int4.safetensors
+tela render \
+  --checkpoint minimax-h3-fl2va-int4.safetensors \
+  --quant dit=w4a8 --quant vae-dec=int8 \
+  --spark on --spark-topk 0.15 --spark-warmup 0.12 \
+  --step-cache tea --step-cache-thresh 0.30 \
+  --lora none --sampler euler --cfg 1.0 --shift 6/3 \
+  --knots 1.0,0.986,0.972,0.957,0.940,0.923,0.905,0.885,0.864,0.842,0.818,0.792,0.765,0.735,0.702,0.667,0.628,0.585,0.538,0.486,0.429,0.364,0.290,0.207,0.111,0.0 \
+  --size 736x1312 --frames 362 --audio generate --seed -1 \
+  --prompt @/abs/speech_15s_prompt.txt \
+  -o /abs/t2v_fl2va_15s.mp4
+
+# 4b. FL2VA INT8 + LightX2V 8-Step Turbo
 tela render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant vae-dec=int8 --spark on \
@@ -212,7 +231,7 @@ tela render \
 
 ### 6. Native `4 MP / 8.09 MP / 16.15 MP` Stills (25-Step Base Euler · Zero Upscaler)
 
-Omit `--ref` for pure T2I, or pass `--ref /abs/face.png:640x768` for zero-shot identity lock (`1728x2368` = 4 MP, `2432x3328` = 8.09 MP, `3456x4672` = 16.15 MP). Always keep `--frames 1` (safe even if `-o` is omitted) and `--spark on` for `≥ 8 MP`. On 6–16 GB GPUs (or if only INT4 is downloaded), swap to `--checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=w4a8`:
+Omit `--ref` for pure T2I, or pass `--ref /abs/face.png:640x768` for zero-shot identity lock (`1728x2368` = 4 MP, `2432x3328` = 8.09 MP, `3456x4672` = 16.15 MP). Always keep `--frames 1` (safe even if `-o` is omitted) and `--spark on` for `≥ 8 MP`. On 6–16 GB GPUs (or if only INT4 is downloaded), swap to `--checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8`:
 
 ```bash
 tela render \
@@ -229,7 +248,7 @@ tela render \
 
 ```bash
 tela render \
-  --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors \
+  --checkpoint minimax-h3-ref2va-int4.safetensors \
   --quant dit=w4a8 --quant vae-dec=int8 --frames 1 --audio none --image-vae auto \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --size 1216x1664 --seed -1 \
@@ -264,7 +283,7 @@ tela render \
 Add `--vram-budget 6gb` (or `8gb`) to any INT4 recipe (requires 32–64 GB host RAM):
 
 ```bash
---vram-budget 6gb --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors --quant dit=w4a8
+--vram-budget 6gb --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8
 ```
 
 ### 10. Bake a Custom Self-Contained INT4 Checkpoint (`tela quantize`)
@@ -284,7 +303,7 @@ Start `tela serve` once for 2+ renders to keep weights, codecs, and the Qwen3-VL
 
 ```bash
 tela serve \
-  --checkpoint minimax-h3-ref2va-v1.3-int4.safetensors \
+  --checkpoint minimax-h3-ref2va-int4.safetensors \
   --quant dit=w4a8 --quant vae-dec=int8 --spark on \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
   --listen 127.0.0.1:8765
@@ -340,6 +359,6 @@ curl -fsS -X POST http://127.0.0.1:8765/free
 - **Dimensions:** Explicit `WxH` dimensions must be multiples of 32 (prefer `--size 0.92mp` to preserve input aspect ratio).
 - **Frame counts:** Valid counts are `1` (stills) or `17k + 5` (`22`, `39`, `56`, `73`, `90`, `124`, `141`, `243`).
 - **Interrupts:** `tela render` exits cleanly in `< 100 ms` on `SIGINT` (exit `130`) and `SIGTERM` (exit `143` on POSIX); `tela serve` drains cleanly on `SIGINT` / `SIGTERM`.
-- **Checkpoint choice:** Use `minimax_h3_fl2va_pruned_int8_convrot.safetensors` (or a modality-balanced `fl2va` INT4/W4A8 checkpoint) for pure zero-ref T2V / talking-head (`--audio generate`); reserve `ref2va` checkpoints for `--ref` identity/character swaps.
+- **Checkpoint choice:** Use `minimax-h3-fl2va-int4.safetensors` (`--quant dit=w4a8` or `dit=int4`) or `minimax_h3_fl2va_pruned_int8_convrot.safetensors` (`--quant dit=int8`) for pure zero-ref T2V / talking-head (`--audio generate`); reserve `minimax-h3-ref2va-int4.safetensors` / `ref2va` checkpoints for `--ref` identity/character swaps.
 - **Fast 25-step Euler `FL2VA` speedup (`0` extra VRAM):** Add `--step-cache tea --step-cache-thresh 0.30 --spark-topk 0.15 --spark-warmup 0.12` on 25-step Euler renders (`steps >= 12`). Protects 24% warmup + 20% cooldown (A/V lip-sync lock) and gates both video & audio `rel_l1` (`~1.60×–1.65×` faster W4A8 at `26–28 dB` PSNR; `~2.0×–2.5×` faster with `--quant dit=int4`).
 - **Fast failure diagnosis:** Always run `tela doctor --json` first to verify `$H3_MODELS`, free VRAM, and `ffmpeg`.

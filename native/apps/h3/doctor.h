@@ -201,9 +201,9 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
   };
 
   std::string out = is_colour
-                        ? std::format("{}{}sfumato \xc2\xb7 tela doctor{}  {}v0.1.0 (abi v{}){}\n",
+                        ? std::format("{}{}sfumato \xc2\xb7 tela doctor{}  {}v0.2.0 (abi v{}){}\n",
                                       mark, pal::bone_bold, pal::reset, pal::smoke400, h3_abi_version(), pal::reset)
-                        : std::format("{}sfumato - tela doctor  v0.1.0 (abi v{})\n", mark, h3_abi_version());
+                        : std::format("{}sfumato - tela doctor  v0.2.0 (abi v{})\n", mark, h3_abi_version());
   out += row(1, "gpu", r.cuda_ok ? std::format("{} (sm_{}){}{} / {} free{}{}", r.gpu_name, r.cc, sep,
                                                fmt_gb(r.vram_free_bytes), fmt_gb(r.vram_total_bytes), sep, r.support_status)
                                  : std::string("not detected (CUDA device unavailable)"));

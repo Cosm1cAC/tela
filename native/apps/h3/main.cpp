@@ -395,8 +395,8 @@ int main(int argc, char** argv) {
   try {
     if (argc < 2) usage("the command is `render`, `serve`, `doctor`, or `quantize`");
     const std::string cmd(argv[1]);
-    if (cmd == "--version" || cmd == "-V" || cmd == "version") { std::printf("sfumato tela 0.1.0 (abi v%u)\n", h3_abi_version()); return 0; }
-    if (cmd == "--help" || cmd == "-h" || cmd == "help") { std::printf("sfumato tela 0.1.0 (abi v%u)\n%s\n", h3_abi_version(), usage_text().c_str()); return 0; }
+    if (cmd == "--version" || cmd == "-V" || cmd == "version") { std::printf("sfumato tela 0.2.0 (abi v%u)\n", h3_abi_version()); return 0; }
+    if (cmd == "--help" || cmd == "-h" || cmd == "help") { std::printf("sfumato tela 0.2.0 (abi v%u)\n%s\n", h3_abi_version(), usage_text().c_str()); return 0; }
     const std::vector<std::string> rest(argv + 2, argv + argc);
     if (cmd == "render") { const Cli cli = parse_render(rest); cli.request.empty() ? render_clips(cli) : render_request(cli); return 0; }
     if (cmd == "serve") return cli::run_serve(parse_serve(rest));
