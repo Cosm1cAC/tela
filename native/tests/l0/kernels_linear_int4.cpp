@@ -475,6 +475,57 @@ void test_fused_ops(bool break_swiglu_quant) {
     require(q_diffs == 0 && s_diffs == 0, "multiply_swiglu_quantize code/scale mismatch");
     require(t_rel < 2.0e-3 && y_rel < 1.0e-3, "multiply_swiglu_quantize lora_t/fc2 mismatch");
   }
+  // 5b. Fused multiply_swiglu_quantize for g=256 / r=32 (both fc1_rank=32 and fc1_rank=0)
+  for (int r_fc1 : {32, 0}) {
+    const int m = 277, k_fc1 = 512, n_half = 512, n_fc1 = 2 * n_half, n_fc2 = 256, r = 32, grp = 256;
+    HostWeightW4A4 h_fc1 = make_synthetic_weight(rng, n_fc1, k_fc1, r_fc1, grp);
+    HostWeightW4A4 h_fc2 = make_synthetic_weight(rng, n_fc2, n_half, r, grp);
+    DeviceWeightW4A4 d_fc1(h_fc1), d_fc2(h_fc2);
+    std::vector<__nv_bfloat16> x_h(std::size_t(m) * k_fc1);
+    for (auto& v : x_h) v = __float2bfloat16_rn(float(gaussian(rng) * 0.4));
+    Buffer<__nv_bfloat16> x_dev(x_h);
+    Buffer<std::uint8_t> c_fc1_mem(linear::int4::coded_bytes(linear::Input::plain, m, k_fc1, r_fc1, grp));
+    const linear::Coded c_fc1 = linear::quantize(linear::Format::int4, linear::Path::base, linear::Input::plain,
+                                                 x_dev.pointer, m, k_fc1, c_fc1_mem.pointer, 0, &d_fc1.w);
+
+    Buffer<__nv_bfloat16> mid_dev(std::size_t(m) * n_half);
+    Buffer<std::uint8_t> c_ref_mem(linear::int4::coded_bytes(linear::Input::plain, m, n_half, r, grp));
+    Buffer<__nv_bfloat16> y_ref_dev(std::size_t(m) * n_fc2);
+    linear::multiply_swiglu(linear::Format::int4, linear::Path::base, c_fc1, d_fc1.w, mid_dev.pointer, 0);
+    const linear::Coded c_ref = linear::quantize(linear::Format::int4, linear::Path::base, linear::Input::plain,
+                                                 mid_dev.pointer, m, n_half, c_ref_mem.pointer, 0, &d_fc2.w);
+    linear::multiply(linear::Format::int4, linear::Path::base, c_ref, d_fc2.w, y_ref_dev.pointer, 0);
+
+    Buffer<std::uint8_t> c_fus_mem(linear::int4::coded_bytes(linear::Input::plain, m, n_half, r, grp));
+    Buffer<float> scratch_f32(std::size_t(m) * r);
+    Buffer<__nv_bfloat16> y_fus_dev(std::size_t(m) * n_fc2);
+    const linear::Coded c_fus = linear::int4::multiply_swiglu_quantize(
+        c_fc1, d_fc1.w, d_fc2.w, c_fus_mem.pointer, scratch_f32.pointer, 0);
+    linear::multiply(linear::Format::int4, linear::Path::base, c_fus, d_fc2.w, y_fus_dev.pointer, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> t_ref(std::size_t(m) * r), t_fus(std::size_t(m) * r);
+    CUDA_CHECK(cudaMemcpy(t_ref.data(), c_ref.lora_t, t_ref.size() * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(t_fus.data(), c_fus.lora_t, t_fus.size() * 2, cudaMemcpyDeviceToHost));
+    double te2 = 0.0, tr2 = 0.0;
+    for (std::size_t i = 0; i < t_ref.size(); ++i) {
+      const double a = __bfloat162float(t_ref[i]), b = __bfloat162float(t_fus[i]);
+      te2 += (a - b) * (a - b); tr2 += a * a;
+    }
+    const double t_rel = std::sqrt(te2 / std::max(tr2, 1e-24));
+
+    std::vector<__nv_bfloat16> y_ref(std::size_t(m) * n_fc2), y_fus(std::size_t(m) * n_fc2);
+    CUDA_CHECK(cudaMemcpy(y_ref.data(), y_ref_dev.pointer, y_ref.size() * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(y_fus.data(), y_fus_dev.pointer, y_fus.size() * 2, cudaMemcpyDeviceToHost));
+    double ye2 = 0.0, yr2 = 0.0;
+    for (std::size_t i = 0; i < y_ref.size(); ++i) {
+      const double a = __bfloat162float(y_ref[i]), b = __bfloat162float(y_fus[i]);
+      ye2 += (a - b) * (a - b); yr2 += a * a;
+    }
+    const double y_rel = std::sqrt(ye2 / std::max(yr2, 1e-24));
+    std::printf("  [multiply_swiglu_quantize g=256 r_fc1=%d] lora_t_rel=%.3e fc2_y_rel=%.3e\n", r_fc1, t_rel, y_rel);
+    require(t_rel < 3.0e-3 && y_rel < 3.0e-3, "multiply_swiglu_quantize g=256 mismatch");
+  }
 }
 
 void test_real_checkpoint(const std::filesystem::path& ckpt_path, bool break_lora, bool break_nibble) {

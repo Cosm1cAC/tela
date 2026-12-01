@@ -29,10 +29,17 @@ bool can_swiglu(linear::Format format, const linear::Weight& fc1, const linear::
 linear::Coded run_fc1_swiglu(linear::Format format, linear::Path path, const linear::Coded& fc1_in,
                              const linear::Weight& fc1, const linear::Weight& fc2, const Buffers& b, int rows,
                              cudaStream_t stream) {
-  if (format == linear::Format::int4 && path != linear::Path::w4a8 && fc1.group_size == fc2.group_size &&
-      fc2.group_size == 128 && fc2.rank == 64 && (fc1.rank == 0 || fc1.rank == 64) &&
-      fc2.lora_down != nullptr && fc1.bias == nullptr) {
-    return linear::int4::multiply_swiglu_quantize(fc1_in, fc1, fc2, b.codes_fc2, b.fc1, stream);
+  const bool can_fuse_128 = (fc2.group_size == 128 && fc2.rank == 64 && (fc1.rank == 0 || fc1.rank == 64));
+  const bool can_fuse_256 = (fc2.group_size == 256 && fc2.rank == 32 && (fc1.rank == 0 || fc1.rank == 32) &&
+                             fc2.cols % 256 == 0 && fc1.cols % 256 == 0);
+  if (format == linear::Format::int4 && fc1.group_size == fc2.group_size && fc2.lora_down != nullptr &&
+      fc1.bias == nullptr) {
+    if (path == linear::Path::w4a8 && can_fuse_256) {
+      return linear::w4a8::multiply_swiglu_quantize(fc1_in, fc1, fc2, b.codes_fc2, b.fc1, stream);
+    }
+    if (path != linear::Path::w4a8 && (can_fuse_128 || can_fuse_256)) {
+      return linear::int4::multiply_swiglu_quantize(fc1_in, fc1, fc2, b.codes_fc2, b.fc1, stream);
+    }
   }
   linear::multiply_swiglu(format, path, fc1_in, fc1, b.fc1, stream);
   return linear::quantize(format, path, linear::Input::plain, b.fc1, rows, fc2.cols, b.codes_fc2, stream, &fc2);

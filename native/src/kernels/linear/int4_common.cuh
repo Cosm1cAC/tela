@@ -232,6 +232,11 @@ __device__ __forceinline__ int swz_bf16_64(int row, int col_bf16) {
   return row * 64 + ((c ^ (row & 7)) << 3);
 }
 
+__device__ __forceinline__ int swz_bf16_128(int row, int col_bf16) {
+  const int c = col_bf16 >> 3;
+  return row * 128 + ((c ^ (row & 7)) << 3);
+}
+
 __device__ __forceinline__ void map_cta_swizzle(int linear_cta, int m_tiles, int n_tiles, bool n_serpentine,
                                                        int& tile_m, int& tile_n) {
   if (n_serpentine) {

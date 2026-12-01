@@ -339,6 +339,411 @@ __global__ void __launch_bounds__(kThreads, 2)
   }
 }
 
+// Group-256 / rank-32 fused FC1 DualSwiGLU -> FC2 smooth + H_256 + INT4 quantize + r=32 lora_down.
+// Half-N double-buffered B + full BK=256 + SMEM sA/sB:
+//   SMEM: A[2][128*128] (32 KB) + B[2][128*128] (32 KB) + sA[2][128] (512 B) + sB[2][128] (512 B)
+//         + sX0[128*128] BF16 (32 KB) + sSc[128] FP16 (256 B) = 99,584 B (<= 101,376 B).
+constexpr int kBM_SQ256 = 128;
+constexpr int kThreadsSQ256 = 256;
+constexpr int kRank32 = 32;
+
+struct MainSmemSQ256 {
+  alignas(128) std::uint8_t A[2][kBM_SQ256 * 128];  // 32,768 B
+  alignas(128) std::uint8_t B[2][128 * 128];        // 32,768 B (B[0]=gate, B[1]=up)
+  alignas(128) __half sA[2][kBM_SQ256];             //    512 B
+  alignas(128) __half sB[2][128];                   //    512 B
+};  // 66,560 B
+
+constexpr std::size_t kSwiGLUQuant256Smem =
+    sizeof(MainSmemSQ256) + kBM_SQ256 * 128 * sizeof(__nv_bfloat16) + kBM_SQ256 * sizeof(__half);
+static_assert(sizeof(MainSmemSQ256) == 66560 && kSwiGLUQuant256Smem == 99584 && kSwiGLUQuant256Smem <= 101376);
+
+__device__ __forceinline__ __half2 i32x2_to_h2_sq(std::int32_t a, std::int32_t b) {
+  return __halves2half2(__int2half_rn(a), __int2half_rn(b));
+}
+
+__device__ __forceinline__ std::size_t wide_off_sq(int row, int stride, std::size_t col) {
+  std::size_t out;
+  asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(out) : "r"(static_cast<std::uint32_t>(row)), "r"(static_cast<std::uint32_t>(stride)), "l"(col));
+  return out;
+}
+
+__global__ void __launch_bounds__(kThreadsSQ256, 1)
+    gemm_swiglu_quant256_r32_kernel(SwiGLUQuantArgs a) {
+  extern __shared__ std::uint8_t smem_raw[];
+
+  int tm = 0, tg = 0;
+  map_cta_swizzle(blockIdx.x, (a.M + kBM_SQ256 - 1) / kBM_SQ256, a.N_half / 256, a.n_serpentine, tm, tg);
+  const int bm = tm * kBM_SQ256;
+  const int bn_grp = tg * 256;
+
+  auto& main = *reinterpret_cast<MainSmemSQ256*>(smem_raw);
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int wm = warp >> 2;  // 0..1 (WM = 64 -> 4 m16)
+  const int wn = warp & 3;   // 0..3 (WN = 64 -> 4 gate + 4 up n8)
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+  const int N = a.N_half * 2;
+  const int k_bytes = a.K >> 1;
+  const int num_k_tiles = a.K >> 8;
+
+  const int r0_ld = tid >> 3, c_ld = tid & 7;
+
+#pragma unroll 1
+  for (int sub_out = 0; sub_out < 2; ++sub_out) {
+    const int bn = bn_grp + sub_out * 128;
+
+    auto issue_a = [&](int kt, int st_a) {
+      const std::size_t col_off = std::size_t(kt) * 128 + std::size_t(c_ld * 16);
+#pragma unroll
+      for (int it = 0; it < 4; ++it) {
+        const int r = r0_ld + it * 32;
+        const int ga = bm + r;
+        cp_async_cg_16(main.A[st_a] + swizzle128_offset(r, c_ld),
+                       a.q_x + wide_off_sq(min(ga, a.M - 1), k_bytes, col_off), ga < a.M);
+      }
+      if (tid < 16) {
+        const int r = tid * 8, m_row = bm + r;
+        const bool pred = (m_row < a.M);
+        cp_async_cg_16(&main.sA[st_a][r], a.s_x + wide_off_sq(kt, a.s_x_stride, std::size_t(pred ? m_row : 0)), pred);
+      }
+    };
+    auto issue_b = [&](int kt, int is_up, int st_b) {
+      const std::size_t col_off = std::size_t(kt) * 128 + std::size_t(c_ld * 16);
+      const int row_base = bn + (is_up ? a.N_half : 0);
+#pragma unroll
+      for (int it = 0; it < 4; ++it) {
+        const int r = r0_ld + it * 32;
+        cp_async_cg_16(main.B[st_b] + swizzle128_offset(r, c_ld),
+                       a.q_w + wide_off_sq(row_base + r, k_bytes, col_off), true);
+      }
+      if (tid < 16) {
+        const int r = tid * 8;
+        cp_async_cg_16(&main.sB[st_b][r], a.w_scale + wide_off_sq(kt, N, std::size_t(row_base + r)), true);
+      }
+    };
+
+    __half2 acc_h2[4][8][2];
+    const __half2 h2_zero = __floats2half2_rn(0.f, 0.f);
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+      for (int ni = 0; ni < 8; ++ni) acc_h2[mi][ni][0] = acc_h2[mi][ni][1] = h2_zero;
+
+    if (num_k_tiles > 0) {
+      issue_a(0, 0);
+      issue_b(0, 0, 0);
+      cp_async_commit();
+      issue_b(0, 1, 1);
+      cp_async_commit();
+      cp_async_wait<1>();
+    }
+    __syncthreads();
+
+#pragma unroll 1
+    for (int kt = 0; kt < num_k_tiles; ++kt) {
+      const int st_a = kt & 1;
+
+      std::uint32_t fa[4][4][4];
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        const int ra = wm * 64 + mi * 16 + (lane & 15);
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks)
+          ldmatrix_x4(fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3],
+                      main.A[st_a] + swizzle128_offset(ra, ks * 2 + (lane >> 4)));
+      }
+
+      const __half2 h2_inv64 = __float2half2_rn(1.f / 64.f);
+
+      // Phase 0: Gate half (ni2 = 0, 1 -> B[0], acc_h2[:, 0..3])
+#pragma unroll
+      for (int ni2 = 0; ni2 < 2; ++ni2) {
+        const int b_base = wn * 32 + ni2 * 16;
+        int br = b_base + (lane & 7) + ((lane & 16) >> 1);
+        if (ni2 > 0) {
+          std::uint32_t dep;
+          memcpy(&dep, &acc_h2[3][ni2 * 2 - 1][1], sizeof(dep));
+          asm volatile("" : "+r"(br) : "r"(dep));
+        }
+        const int bc0 = (lane >> 3) & 1;
+        const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
+        std::uint32_t fb[4][4];
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks)
+          ldmatrix_x4(fb[ks][0], fb[ks][1], fb[ks][2], fb[ks][3], main.B[0] + swizzle128_offset(br, ks * 2 + bc0));
+
+        const __half2 sw0 = *reinterpret_cast<const __half2*>(&main.sB[0][b_base + t4 * 2]);
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+          std::int32_t d0, d1, d2, d3;
+          mma_s4_m16n8k64_zero(d0, d1, d2, d3, fa[mi][0][0], fa[mi][0][1], fa[mi][0][2], fa[mi][0][3], fb[0][0], fb[0][1]);
+#pragma unroll
+          for (int ks = 1; ks < 4; ++ks)
+            mma_s4_m16n8k64_acc(d0, d1, d2, d3, fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3], fb[ks][0], fb[ks][1]);
+          const int r0 = wm * 64 + mi * 16 + gid;
+          const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2_sq(d0, d1), h2_inv64), sw0);
+          const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2_sq(d2, d3), h2_inv64), sw0);
+          acc_h2[mi][n0][0] = __hfma2(s01, __half2half2(main.sA[st_a][r0]), acc_h2[mi][n0][0]);
+          acc_h2[mi][n0][1] = __hfma2(s23, __half2half2(main.sA[st_a][r0 + 8]), acc_h2[mi][n0][1]);
+        }
+
+        const __half2 sw1 = *reinterpret_cast<const __half2*>(&main.sB[0][b_base + 8 + t4 * 2]);
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+          std::int32_t e0, e1, e2, e3;
+          mma_s4_m16n8k64_zero(e0, e1, e2, e3, fa[mi][0][0], fa[mi][0][1], fa[mi][0][2], fa[mi][0][3], fb[0][2], fb[0][3]);
+#pragma unroll
+          for (int ks = 1; ks < 4; ++ks)
+            mma_s4_m16n8k64_acc(e0, e1, e2, e3, fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3], fb[ks][2], fb[ks][3]);
+          const int r0 = wm * 64 + mi * 16 + gid;
+          const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2_sq(e0, e1), h2_inv64), sw1);
+          const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2_sq(e2, e3), h2_inv64), sw1);
+          acc_h2[mi][n1][0] = __hfma2(s01, __half2half2(main.sA[st_a][r0]), acc_h2[mi][n1][0]);
+          acc_h2[mi][n1][1] = __hfma2(s23, __half2half2(main.sA[st_a][r0 + 8]), acc_h2[mi][n1][1]);
+        }
+      }
+
+      cp_async_wait<0>();
+      __syncthreads();
+      if (kt + 1 < num_k_tiles) {
+        issue_a(kt + 1, st_a ^ 1);
+        issue_b(kt + 1, 0, 0);
+        cp_async_commit();
+      }
+
+      // Phase 1: Up half (ni2 = 2, 3 -> B[1], acc_h2[:, 4..7])
+#pragma unroll
+      for (int ni2 = 2; ni2 < 4; ++ni2) {
+        const int b_base = wn * 32 + (ni2 - 2) * 16;
+        int br = b_base + (lane & 7) + ((lane & 16) >> 1);
+        {
+          std::uint32_t dep;
+          memcpy(&dep, &acc_h2[3][ni2 * 2 - 1][1], sizeof(dep));
+          asm volatile("" : "+r"(br) : "r"(dep));
+        }
+        const int bc0 = (lane >> 3) & 1;
+        const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
+        std::uint32_t fb[4][4];
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks)
+          ldmatrix_x4(fb[ks][0], fb[ks][1], fb[ks][2], fb[ks][3], main.B[1] + swizzle128_offset(br, ks * 2 + bc0));
+
+        const __half2 sw0 = *reinterpret_cast<const __half2*>(&main.sB[1][b_base + t4 * 2]);
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+          std::int32_t d0, d1, d2, d3;
+          mma_s4_m16n8k64_zero(d0, d1, d2, d3, fa[mi][0][0], fa[mi][0][1], fa[mi][0][2], fa[mi][0][3], fb[0][0], fb[0][1]);
+#pragma unroll
+          for (int ks = 1; ks < 4; ++ks)
+            mma_s4_m16n8k64_acc(d0, d1, d2, d3, fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3], fb[ks][0], fb[ks][1]);
+          const int r0 = wm * 64 + mi * 16 + gid;
+          const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2_sq(d0, d1), h2_inv64), sw0);
+          const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2_sq(d2, d3), h2_inv64), sw0);
+          acc_h2[mi][n0][0] = __hfma2(s01, __half2half2(main.sA[st_a][r0]), acc_h2[mi][n0][0]);
+          acc_h2[mi][n0][1] = __hfma2(s23, __half2half2(main.sA[st_a][r0 + 8]), acc_h2[mi][n0][1]);
+        }
+
+        const __half2 sw1 = *reinterpret_cast<const __half2*>(&main.sB[1][b_base + 8 + t4 * 2]);
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+          std::int32_t e0, e1, e2, e3;
+          mma_s4_m16n8k64_zero(e0, e1, e2, e3, fa[mi][0][0], fa[mi][0][1], fa[mi][0][2], fa[mi][0][3], fb[0][2], fb[0][3]);
+#pragma unroll
+          for (int ks = 1; ks < 4; ++ks)
+            mma_s4_m16n8k64_acc(e0, e1, e2, e3, fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3], fb[ks][2], fb[ks][3]);
+          const int r0 = wm * 64 + mi * 16 + gid;
+          const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2_sq(e0, e1), h2_inv64), sw1);
+          const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2_sq(e2, e3), h2_inv64), sw1);
+          acc_h2[mi][n1][0] = __hfma2(s01, __half2half2(main.sA[st_a][r0]), acc_h2[mi][n1][0]);
+          acc_h2[mi][n1][1] = __hfma2(s23, __half2half2(main.sA[st_a][r0 + 8]), acc_h2[mi][n1][1]);
+        }
+      }
+
+      if (kt + 1 < num_k_tiles) {
+        cp_async_wait<0>();
+        __syncthreads();
+        issue_b(kt + 1, 1, 1);
+        cp_async_commit();
+      } else {
+        __syncthreads();
+      }
+    }
+
+    float acc[4][8][4];
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+      for (int ni = 0; ni < 8; ++ni) {
+        const float2 f01 = __half22float2(acc_h2[mi][ni][0]);
+        const float2 f23 = __half22float2(acc_h2[mi][ni][1]);
+        acc[mi][ni][0] = f01.x * 64.f;
+        acc[mi][ni][1] = f01.y * 64.f;
+        acc[mi][ni][2] = f23.x * 64.f;
+        acc[mi][ni][3] = f23.y * 64.f;
+      }
+    }
+
+    if (a.fc1_rank == kRank32 && a.lora_t != nullptr && a.lora_up != nullptr) {
+      std::uint8_t* sT_ptr = smem_raw;
+      std::uint8_t* sL_ptr = smem_raw + 8192;
+#pragma unroll
+      for (int it = 0; it < 2; ++it) {
+        const int idx = tid + it * kThreadsSQ256;
+        const int row = idx >> 2, chunk = idx & 3;
+        const int g_row = bm + row;
+        cp_async_cg_16(sT_ptr + swizzle64_offset(row, chunk),
+                       a.lora_t + std::size_t(min(g_row, a.M - 1)) * kRank32 + chunk * 8, g_row < a.M);
+      }
+#pragma unroll
+      for (int it = 0; it < 4; ++it) {
+        const int idx = tid + it * kThreadsSQ256;
+        const int row = idx >> 2, chunk = idx & 3;
+        const int gb = (row < 128) ? (bn + row) : (a.N_half + bn + (row - 128));
+        cp_async_cg_16(sL_ptr + swizzle64_offset(row, chunk),
+                       a.lora_up + std::size_t(gb) * kRank32 + chunk * 8, true);
+      }
+      cp_async_commit();
+      cp_async_wait<0>();
+      __syncthreads();
+
+#pragma unroll 1
+      for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+        for (int ni2 = 0; ni2 < 4; ++ni2) {
+          const int b_base = (ni2 < 2) ? (wn * 32 + ni2 * 16) : (128 + wn * 32 + (ni2 - 2) * 16);
+          const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
+          const int bc = ks * 2 + ((lane >> 3) & 1);
+          std::uint32_t b00, b10, b01, b11;
+          ldmatrix_x4(b00, b10, b01, b11, sL_ptr + swizzle64_offset(br, bc));
+          const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
+#pragma unroll
+          for (int mi = 0; mi < 4; ++mi) {
+            std::uint32_t a0, a1, a2, a3;
+            const int r = wm * 64 + mi * 16 + (lane & 15);
+            const int c = ks * 2 + (lane >> 4);
+            ldmatrix_x4(a0, a1, a2, a3, sT_ptr + swizzle64_offset(r, c));
+            mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3], a0, a1, a2, a3, b00, b10);
+            mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3], a0, a1, a2, a3, b01, b11);
+          }
+        }
+      }
+      __syncthreads();
+    }
+
+    __nv_bfloat16* sX_dst = reinterpret_cast<__nv_bfloat16*>(smem_raw + (sub_out == 0 ? sizeof(MainSmemSQ256) : 0));
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const float o0 = swiglu(acc[mi][ni][0], acc[mi][ni + 4][0]);
+        const float o1 = swiglu(acc[mi][ni][1], acc[mi][ni + 4][1]);
+        const float o2 = swiglu(acc[mi][ni][2], acc[mi][ni + 4][2]);
+        const float o3 = swiglu(acc[mi][ni][3], acc[mi][ni + 4][3]);
+        const int col = wn * 32 + ni * 8 + t4 * 2;
+        const int c_blk = col >> 3, c_in = col & 7;
+        *reinterpret_cast<__nv_bfloat162*>(sX_dst + r0 * 128 + ((c_blk ^ (r0 & 7)) << 3) + c_in) =
+            __floats2bfloat162_rn(o0, o1);
+        *reinterpret_cast<__nv_bfloat162*>(sX_dst + r1 * 128 + ((c_blk ^ (r1 & 7)) << 3) + c_in) =
+            __floats2bfloat162_rn(o2, o3);
+      }
+    }
+    __syncthreads();
+  }
+
+  __nv_bfloat16* sX0 = reinterpret_cast<__nv_bfloat16*>(smem_raw + sizeof(MainSmemSQ256));
+  __nv_bfloat16* sX1 = reinterpret_cast<__nv_bfloat16*>(smem_raw);
+  __nv_bfloat16* sL0 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 32768);
+  __nv_bfloat16* sL1 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 40960);
+  __half* sSc = reinterpret_cast<__half*>(smem_raw + sizeof(MainSmemSQ256) + 32768);
+
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int idx = tid + i * kThreadsSQ256;
+    const int r = idx >> 4, c = (idx & 15) << 3;
+    cp_async_cg_16(&sL0[swz_bf16_128(r, c)], a.fc2_lora_down + std::size_t(r) * a.N_half + bn_grp + c, true);
+    cp_async_cg_16(&sL1[swz_bf16_128(r, c)], a.fc2_lora_down + std::size_t(r) * a.N_half + bn_grp + 128 + c, true);
+  }
+  cp_async_commit();
+
+  float inv_sm[8];
+  load_inv_smooth(a.fc2_smooth, bn_grp + lane * 8, inv_sm);
+  const __nv_bfloat16* sX_src = (lane < 16) ? sX0 : sX1;
+  const int c_x = (lane & 15) << 3;
+
+#pragma unroll 1
+  for (int ri = 0; ri < 16; ++ri) {
+    const int lr = warp + ri * 8;
+    const int g_row = bm + lr;
+    float v[8];
+    unpack_bf16(*reinterpret_cast<const uint4*>(sX_src + swz_bf16_128(lr, c_x)), v);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] *= inv_sm[j];
+    walsh_hadamard<256>(v, lane);
+    __half s_h;
+    const std::uint32_t pk = quantize_group_pack<256>(v, 1.f, s_h);
+    if (g_row < a.M) {
+      *reinterpret_cast<std::uint32_t*>(a.fc2_codes + std::size_t(g_row) * (a.N_half >> 1) + (bn_grp >> 1) + lane * 4) = pk;
+      if (lane == 0) sSc[lr] = s_h;
+    }
+  }
+
+  cp_async_wait<0>();
+  __syncthreads();
+
+  if (tid < kBM_SQ256 && bm + tid < a.fc2_s_stride)
+    a.fc2_s_x[std::size_t(bn_grp >> 8) * a.fc2_s_stride + bm + tid] = (bm + tid < a.M) ? sSc[tid] : __float2half(0.f);
+
+  const int lwm = warp >> 1;
+  const int lwn = warp & 1;
+  const int b_r = lwn * 16 + (lane & 7) + ((lane & 16) >> 1);
+  const int b_c = ((lane >> 3) & 1) << 3;
+  float lacc[2][2][4] = {{{0.f}}};
+
+#pragma unroll
+  for (int half_k = 0; half_k < 2; ++half_k) {
+    const __nv_bfloat16* sXh = (half_k == 0) ? sX0 : sX1;
+    const __nv_bfloat16* sLh = (half_k == 0) ? sL0 : sL1;
+#pragma unroll 1
+    for (int ks = 0; ks < 8; ++ks) {
+      std::uint32_t a0[2], a1[2], a2[2], a3[2];
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        const int ar = lwm * 32 + mi * 16 + (lane & 15);
+        const int ac = ks * 16 + ((lane >> 4) << 3);
+        ldmatrix_x4(a0[mi], a1[mi], a2[mi], a3[mi], &sXh[swz_bf16_128(ar, ac)]);
+      }
+      std::uint32_t b00, b10, b01, b11;
+      ldmatrix_x4(b00, b10, b01, b11, &sLh[swz_bf16_128(b_r, ks * 16 + b_c)]);
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        mma_bf16_m16n8k16(lacc[mi][0][0], lacc[mi][0][1], lacc[mi][0][2], lacc[mi][0][3], a0[mi], a1[mi], a2[mi], a3[mi], b00, b10);
+        mma_bf16_m16n8k16(lacc[mi][1][0], lacc[mi][1][1], lacc[mi][1][2], lacc[mi][1][3], a0[mi], a1[mi], a2[mi], a3[mi], b01, b11);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {
+    const int r0 = bm + lwm * 32 + mi * 16 + gid, r1 = r0 + 8;
+#pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+      const int c0 = lwn * 16 + ni * 8 + t4 * 2;
+      if (r0 < a.M) {
+        atomicAdd(a.fc2_lora_t_f32 + std::size_t(r0) * kRank32 + c0, lacc[mi][ni][0]);
+        atomicAdd(a.fc2_lora_t_f32 + std::size_t(r0) * kRank32 + c0 + 1, lacc[mi][ni][1]);
+      }
+      if (r1 < a.M) {
+        atomicAdd(a.fc2_lora_t_f32 + std::size_t(r1) * kRank32 + c0, lacc[mi][ni][2]);
+        atomicAdd(a.fc2_lora_t_f32 + std::size_t(r1) * kRank32 + c0 + 1, lacc[mi][ni][3]);
+      }
+    }
+  }
+}
+
 __global__ void cast_f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int n) {
   const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
   if (i + 1 < n) {
@@ -358,30 +763,30 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
                                void* scratch_f32, cudaStream_t stream) {
   if (x.cols != fc1.cols)
     throw std::runtime_error("int4 multiply_swiglu_quantize: x.cols != fc1.cols");
-  if (fc1.rows != 2 * fc2.cols || fc2.cols % 128 != 0)
-    throw std::runtime_error("int4 multiply_swiglu_quantize: requires fc1.rows == 2 * fc2.cols and fc2.cols % 128 == 0");
-  if (fc1.group_size != 128 || fc2.group_size != 128 || fc2.rank != 64 || fc2.lora_down == nullptr)
-    throw std::runtime_error("int4 multiply_swiglu_quantize: requires group=128 and fc2 rank=64");
-  if (fc1.cols % 128 != 0 || (fc1.rank != 0 && fc1.rank != 64) || fc1.bias != nullptr)
-    throw std::runtime_error("int4 multiply_swiglu_quantize: invalid fc1 alignment or bias");
+  const int grp = fc2.group_size;
+  const bool ok_128 = (grp == 128 && fc1.group_size == 128 && fc2.rank == 64 && (fc1.rank == 0 || fc1.rank == 64));
+  const bool ok_256 = (grp == 256 && fc1.group_size == 256 && fc2.rank == 32 && (fc1.rank == 0 || fc1.rank == 32));
+  if (!ok_128 && !ok_256)
+    throw std::runtime_error("int4 multiply_swiglu_quantize: requires (g=128, r=64) or (g=256, r=32)");
+  if (fc1.rows != 2 * fc2.cols || fc2.cols % grp != 0 || fc1.cols % grp != 0 || fc2.lora_down == nullptr ||
+      fc1.bias != nullptr)
+    throw std::runtime_error("int4 multiply_swiglu_quantize: invalid dimensions, lora_down, or bias");
 
   const int rows = x.rows;
   const int cols = fc2.cols;
   const int stride = align_stride(rows);
   Bump bump{static_cast<std::uint8_t*>(fc2_codes_mem)};
   auto* codes = bump.take<std::uint8_t>(std::size_t(rows) * (cols / 2));
-  auto* s_x = bump.take<__half>(std::size_t(cols / 128) * stride);
+  auto* s_x = bump.take<__half>(std::size_t(cols / grp) * stride);
   auto* lora_t = bump.take<__nv_bfloat16>(std::size_t(rows) * fc2.rank);
 
   if (rows > 0) {
-    static std::atomic<std::uint64_t> smem_configured_mask{0};
-    const int dev = configure_smem(gemm_swiglu_quant128_kernel, kSwiGLUQuantSmem, smem_configured_mask);
-
     auto* lora_t_f32 = static_cast<float*>(scratch_f32);
-    CUDA_CHECK(cudaMemsetAsync(lora_t_f32, 0, std::size_t(rows) * kRankTile * sizeof(float), stream));
+    CUDA_CHECK(cudaMemsetAsync(lora_t_f32, 0, std::size_t(rows) * fc2.rank * sizeof(float), stream));
 
-    const int m_tiles = (rows + kBM - 1) / kBM;
-    const int g_tiles = cols / 128;
+    const int m_tile_h = ok_128 ? kBM : kBM_SQ256;
+    const int m_tiles = (rows + m_tile_h - 1) / m_tile_h;
+    const int g_tiles = cols / grp;
     const int grid = m_tiles * g_tiles;
     SwiGLUQuantArgs args{
         .q_x = static_cast<const std::uint8_t*>(x.codes),
@@ -401,16 +806,26 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
         .s_x_stride = x.scale_stride,
         .fc2_s_stride = stride,
         .fc1_rank = fc1.rank,
-        .n_serpentine = use_n_serpentine_swizzle(dev),
+        .n_serpentine = false,
     };
-    gemm_swiglu_quant128_kernel<<<grid, kThreads, kSwiGLUQuantSmem, stream>>>(args);
+    if (ok_128) {
+      static std::atomic<std::uint64_t> smem_configured_mask{0};
+      const int dev = configure_smem(gemm_swiglu_quant128_kernel, kSwiGLUQuantSmem, smem_configured_mask);
+      args.n_serpentine = use_n_serpentine_swizzle(dev);
+      gemm_swiglu_quant128_kernel<<<grid, kThreads, kSwiGLUQuantSmem, stream>>>(args);
+    } else {
+      static std::atomic<std::uint64_t> smem_configured_mask_256{0};
+      const int dev = configure_smem(gemm_swiglu_quant256_r32_kernel, kSwiGLUQuant256Smem, smem_configured_mask_256);
+      args.n_serpentine = use_n_serpentine_swizzle(dev);
+      gemm_swiglu_quant256_r32_kernel<<<grid, kThreadsSQ256, kSwiGLUQuant256Smem, stream>>>(args);
+    }
     CUDA_CHECK(cudaGetLastError());
 
-    const int total = rows * kRankTile;
+    const int total = rows * fc2.rank;
     cast_f32_to_bf16_kernel<<<((total + 1) / 2 + 255) / 256, 256, 0, stream>>>(lora_t_f32, lora_t, total);
     CUDA_CHECK(cudaGetLastError());
   }
-  return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, fc2.rank, 128};
+  return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, fc2.rank, grp};
 }
 
 }  // namespace h3::linear::int4
