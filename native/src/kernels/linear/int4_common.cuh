@@ -219,6 +219,50 @@ __device__ __forceinline__ void mma_bf16_m16n8k16(float& d0, float& d1, float& d
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+__device__ __forceinline__ void mma_s8_m16n8k32_zero(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
+                                                     std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
+                                                     std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
+                                                     std::uint32_t b1) {
+  const std::int32_t z = 0;
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+      : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
+}
+
+__device__ __forceinline__ void mma_s8_m16n8k32_acc(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
+                                                    std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
+                                                    std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
+                                                    std::uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// 9-instruction SWAR signed 4-bit -> signed 8-bit unpack of 8 consecutive nibbles [n0..n7] into two uint32_t words.
+__device__ __forceinline__ void unpack_s4x8_to_s8x8(std::uint32_t w, std::uint32_t& out_lo, std::uint32_t& out_hi) {
+  const std::uint32_t w_hi = w >> 4;
+  const std::uint32_t even = w & 0x0F0F0F0Fu;
+  const std::uint32_t odd = w_hi & 0x0F0F0F0Fu;
+  const std::uint32_t se_even = (w & 0x08080808u) * 30u + even;
+  const std::uint32_t se_odd = (w_hi & 0x08080808u) * 30u + odd;
+  out_lo = __byte_perm(se_even, se_odd, 0x5140u);
+  out_hi = __byte_perm(se_even, se_odd, 0x7362u);
+}
+
+__device__ __forceinline__ void unpack_and_store_b32(uint4 packed, std::int8_t* dst0, std::int8_t* dst1) {
+  uint4 u0, u1;
+  unpack_s4x8_to_s8x8(packed.x, u0.x, u0.y);
+  unpack_s4x8_to_s8x8(packed.y, u0.z, u0.w);
+  unpack_s4x8_to_s8x8(packed.z, u1.x, u1.y);
+  unpack_s4x8_to_s8x8(packed.w, u1.z, u1.w);
+  *reinterpret_cast<uint4*>(dst0) = u0;
+  *reinterpret_cast<uint4*>(dst1) = u1;
+}
+
 __device__ __forceinline__ int swizzle64_offset(int row, int chunk) {
   return (row * 4 + (chunk ^ ((row >> 1) & 3))) * 16;
 }
@@ -260,8 +304,54 @@ __device__ __forceinline__ void map_cta_swizzle(int linear_cta, int m_tiles, int
   }
 }
 
+// Shared rank-32 BF16 lora_down MMA epilogue writing deterministic split-K FP32 partials [tg, M, 32] (8 warps, BM=128).
+__device__ __forceinline__ void epilogue_lora_down_r32(const __nv_bfloat16* sX0, const __nv_bfloat16* sX1,
+                                                       const __nv_bfloat16* sL0, const __nv_bfloat16* sL1,
+                                                       float* fc2_lora_t_f32, int M, int bm, int tg, int warp,
+                                                       int lane) {
+  constexpr int kR32 = 32;
+  const int lwm = warp >> 1, lwn = warp & 1, gid = lane >> 2, t4 = lane & 3;
+  const int b_r = lwn * 16 + (lane & 7) + ((lane & 16) >> 1);
+  const int b_c = ((lane >> 3) & 1) << 3;
+  float lacc[2][2][4] = {{{0.f}}};
+#pragma unroll
+  for (int half_k = 0; half_k < 2; ++half_k) {
+    const __nv_bfloat16* sXh = (half_k == 0) ? sX0 : sX1;
+    const __nv_bfloat16* sLh = (half_k == 0) ? sL0 : sL1;
+#pragma unroll 1
+    for (int ks = 0; ks < 8; ++ks) {
+      std::uint32_t a0[2], a1[2], a2[2], a3[2];
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        const int ar = lwm * 32 + mi * 16 + (lane & 15);
+        const int ac = ks * 16 + ((lane >> 4) << 3);
+        ldmatrix_x4(a0[mi], a1[mi], a2[mi], a3[mi], &sXh[swz_bf16_128(ar, ac)]);
+      }
+      std::uint32_t b00, b10, b01, b11;
+      ldmatrix_x4(b00, b10, b01, b11, &sLh[swz_bf16_128(b_r, ks * 16 + b_c)]);
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        mma_bf16_m16n8k16(lacc[mi][0][0], lacc[mi][0][1], lacc[mi][0][2], lacc[mi][0][3], a0[mi], a1[mi], a2[mi], a3[mi], b00, b10);
+        mma_bf16_m16n8k16(lacc[mi][1][0], lacc[mi][1][1], lacc[mi][1][2], lacc[mi][1][3], a0[mi], a1[mi], a2[mi], a3[mi], b01, b11);
+      }
+    }
+  }
+  float* part_base = fc2_lora_t_f32 + std::size_t(tg) * std::size_t(M) * kR32;
+#pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {
+    const int r0 = bm + lwm * 32 + mi * 16 + gid, r1 = r0 + 8;
+#pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+      const int c0 = lwn * 16 + ni * 8 + t4 * 2;
+      if (r0 < M) *reinterpret_cast<float2*>(part_base + std::size_t(r0) * kR32 + c0) = make_float2(lacc[mi][ni][0], lacc[mi][ni][1]);
+      if (r1 < M) *reinterpret_cast<float2*>(part_base + std::size_t(r1) * kR32 + c0) = make_float2(lacc[mi][ni][2], lacc[mi][ni][3]);
+    }
+  }
+}
+
 bool use_n_serpentine_swizzle(int dev);
 void run_lora_down(const __nv_bfloat16* x_bf16, const Weight& w, int rows, __nv_bfloat16* lora_t, cudaStream_t stream);
+void launch_reduce_lora_t_r32(const float* partials, __nv_bfloat16* dst, int rows, int g_tiles, cudaStream_t stream);
 
 template <EpilogueKind Epilogue>
 void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream);

@@ -1,4 +1,4 @@
-// Fused FC1 DualSwiGLU -> FC2 smooth + H_128 + INT4 quantize + r=64 lora_down kernel and multiply_swiglu* entry points.
+// Fused FC1 DualSwiGLU -> FC2 smooth + H_{128,256} + INT4 quantize + lora_down kernels and multiply_swiglu* entry points.
 #include "kernels/linear/int4_common.cuh"
 
 #include <atomic>
@@ -457,55 +457,56 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
       }
 
       const __half2 h2_inv64 = __float2half2_rn(1.f / 64.f);
-
-      // Phase 0: Gate half (ni2 = 0, 1 -> B[0], acc_h2[:, 0..3])
+      auto run_b_half = [&](int b_slot, int ni2_start) {
 #pragma unroll
-      for (int ni2 = 0; ni2 < 2; ++ni2) {
-        const int b_base = wn * 32 + ni2 * 16;
-        int br = b_base + (lane & 7) + ((lane & 16) >> 1);
-        if (ni2 > 0) {
-          std::uint32_t dep;
-          memcpy(&dep, &acc_h2[3][ni2 * 2 - 1][1], sizeof(dep));
-          asm volatile("" : "+r"(br) : "r"(dep));
+        for (int ni2 = ni2_start; ni2 < ni2_start + 2; ++ni2) {
+          const int b_base = wn * 32 + (ni2 - ni2_start) * 16;
+          int br = b_base + (lane & 7) + ((lane & 16) >> 1);
+          if (ni2 > 0) {
+            std::uint32_t dep;
+            memcpy(&dep, &acc_h2[3][ni2 * 2 - 1][1], sizeof(dep));
+            asm volatile("" : "+r"(br) : "r"(dep));
+          }
+          const int bc0 = (lane >> 3) & 1;
+          const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
+          std::uint32_t fb[4][4];
+#pragma unroll
+          for (int ks = 0; ks < 4; ++ks)
+            ldmatrix_x4(fb[ks][0], fb[ks][1], fb[ks][2], fb[ks][3], main.B[b_slot] + swizzle128_offset(br, ks * 2 + bc0));
+
+          const __half2 sw0 = *reinterpret_cast<const __half2*>(&main.sB[b_slot][b_base + t4 * 2]);
+#pragma unroll
+          for (int mi = 0; mi < 4; ++mi) {
+            std::int32_t d0, d1, d2, d3;
+            mma_s4_m16n8k64_zero(d0, d1, d2, d3, fa[mi][0][0], fa[mi][0][1], fa[mi][0][2], fa[mi][0][3], fb[0][0], fb[0][1]);
+#pragma unroll
+            for (int ks = 1; ks < 4; ++ks)
+              mma_s4_m16n8k64_acc(d0, d1, d2, d3, fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3], fb[ks][0], fb[ks][1]);
+            const int r0 = wm * 64 + mi * 16 + gid;
+            const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2_sq(d0, d1), h2_inv64), sw0);
+            const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2_sq(d2, d3), h2_inv64), sw0);
+            acc_h2[mi][n0][0] = __hfma2(s01, __half2half2(main.sA[st_a][r0]), acc_h2[mi][n0][0]);
+            acc_h2[mi][n0][1] = __hfma2(s23, __half2half2(main.sA[st_a][r0 + 8]), acc_h2[mi][n0][1]);
+          }
+
+          const __half2 sw1 = *reinterpret_cast<const __half2*>(&main.sB[b_slot][b_base + 8 + t4 * 2]);
+#pragma unroll
+          for (int mi = 0; mi < 4; ++mi) {
+            std::int32_t e0, e1, e2, e3;
+            mma_s4_m16n8k64_zero(e0, e1, e2, e3, fa[mi][0][0], fa[mi][0][1], fa[mi][0][2], fa[mi][0][3], fb[0][2], fb[0][3]);
+#pragma unroll
+            for (int ks = 1; ks < 4; ++ks)
+              mma_s4_m16n8k64_acc(e0, e1, e2, e3, fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3], fb[ks][2], fb[ks][3]);
+            const int r0 = wm * 64 + mi * 16 + gid;
+            const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2_sq(e0, e1), h2_inv64), sw1);
+            const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2_sq(e2, e3), h2_inv64), sw1);
+            acc_h2[mi][n1][0] = __hfma2(s01, __half2half2(main.sA[st_a][r0]), acc_h2[mi][n1][0]);
+            acc_h2[mi][n1][1] = __hfma2(s23, __half2half2(main.sA[st_a][r0 + 8]), acc_h2[mi][n1][1]);
+          }
         }
-        const int bc0 = (lane >> 3) & 1;
-        const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
-        std::uint32_t fb[4][4];
-#pragma unroll
-        for (int ks = 0; ks < 4; ++ks)
-          ldmatrix_x4(fb[ks][0], fb[ks][1], fb[ks][2], fb[ks][3], main.B[0] + swizzle128_offset(br, ks * 2 + bc0));
+      };
 
-        const __half2 sw0 = *reinterpret_cast<const __half2*>(&main.sB[0][b_base + t4 * 2]);
-#pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-          std::int32_t d0, d1, d2, d3;
-          mma_s4_m16n8k64_zero(d0, d1, d2, d3, fa[mi][0][0], fa[mi][0][1], fa[mi][0][2], fa[mi][0][3], fb[0][0], fb[0][1]);
-#pragma unroll
-          for (int ks = 1; ks < 4; ++ks)
-            mma_s4_m16n8k64_acc(d0, d1, d2, d3, fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3], fb[ks][0], fb[ks][1]);
-          const int r0 = wm * 64 + mi * 16 + gid;
-          const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2_sq(d0, d1), h2_inv64), sw0);
-          const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2_sq(d2, d3), h2_inv64), sw0);
-          acc_h2[mi][n0][0] = __hfma2(s01, __half2half2(main.sA[st_a][r0]), acc_h2[mi][n0][0]);
-          acc_h2[mi][n0][1] = __hfma2(s23, __half2half2(main.sA[st_a][r0 + 8]), acc_h2[mi][n0][1]);
-        }
-
-        const __half2 sw1 = *reinterpret_cast<const __half2*>(&main.sB[0][b_base + 8 + t4 * 2]);
-#pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-          std::int32_t e0, e1, e2, e3;
-          mma_s4_m16n8k64_zero(e0, e1, e2, e3, fa[mi][0][0], fa[mi][0][1], fa[mi][0][2], fa[mi][0][3], fb[0][2], fb[0][3]);
-#pragma unroll
-          for (int ks = 1; ks < 4; ++ks)
-            mma_s4_m16n8k64_acc(e0, e1, e2, e3, fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3], fb[ks][2], fb[ks][3]);
-          const int r0 = wm * 64 + mi * 16 + gid;
-          const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2_sq(e0, e1), h2_inv64), sw1);
-          const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2_sq(e2, e3), h2_inv64), sw1);
-          acc_h2[mi][n1][0] = __hfma2(s01, __half2half2(main.sA[st_a][r0]), acc_h2[mi][n1][0]);
-          acc_h2[mi][n1][1] = __hfma2(s23, __half2half2(main.sA[st_a][r0 + 8]), acc_h2[mi][n1][1]);
-        }
-      }
-
+      run_b_half(0, 0);
       cp_async_wait<0>();
       __syncthreads();
       if (kt + 1 < num_k_tiles) {
@@ -513,54 +514,7 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
         issue_b(kt + 1, 0, 0);
         cp_async_commit();
       }
-
-      // Phase 1: Up half (ni2 = 2, 3 -> B[1], acc_h2[:, 4..7])
-#pragma unroll
-      for (int ni2 = 2; ni2 < 4; ++ni2) {
-        const int b_base = wn * 32 + (ni2 - 2) * 16;
-        int br = b_base + (lane & 7) + ((lane & 16) >> 1);
-        {
-          std::uint32_t dep;
-          memcpy(&dep, &acc_h2[3][ni2 * 2 - 1][1], sizeof(dep));
-          asm volatile("" : "+r"(br) : "r"(dep));
-        }
-        const int bc0 = (lane >> 3) & 1;
-        const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
-        std::uint32_t fb[4][4];
-#pragma unroll
-        for (int ks = 0; ks < 4; ++ks)
-          ldmatrix_x4(fb[ks][0], fb[ks][1], fb[ks][2], fb[ks][3], main.B[1] + swizzle128_offset(br, ks * 2 + bc0));
-
-        const __half2 sw0 = *reinterpret_cast<const __half2*>(&main.sB[1][b_base + t4 * 2]);
-#pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-          std::int32_t d0, d1, d2, d3;
-          mma_s4_m16n8k64_zero(d0, d1, d2, d3, fa[mi][0][0], fa[mi][0][1], fa[mi][0][2], fa[mi][0][3], fb[0][0], fb[0][1]);
-#pragma unroll
-          for (int ks = 1; ks < 4; ++ks)
-            mma_s4_m16n8k64_acc(d0, d1, d2, d3, fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3], fb[ks][0], fb[ks][1]);
-          const int r0 = wm * 64 + mi * 16 + gid;
-          const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2_sq(d0, d1), h2_inv64), sw0);
-          const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2_sq(d2, d3), h2_inv64), sw0);
-          acc_h2[mi][n0][0] = __hfma2(s01, __half2half2(main.sA[st_a][r0]), acc_h2[mi][n0][0]);
-          acc_h2[mi][n0][1] = __hfma2(s23, __half2half2(main.sA[st_a][r0 + 8]), acc_h2[mi][n0][1]);
-        }
-
-        const __half2 sw1 = *reinterpret_cast<const __half2*>(&main.sB[1][b_base + 8 + t4 * 2]);
-#pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-          std::int32_t e0, e1, e2, e3;
-          mma_s4_m16n8k64_zero(e0, e1, e2, e3, fa[mi][0][0], fa[mi][0][1], fa[mi][0][2], fa[mi][0][3], fb[0][2], fb[0][3]);
-#pragma unroll
-          for (int ks = 1; ks < 4; ++ks)
-            mma_s4_m16n8k64_acc(e0, e1, e2, e3, fa[mi][ks][0], fa[mi][ks][1], fa[mi][ks][2], fa[mi][ks][3], fb[ks][2], fb[ks][3]);
-          const int r0 = wm * 64 + mi * 16 + gid;
-          const __half2 s01 = __hmul2(__hmul2(i32x2_to_h2_sq(e0, e1), h2_inv64), sw1);
-          const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2_sq(e2, e3), h2_inv64), sw1);
-          acc_h2[mi][n1][0] = __hfma2(s01, __half2half2(main.sA[st_a][r0]), acc_h2[mi][n1][0]);
-          acc_h2[mi][n1][1] = __hfma2(s23, __half2half2(main.sA[st_a][r0 + 8]), acc_h2[mi][n1][1]);
-        }
-      }
+      run_b_half(1, 2);
 
       if (kt + 1 < num_k_tiles) {
         cp_async_wait<0>();
@@ -697,46 +651,7 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
   if (tid < kBM_SQ256 && bm + tid < a.fc2_s_stride)
     a.fc2_s_x[std::size_t(bn_grp >> 8) * a.fc2_s_stride + bm + tid] = (bm + tid < a.M) ? sSc[tid] : __float2half(0.f);
 
-  const int lwm = warp >> 1;
-  const int lwn = warp & 1;
-  const int b_r = lwn * 16 + (lane & 7) + ((lane & 16) >> 1);
-  const int b_c = ((lane >> 3) & 1) << 3;
-  float lacc[2][2][4] = {{{0.f}}};
-
-#pragma unroll
-  for (int half_k = 0; half_k < 2; ++half_k) {
-    const __nv_bfloat16* sXh = (half_k == 0) ? sX0 : sX1;
-    const __nv_bfloat16* sLh = (half_k == 0) ? sL0 : sL1;
-#pragma unroll 1
-    for (int ks = 0; ks < 8; ++ks) {
-      std::uint32_t a0[2], a1[2], a2[2], a3[2];
-#pragma unroll
-      for (int mi = 0; mi < 2; ++mi) {
-        const int ar = lwm * 32 + mi * 16 + (lane & 15);
-        const int ac = ks * 16 + ((lane >> 4) << 3);
-        ldmatrix_x4(a0[mi], a1[mi], a2[mi], a3[mi], &sXh[swz_bf16_128(ar, ac)]);
-      }
-      std::uint32_t b00, b10, b01, b11;
-      ldmatrix_x4(b00, b10, b01, b11, &sLh[swz_bf16_128(b_r, ks * 16 + b_c)]);
-#pragma unroll
-      for (int mi = 0; mi < 2; ++mi) {
-        mma_bf16_m16n8k16(lacc[mi][0][0], lacc[mi][0][1], lacc[mi][0][2], lacc[mi][0][3], a0[mi], a1[mi], a2[mi], a3[mi], b00, b10);
-        mma_bf16_m16n8k16(lacc[mi][1][0], lacc[mi][1][1], lacc[mi][1][2], lacc[mi][1][3], a0[mi], a1[mi], a2[mi], a3[mi], b01, b11);
-      }
-    }
-  }
-
-  float* part_base = a.fc2_lora_t_f32 + std::size_t(tg) * std::size_t(a.M) * kRank32;
-#pragma unroll
-  for (int mi = 0; mi < 2; ++mi) {
-    const int r0 = bm + lwm * 32 + mi * 16 + gid, r1 = r0 + 8;
-#pragma unroll
-    for (int ni = 0; ni < 2; ++ni) {
-      const int c0 = lwn * 16 + ni * 8 + t4 * 2;
-      if (r0 < a.M) *reinterpret_cast<float2*>(part_base + std::size_t(r0) * kRank32 + c0) = make_float2(lacc[mi][ni][0], lacc[mi][ni][1]);
-      if (r1 < a.M) *reinterpret_cast<float2*>(part_base + std::size_t(r1) * kRank32 + c0) = make_float2(lacc[mi][ni][2], lacc[mi][ni][3]);
-    }
-  }
+  epilogue_lora_down_r32(sX0, sX1, sL0, sL1, a.fc2_lora_t_f32, a.M, bm, tg, warp, lane);
 }
 
 __global__ void reduce_lora_t_r32_kernel(const float* __restrict__ partials, __nv_bfloat16* __restrict__ dst,
@@ -760,6 +675,16 @@ __global__ void cast_f32_to_bf16_kernel(const float* __restrict__ src, __nv_bflo
 }
 
 }  // namespace
+
+namespace detail {
+
+void launch_reduce_lora_t_r32(const float* partials, __nv_bfloat16* dst, int rows, int g_tiles, cudaStream_t stream) {
+  const int total = rows * kRank32;
+  reduce_lora_t_r32_kernel<<<(total + 255) / 256, 256, 0, stream>>>(partials, dst, rows, g_tiles);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+}  // namespace detail
 
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   detail::launch_gemm<detail::EpilogueKind::DualSwiGLU>(x, w, y, Gate{}, stream);
@@ -828,9 +753,7 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
       args.n_serpentine = use_n_serpentine_swizzle(dev);
       gemm_swiglu_quant256_r32_kernel<<<grid, kThreadsSQ256, kSwiGLUQuant256Smem, stream>>>(args);
       CUDA_CHECK(cudaGetLastError());
-      const int total = rows * kRank32;
-      reduce_lora_t_r32_kernel<<<(total + 255) / 256, 256, 0, stream>>>(lora_t_f32, lora_t, rows, g_tiles);
-      CUDA_CHECK(cudaGetLastError());
+      detail::launch_reduce_lora_t_r32(lora_t_f32, lora_t, rows, g_tiles, stream);
     }
   }
   return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, fc2.rank, grp};

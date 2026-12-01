@@ -196,6 +196,8 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
   const std::size_t win_floats = win_v_floats + win_a_floats;
 
   const Buffers& b = model.buffers;
+  model.buffers.qkv_stats_valid.fill(false);
+  model.buffers.qkv_cfg_branch = 0;
   if (b.latents.video_floats != win_v_floats || b.latents.floats != win_floats)
     throw std::runtime_error("sampler: arena was not prepared for this window shape");
 
@@ -397,6 +399,7 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
     const StepKind win_kind = detail::step_kind_of(base.sampler);
 
     for (std::size_t wi = 0; wi < windows.size(); ++wi) {
+      model.buffers.qkv_stats_valid.fill(false);
       const ContextWindow& win = windows[wi];
       if (tail_cond_v > 0)
         CUDA_CHECK(cudaMemcpyAsync(b.cond_video + shared_cond_v, win.cond_video.data() + shared_cond_v,
@@ -578,6 +581,7 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
     int pending_slot = 0;
 
     for (std::size_t wi = 0; wi < windows.size(); ++wi) {
+      model.buffers.qkv_stats_valid.fill(false);
       const ContextWindow& win = windows[wi];
       const int slot = int(wi & 1);
       WinSlot& sl = slots_guard.s[slot];

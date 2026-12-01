@@ -166,7 +166,7 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
-// Fused FC1 DualSwiGLU -> FC2 smooth + H_128 + INT4 quantize + lora_down in one pass (eliminates [M, N/2] BF16 HBM roundtrip).
+// Fused FC1 DualSwiGLU -> FC2 smooth + H_{128,256} + INT4 quantize + lora_down in one pass (eliminates [M, N/2] BF16 HBM roundtrip).
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
                                void* scratch_f32, cudaStream_t stream);
 // Rotate [rows, cols] FP32 by Walsh-Hadamard H_{group} (64, 128, or 256) and quantize per-(row, group) to signed

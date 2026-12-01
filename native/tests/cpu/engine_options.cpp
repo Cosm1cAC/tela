@@ -508,7 +508,7 @@ int main() {
       // CLI: --version, --help, quantize error checks, 0-ref T2I/T2V allowed by CLI, --cfg/--prompt-neg/--sampler
       {
         const CliResult ver = run_h3(h3_bin, {"--version"});
-        require(ver.code == 0 && ver.output.find("sfumato tela 0.2.0 (abi v2)") != std::string::npos,
+        require(ver.code == 0 && ver.output.find("sfumato tela 0.3.0 (abi v2)") != std::string::npos,
                 "--version output: " + ver.output);
         const CliResult hlp = run_h3(h3_bin, {"--help"});
         require(hlp.code == 0 && hlp.output.find("tela doctor") != std::string::npos &&

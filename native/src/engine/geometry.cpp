@@ -128,8 +128,7 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings) {
   g.sheets.reserve(pics.size());
   for (const h3_picture& pic : pics) {
     if (settings.is_image_model && pic.megapixels <= 0 && !settings.sheet_megapixels) {
-      // [Agent] ComfyUI MiniMaxH3ImageConditioning (nodes_minimax_h3.py:39-41, 736-739):
-      // Qwen3-VL sees short edge = 1024; Image VAE sees short edge clamped to [1024, 2048].
+      // ComfyUI MiniMaxH3ImageConditioning: Qwen3-VL sees short edge 1024; Image VAE clamps short edge to [1024, 2048].
       const auto [vw, vh] = size_short_edge(pic.width, pic.height, 1024, 2048);
       const auto [qw, qh] = size_short_edge(pic.width, pic.height, 1024, 1024);
       g.sheets.push_back({vw, vh, qw, qh});

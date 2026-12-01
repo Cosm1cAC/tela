@@ -14,7 +14,7 @@ description: Run bare-metal MiniMax-H3 video and image generation with the sfuma
 ### Check Readiness First
 
 ```bash
-tela --version          # expected: sfumato tela 0.2.0 (abi v2)
+tela --version          # expected: sfumato tela 0.3.0 (abi v2)
 tela doctor --json      # checks GPU, sm_arch, VRAM, 6-24 GB residency, models, cache, ffmpeg
 ```
 
@@ -39,17 +39,15 @@ cmake --build build --parallel && cmake --install build --prefix ~/.local
 
 ### Model Directory Layout & Weight Downloads
 
-`tela` never auto-downloads weights. Share an existing ComfyUI folder (`export H3_MODELS="${H3_MODELS:-$HOME/ComfyUI/models}"`) or download into the 4-folder layout:
+`tela` never auto-downloads weights. It resolves models in order: `--models <dir>` → `$TELA_MODELS` → `$H3_MODELS` → **`~/.tela/models`** (default) → **`~/ComfyUI/models`** (auto-fallback). Existing ComfyUI users can share their folder automatically or symlink `mkdir -p ~/.tela && ln -s ~/ComfyUI/models ~/.tela/models`:
 
 ```text
-$H3_MODELS/
-├── diffusion_models/   # DiT checkpoints (11.77 GB INT4, 21 GB INT8 Ref2VA / FL2VA)
-├── text_encoders/      # qwen3vl_32b_minimax_h3_int8_convrot.safetensors
-├── vae/                # Video VAE FP16+INT8, BigVGAN Audio VAE, optional 2D Image VAEs
-└── loras/              # Ref2VA 6-step LoRA, FL2VA 8-step Turbo LoRA, optional pi-H3 DWD adapters
+~/.tela/models/          # or $TELA_MODELS / ~/ComfyUI/models
+├── diffusion_models/    # DiT checkpoints (11.77-11.78 GB INT4, 21 GB INT8 Ref2VA / FL2VA / H3-Image)
+├── text_encoders/       # qwen3vl_32b_minimax_h3_int8_convrot.safetensors
+├── vae/                 # Video VAE FP16+INT8, BigVGAN Audio VAE, 2D Image VAEs
+└── loras/               # Ref2VA 6-step LoRA, FL2VA 8-step Turbo LoRA, Kohya/Diffusers LoRAs, pi-H3 DWD adapters
 ```
-
-`tela` resolves models in order: `--models <dir>` → `$TELA_MODELS` → `$H3_MODELS` → **`~/.tela/models`** (default) → **`~/ComfyUI/models`** (auto-fallback). Existing ComfyUI users can also symlink `mkdir -p ~/.tela && ln -s ~/ComfyUI/models ~/.tela/models`:
 
 ```bash
 export TELA_MODELS="${TELA_MODELS:-${H3_MODELS:-$HOME/.tela/models}}"
@@ -90,7 +88,7 @@ huggingface-cli download Lakonik/pi-H3 \
   --local-dir "$TELA_MODELS/loras"
 ```
 
-Place community Ref2VA LoRA `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$H3_MODELS/loras/` for 6-step Ref2VA/I2V/T2I (if absent, run undistilled 25-step Euler with `--lora none --sampler euler` per Recipe 6). Optional 21 GB INT8 oracle (`Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors`) goes in `$H3_MODELS/diffusion_models/`. *(ComfyUI drop-in node `ComfyUI-Tela` is coming soon.)*
+Place community Ref2VA LoRA `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_MODELS/loras/` for 6-step Ref2VA/I2V/T2I (if absent, run undistilled 25-step Euler with `--lora none --sampler euler` per Recipe 6). Optional 21 GB INT8 oracle (`Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors`) goes in `$TELA_MODELS/diffusion_models/`. *(ComfyUI drop-in node `ComfyUI-Tela` is coming soon.)*
 
 ---
 
@@ -121,7 +119,7 @@ Place community Ref2VA LoRA `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$H3_MO
   ```bash
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch
   ```
-- **Base INT8/BF16 checkpoints** accept `:fold` (default, 0 ms runtime cost) or pre-baking via `tela quantize`.
+- **Base INT8/BF16 checkpoints** accept `:fold` (default, 0 ms runtime cost) or pre-baking via `tela quantize`. Both Diffusers (`.lora_A/.lora_B`) and Civitai Kohya (`lora_unet_*.lora_down/.lora_up`) LoRA `.safetensors` files load natively.
 
 ### Choosing `--image-vae` (Stills Only · `--frames 1`)
 

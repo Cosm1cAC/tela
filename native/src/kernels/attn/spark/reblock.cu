@@ -1191,17 +1191,30 @@ void reblock_factor(const Source& src, const Domain& domain, __nv_bfloat16* fact
   CUDA_CHECK(cudaGetLastError());
 }
 
-// The one implementation. Its two probes are for tests and null in a render; the production reblock() below calls it
-// with none, and only tests/reblock_probe.h declares it, so the public header carries no test hooks.
-void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
-                    std::int32_t* key_permutation, float* margin, const std::int32_t* teacher, cudaStream_t stream) {
-  check_call(src, domain);
+template <bool chunked>
+void run_reblock(const Source& src, const __nv_bfloat16* q_samples, const std::int8_t* k_int8, const float* k_scale,
+                 const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
+                 std::int32_t* key_permutation, float* margin, const std::int32_t* teacher, cudaStream_t stream) {
+  if constexpr (chunked) {
+    if (domain.video_tokens < 17 * leaf) throw std::runtime_error("reblock_chunked: too few video rows");
+  } else {
+    check_call(src, domain);
+  }
   const int tokens = domain.video_tokens, heads = domain.heads, leaves = tokens / leaf;
   const Carve c = carve(tokens, heads);
   unsigned char* base = static_cast<unsigned char*>(scratch);
   if (!factor) {
-    reblock_factor(src, domain, reinterpret_cast<__nv_bfloat16*>(base + c.factor), stream);
-    factor = reinterpret_cast<const __nv_bfloat16*>(base + c.factor);
+    __nv_bfloat16* dst_factor = reinterpret_cast<__nv_bfloat16*>(base + c.factor);
+    if constexpr (chunked) {
+      const std::size_t bytes = (head_dim * gram_stride + 32 * head_dim) * sizeof(float);
+      static std::array<std::atomic<int>, 64> max_factor_c{};
+      set_max_smem(factor_kernel<true>, int(bytes), max_factor_c);
+      factor_kernel<true><<<heads, gram_threads, bytes, stream>>>(Source{}, q_samples, domain, dst_factor);
+      CUDA_CHECK(cudaGetLastError());
+    } else {
+      reblock_factor(src, domain, dst_factor, stream);
+    }
+    factor = dst_factor;
   }
   __nv_bfloat16* kp = reinterpret_cast<__nv_bfloat16*>(base + c.kp);
   float* norms = reinterpret_cast<float*>(base + c.norms);
@@ -1213,7 +1226,7 @@ void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16
   const std::size_t project_bytes =
       project_tri_blocks * 16 * 16 * sizeof(__nv_bfloat16) + project_rows * (head_dim + project_pad) * sizeof(__nv_bfloat16);
   static std::array<std::atomic<int>, 64> max_proj{};
-  set_max_smem(project_kernel<false>, int(project_bytes), max_proj);
+  set_max_smem(project_kernel<chunked>, int(project_bytes), max_proj);
 
   const std::size_t root_bytes = sizeof(Proxy) + record_warps * sizeof(WarpScratch) + 32 * sizeof(int);
   static std::array<std::atomic<int>, 64> max_root{};
@@ -1232,8 +1245,8 @@ void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16
   const int group = pick_reblock_head_group(heads);
   for (int h0 = 0; h0 < heads; h0 += group) {
     const int g_heads = std::min(group, heads - h0);
-    project_kernel<false><<<dim3(g_heads, div_up(tokens, project_rows * project_chunks)), project_threads, project_bytes, stream>>>(
-        src, nullptr, nullptr, domain, factor, kp, norms, h0);
+    project_kernel<chunked><<<dim3(g_heads, div_up(tokens, project_rows * project_chunks)), project_threads, project_bytes, stream>>>(
+        src, k_int8, k_scale, domain, factor, kp, norms, h0);
     CUDA_CHECK(cudaGetLastError());
 
     root_kernel<<<g_heads, root_threads, root_bytes, stream>>>(kp, norms, tokens, leaves, aside, dirs, h0);
@@ -1254,6 +1267,14 @@ void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16
     CUDA_CHECK(cudaMemcpyAsync(query_permutation, key_permutation, std::size_t(heads) * tokens * sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream));
 }
 
+// The one implementation. Its two probes are for tests and null in a render; the production reblock() below calls it
+// with none, and only tests/reblock_probe.h declares it, so the public header carries no test hooks.
+void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
+                    std::int32_t* key_permutation, float* margin, const std::int32_t* teacher, cudaStream_t stream) {
+  run_reblock<false>(src, nullptr, nullptr, nullptr, domain, factor, scratch, query_permutation, key_permutation,
+                     margin, teacher, stream);
+}
+
 void reblock(const Source& src, const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
              std::int32_t* key_permutation, cudaStream_t stream) {
   reblock_probed(src, domain, factor, scratch, query_permutation, key_permutation, nullptr, nullptr, stream);
@@ -1261,65 +1282,8 @@ void reblock(const Source& src, const Domain& domain, const __nv_bfloat16* facto
 
 void reblock_chunked(const __nv_bfloat16* q_samples, const std::int8_t* k_int8, const float* k_scale,
                      const Domain& domain, void* scratch, std::int32_t* key_permutation, cudaStream_t stream) {
-  const int tokens = domain.video_tokens, heads = domain.heads, leaves = tokens / leaf;
-  if (tokens < 17 * leaf) throw std::runtime_error("reblock_chunked: too few video rows");
-  const Carve c = carve(tokens, heads);
-  unsigned char* base = static_cast<unsigned char*>(scratch);
-  __nv_bfloat16* factor = reinterpret_cast<__nv_bfloat16*>(base + c.factor);
-  {
-    const std::size_t bytes = (head_dim * gram_stride + 32 * head_dim) * sizeof(float);
-    static std::array<std::atomic<int>, 64> max_factor_c{};
-    set_max_smem(factor_kernel<true>, int(bytes), max_factor_c);
-    factor_kernel<true><<<heads, gram_threads, bytes, stream>>>(Source{}, q_samples, domain, factor);
-    CUDA_CHECK(cudaGetLastError());
-  }
-  __nv_bfloat16* kp = reinterpret_cast<__nv_bfloat16*>(base + c.kp);
-  float* norms = reinterpret_cast<float*>(base + c.norms);
-  std::int32_t* aside = reinterpret_cast<std::int32_t*>(base + c.aside);
-  float* dirs = reinterpret_cast<float*>(base + c.directions);
-  float* scores = reinterpret_cast<float*>(base + c.scores);
-  const Quant quant = quant_of(tokens);
-
-  const std::size_t project_bytes =
-      project_tri_blocks * 16 * 16 * sizeof(__nv_bfloat16) + project_rows * (head_dim + project_pad) * sizeof(__nv_bfloat16);
-  static std::array<std::atomic<int>, 64> max_proj_c{};
-  set_max_smem(project_kernel<true>, int(project_bytes), max_proj_c);
-
-  const std::size_t root_bytes = sizeof(Proxy) + record_warps * sizeof(WarpScratch) + 32 * sizeof(int);
-  static std::array<std::atomic<int>, 64> max_root_c{};
-  set_max_smem(root_kernel, int(root_bytes), max_root_c);
-
-  const std::size_t score_bytes = (tile_warps + 1) * 16 * tile_stride * sizeof(__half);
-  const bool route_global_tags = tokens > route_smem_max_tokens;
-  const std::size_t route_bytes = route_global_tags ? 0 : round_up(tokens, 16);
-  unsigned char* route_tags = route_global_tags ? (base + c.tags) : nullptr;
-  static std::array<std::atomic<int>, 64> max_route_c{};
-  if (route_bytes > 0) set_max_smem(route_kernel, int(route_bytes), max_route_c);
-
-  std::vector<Level> levels;
-  walk(leaves, 0, levels);
-
-  const int group = pick_reblock_head_group(heads, tokens);
-  for (int h0 = 0; h0 < heads; h0 += group) {
-    const int g_heads = std::min(group, heads - h0);
-    project_kernel<true><<<dim3(g_heads, div_up(tokens, project_rows * project_chunks)), project_threads, project_bytes, stream>>>(
-        Source{}, k_int8, k_scale, domain, factor, kp, norms, h0);
-    CUDA_CHECK(cudaGetLastError());
-
-    root_kernel<<<g_heads, root_threads, root_bytes, stream>>>(kp, norms, tokens, leaves, aside, dirs, h0);
-    CUDA_CHECK(cudaGetLastError());
-
-    root_score_kernel<<<dim3(div_up(tokens, 16 * tile_warps), g_heads), tile_warps * 32, score_bytes, stream>>>(
-        kp, dirs, tokens, scores, h0);
-    CUDA_CHECK(cudaGetLastError());
-
-    route_kernel<<<g_heads, root_threads, route_bytes, stream>>>(
-        scores, aside, nullptr, route_tags, tokens, leaves, quant, key_permutation, nullptr, h0);
-    CUDA_CHECK(cudaGetLastError());
-
-    for (int level = 1; level < int(levels.size()); ++level)
-      launch_level(kp, key_permutation, nullptr, scores, nullptr, tokens, leaves, level, levels[level], h0, g_heads, quant, stream);
-  }
+  run_reblock<true>(Source{}, q_samples, k_int8, k_scale, domain, nullptr, scratch, key_permutation, key_permutation,
+                    nullptr, nullptr, stream);
 }
 
 }  // namespace h3::attn

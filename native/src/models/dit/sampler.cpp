@@ -190,8 +190,14 @@ struct CfgSwapGuard {
     std::swap(b.plan_state, cfg.plan_state);
     std::swap(model.plan, cfg.plan);
   }
-  CfgSwapGuard(Model& m, CfgState& c) : model(m), cfg(c) { swap_all(); }
-  ~CfgSwapGuard() { swap_all(); }
+  CfgSwapGuard(Model& m, CfgState& c) : model(m), cfg(c) {
+    swap_all();
+    model.buffers.qkv_cfg_branch = 1;
+  }
+  ~CfgSwapGuard() {
+    model.buffers.qkv_cfg_branch = 0;
+    swap_all();
+  }
 };
 
 void carve_cfg_arena(Bump& b, CfgState& cfg, std::size_t floats, int text_u, int u_rows, int steps,
@@ -674,6 +680,8 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
   }
 
   Buffers& b = model.buffers;
+  b.qkv_stats_valid.fill(false);
+  b.qkv_cfg_branch = 0;
   const std::size_t video_floats = b.latents.video_floats, floats = b.latents.floats;
   upload_request_inputs(model, request, step_kind, steps, stream);
   detail::init_render_tables(model, request, attention, stream);
@@ -743,9 +751,7 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
       if (has_cfg) {
         {
           CfgSwapGuard guard(model, cfg);
-          b.qkv_cfg_branch = 1;
           evaluate(model, cfg.req, step, attention, b.x_in, cfg.denoised, stream);
-          b.qkv_cfg_branch = 0;
         }
         cfg_combine(b.denoised, cfg.denoised, extra.cfg_scale, floats, stream);
       }

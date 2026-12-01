@@ -43,12 +43,6 @@ constexpr int adaptive_step1_blocks = 24;
 constexpr int adaptive_step2_blocks = 30;
 constexpr int adaptive_max_blocks = 36;
 
-bool is_dense(const Settings& settings, const Position& at) {
-  return settings.variant == Variant::dense || at.step < warmup_steps(settings, at.steps) || at.layout->rows < settings.min_rows;
-}
-
-
-
 }  // namespace
 
 Resources::Resources() = default;
@@ -56,20 +50,22 @@ Resources::~Resources() = default;
 Resources::Resources(Resources&&) noexcept = default;
 Resources& Resources::operator=(Resources&&) noexcept = default;
 
-// The product is taken in float, like the float setting itself, so a typed 0.2 on 5 steps is exactly 1 dense step
-// (Python's double gives 1 too) and not 1.0000000149 rounded up to 2.
 int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t) {
   if (settings.qkv_chunk == 0) return 0;
   if (settings.qkv_chunk > 0) return rows > settings.qkv_chunk ? settings.qkv_chunk : 0;
   return rows > 32768 ? 4096 : 0;
 }
 
-bool is_dense_step(const Settings& settings, const Position& at) { return is_dense(settings, at); }
+bool is_dense_step(const Settings& settings, const Position& at) {
+  return settings.variant == Variant::dense || at.step < warmup_steps(settings, at.steps) || at.layout->rows < settings.min_rows;
+}
+
 std::size_t dense_state_bytes(const layout::Layout& layout, int heads) {
   return 2 * std::size_t(heads) * layout.rows * sizeof(std::int32_t);
 }
-int reusable_begin_row(const layout::Layout& layout) { return reusable_begin(layout); }
 
+// The product is taken in float, like the float setting itself, so a typed 0.2 on 5 steps is exactly 1 dense step
+// (Python's double gives 1 too) and not 1.0000000149 rounded up to 2.
 int warmup_steps(const Settings& settings, int steps) { return int(std::ceil(float(steps) * settings.warmup)); }
 
 // Without cond/cond_audio segments (all ref2va renders), layout::regroup places guide immediately before sheet and
@@ -275,7 +271,7 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
                          const_cast<__nv_bfloat16*>(args.qkv), stream);
     resources.cache->release_load(at.block, stream, at.block + 1 < reuse_blocks_for_step(settings, at.step, at.steps));
   }
-  attn::Plan plan = is_dense(settings, at)
+  attn::Plan plan = is_dense_step(settings, at)
                         ? make_dense(at, args, state)
                         : make_spark(settings, at, rows, args, resources.reblock_cache.get(),
                                      static_cast<char*>(state) + dense_state_bytes(*at.layout, args.heads), scratch,

@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/sfumato-ai/tela/releases"><strong>Release v0.2.0</strong></a>
+  <a href="https://github.com/sfumato-ai/tela/releases"><strong>Release v0.3.0</strong></a>
   &nbsp;·&nbsp;
   <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><strong>Weights (Ref2VA 11.77 GB &amp; FL2VA 11.78 GB INT4/W4A8)</strong></a>
   &nbsp;·&nbsp;
@@ -37,7 +37,7 @@
 - **Pre-calibrated `11.77–11.78 GB` INT4 checkpoints (`Ref2VA` + Audio+Video Balanced `FL2VA`), two Tensor Core precisions:** Load in 1.02 s (0 s calibration) and drive **both** **W4A4** (`--quant dit=int4`, 1,004 TOPS isolated) and **W4A8** (`--quant dit=w4a8`, 8-bit activations, −31.6% flicker, closes 73–74% of Step-5/6 detail gap) with zero conversion. `FL2VA` uses **per-modality Audio+Video Full-Hessian calibration** (`H_bal = H_v/tr(H_v) + 0.15·H_a/tr(H_a)` + `av15_c4`, **−68.7% / 3.19×** audio Hessian error) and stays **50/50 resident on 24 GB GPUs even at 15–25 s**.
 - **Native 4 MP, 8.09 MP & 16.15 MP stills with zero upscaler (`--image-vae`):** 25-step base H3 at 4 MP runs in **15.1 s** warm on RTX 4090 (faster and +43% sharper than 8-step ComfyUI Krea 2 Turbo at 17.5 s), native **8.09 MP (`2432×3328`)** renders in **29.6 s** (**0.38 s** decode via native 2D `MiniMaxH3ImageVAE` FP16, **−68% 16 px grid**), and native **16.15 MP (`3456×4672`, Spark auto-ON)** renders single-pass in **54.8 s** (**0.73 s** decode, **8.7× faster** than 3D Video VAE).
 - **60 s+ flat-VRAM long video & decoder-free `pi-H3` (2 / 4 / 8 steps + audio):** MultiDiffusion temporal windows hold constant O(1) VRAM (−0.01% delta from 6 s to 60 s), while native full-adapter Stanford `pi-H3` DWD (`--dwd-adapter`) runs **1.73× faster than PyTorch `ComfyUI-piFlow`** (`33.1 s` vs `56.9 s` on RTX 3090) with **0 Video VAE Decoder** and synchronized **32 kHz stereo BigVGAN audio**.
-- **Zero-leak production hardened:** 29/29 CPU CTests PASS under ASan+UBSan+LSan (plus 6/6 GPU Image VAE parity tests at **60.05–61.74 dB** vs PyTorch FP16), `compute-sanitizer` 0 errors / 0 hazards, 0 register spills across all 161 CUDA kernels, 0 MiB drift across 10-render server soak, and inline **Kitty Graphics Protocol** sharp final preview inside Ghostty / Kitty / WezTerm.
+- **Zero-leak production hardened:** 31/31 CPU CTests PASS under ASan+UBSan+LSan (plus 6/6 GPU Image VAE parity tests at **60.05–61.74 dB** vs PyTorch FP16), `compute-sanitizer` 0 errors / 0 hazards, 0 register spills across all 161 CUDA kernels, 0 MiB drift across 10-render server soak, and inline **Kitty Graphics Protocol** sharp final preview inside Ghostty / Kitty / WezTerm.
 
 <p align="center">
   <img src="docs/assets/fig_speedup_vs_comfyui.png" alt="Speedup and Wall-Clock Render Time vs ComfyUI on RTX 4090 and RTX 3090" width="100%">
@@ -165,7 +165,7 @@ Drop every reference image — and then drop the entire **2.4B Video VAE Decoder
 | `W4A8` + Spark `0.15/0.12` + `tea 0.30` | `11.8 GB` | **`75.7 s`** | **`51.9 s`** `/ 18.5 s / 2.8 s` | **`1.35×`** | **`1.08×`** (`26.2 dB`) |
 | `W4A4 (dit=int4)` + Spark `0.15/0.12` + `tea 0.30` | `11.8 GB` | **`55.5 s`** | **`35.5 s`** `/ 15.7 s / 2.8 s` | **`1.84×`** | **`1.48×`** |
 
-*(Why is raw `W4A8` slower than `INT8` on a 3 s clip? At 3 s, `21 GB` INT8 still fits in VRAM while `W4A8` unpacks 4-bit weights to FP8 per step. On longer 15–25 s renders, `21 GB` INT8 must stream blocks over PCIe whereas `11.8 GB` W4A8/W4A4 stays 50/50 resident.)*
+*(Why is raw `W4A8` slower than `INT8` on a 3 s clip? At 3 s, `21 GB` INT8 still fits in VRAM while `W4A8` unpacks 4-bit weights to INT8 per step. On longer 15–25 s renders, `21 GB` INT8 must stream blocks over PCIe whereas `11.8 GB` W4A8/W4A4 stays 50/50 resident.)*
 
 **15.1 s Single-Pass (`736×1312` · `0.97 MP` · 362 frames · 25-step Euler · 50/50 Resident · RTX 4090):**
 
@@ -187,7 +187,7 @@ Drop every reference image — and then drop the entire **2.4B Video VAE Decoder
 # Download tela-linux-x86_64.tar.gz (or tela-windows-x86_64.zip) from GitHub Releases
 tar -xzf tela-linux-x86_64.tar.gz -C ~/.local
 export PATH="$HOME/.local/bin:$PATH"
-tela --version   # sfumato tela 0.2.0 (abi v2)
+tela --version   # sfumato tela 0.3.0 (abi v2)
 ```
 
 **Runtime requirements (prebuilt binaries):**
@@ -546,7 +546,7 @@ Everything engineered from scratch in bare-metal C++20/CUDA inside `tela`.
 | `--prompt <text\|@file>` | required | Positive prompt string or `@path/to/prompt.txt` |
 | `--prompt-neg <text\|@file>` | empty | Negative prompt (used when `--cfg > 1.0`) |
 | `-o <path>` | auto in `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |
-| `--size <WxH\|Xmp>` | `0.92mp` | Output resolution (e.g. `1280x704`, `1728x2368`, `2432x3328`, `0.92mp`) |
+| `--size <WxH\|Xmp>` | `0.92mp` (`16mp` for `MiniMax-H3-Image`) | Output resolution (e.g. `1280x704`, `1728x2368`, `2432x3328`, `0.92mp`, `16mp`) |
 | `--width <px>`, `--height <px>` | from `--size` | Explicit output width / height in pixels (multiples of 32; alternative to `--size WxH`) |
 | `--frames <N>` | auto (`1` for image ext, guide len for video) | Frame count (`1` for stills, `17k+5` e.g. `73`, `124`, `209`, `243` for video) |
 | `--seed <N>` | `0` | Deterministic RNG seed (`-1` for cryptographic random seed) |
@@ -556,9 +556,9 @@ Everything engineered from scratch in bare-metal C++20/CUDA inside `tela`.
 | `--cfg <float>` | `1.0` | Classifier-free guidance scale (`1.0` for distilled H3; `>1.0` enables `--prompt-neg`) |
 | `--shift <V/A>` | `12/3` | Dual-clock video/audio flow shift (`12/3` default & `pi-H3`; `6/3` for LightX2V 8-step FL2VA) |
 | `--dwd-adapter <path>` | off | Full LakonLab `pi-H3` `.safetensors` (loads all 544 DiT + `SolH3DWDHead` tensors; bypasses 2.4B Video VAE) |
-| `--image-vae <mode\|path>` | `auto` | 2D FP16 `MiniMaxH3ImageVAE` for `--frames 1` stills only (`auto` loads `ostris_h3_image_vae_fp16` → `minimax_h3_image_vae_fp16`; `off` forces 3D Video VAE; never used on video) |
+| `--image-vae <mode\|path>` | `auto` | 2D FP16 `MiniMaxH3ImageVAE` for `--frames 1` stills only (`auto` loads `minimax_h3_image_vae_fp16` first for `MiniMax-H3-Image`, or `ostris_h3_image_vae_fp16` → `minimax_h3_image_vae_fp16` for video checkpoints; `off` forces 3D Video VAE; never used on video) |
 | `--quant <part>=<type>` | `dit=int4, vae-dec=int4, vae-enc=int8, text=int8` | Repeatable: `dit=bf16\|int8\|int4\|w4a8`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int4\|int8`, `text=int8\|int4` |
-| `--lora <spec>` | preset default | Repeatable: `file[:strength[:fold\|branch\|ref]]`; pass `--lora none` first to clear preset |
+| `--lora <spec>` | preset default | Repeatable: `file[:strength[:fold\|branch\|ref]]` (supports Diffusers `.lora_A/.lora_B` and Civitai Kohya `lora_unet_*.lora_down/.lora_up`); pass `--lora none` first to clear preset |
 | `--audio <mode\|path>` | `forced` (if guide) / `generate` | `forced`, `generate`, `none`, or path to external audio file |
 | `--spark <on\|off>` | `on` (`min_rows = 12288`) | Toggle Spark-H3 block-sparse attention (`--spark-topk 0.15`, `--spark-warmup 0.12`, `--spark-min-rows 0`) |
 | `--ref-tokens <spec>` | `full` | `full`, `codec[:drop]`, or `pcrg[:drop[:sigma]]` reference-token pruning |

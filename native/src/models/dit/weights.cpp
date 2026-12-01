@@ -525,7 +525,7 @@ PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float 
   return {start, stop};
 }
 
-// [Agent] ComfyUI _pdd_head: block 0 is a full head and blocks 1..n-1 are offsets from block 0, so the dt-weighted
+// ComfyUI _pdd_head: block 0 is a full head and blocks 1..n-1 are offsets from block 0, so the dt-weighted
 // mean over [start, stop) simplifies to rows[0] + sum_{k=max(start,1)}^{stop-1} (dt_k / sum_dt) * rows[k].
 void blend_pdd_head(std::span<const float> raw, std::size_t stride, std::span<const float> grid,
                     int start, int stop, float* out) {
@@ -649,7 +649,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
     w.video_head = detail::put<bf16>(l, "final_layer.video_out.weight", {video_in, hidden});
     w.video_head_bias = detail::put<float>(l, "final_layer.video_out.bias", {video_in});
   } else {
-    // [Agent] Pre-sum each single-step PDD head in FP32 (rows[0] + rows[k] for k >= 1) and keep raw FP32 weights/bias
+    // Pre-sum each single-step PDD head in FP32 (rows[0] + rows[k] for k >= 1) and keep raw FP32 weights/bias
     // on host so custom multi-interval schedules can blend exact dt-weighted heads into video_head_dyn on demand.
     const std::size_t one_w = std::size_t(video_in) * hidden;
     const std::size_t one_b = std::size_t(video_in);

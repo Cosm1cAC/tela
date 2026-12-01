@@ -149,6 +149,5 @@ struct SparkTables {
 SparkTables spark_tables(const layout::Layout& layout, int heads, const void* spark_state);
 bool is_dense_step(const Settings& settings, const Position& at);
 std::size_t dense_state_bytes(const layout::Layout& layout, int heads);
-int reusable_begin_row(const layout::Layout& layout);
 
 }  // namespace h3::plan

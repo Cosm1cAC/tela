@@ -29,7 +29,7 @@ bool can_swiglu(linear::Format format, const linear::Weight& fc1, const linear::
   return linear::is_quantized(format) && fc1.rows == 2 * fc2.cols && fc2.cols % 128 == 0;
 }
 
-// Fused FC1 DualSwiGLU -> FC2 quantize in one pass (avoids [M, ffn] BF16 roundtrip for g=128/r=64 W4A4).
+// Fused FC1 DualSwiGLU -> FC2 quantize in one pass (eliminates [M, ffn] BF16 roundtrip for g=128/r=64 and g=256/r=32).
 linear::Coded run_fc1_swiglu(linear::Format format, linear::Path path, const linear::Coded& fc1_in,
                              const linear::Weight& fc1, const linear::Weight& fc2, const Buffers& b, int rows,
                              cudaStream_t stream) {
@@ -177,7 +177,7 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
     float* lagged_v_peak = lagged_k_mean + std::size_t(heads) * attn::head_dim;
     const bool has_lagged = b.qkv_stats_valid[stat_slot];
     const bool dense_step = plan::is_dense_step(attention, at);
-    const int tail_begin = plan::reusable_begin_row(*at.layout);
+    const int tail_begin = plan::reusable_begin(*at.layout);
 
     __nv_bfloat16* reuse_store_slot = nullptr;
     const __nv_bfloat16* reuse_load_slot = nullptr;
@@ -232,7 +232,7 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
       if (rb_cache) rb_cache->wait_d2h(stream);
       const int warmup = plan::warmup_steps(attention, at.steps);
       const int spark_idx = at.step - warmup;
-      const bool want_reuse = rb_cache && at.steps >= warmup + 2 && spark_idx > 0 && ((spark_idx & 1) == 1) &&
+      const bool want_reuse = rb_cache && at.steps >= warmup + 2 && spark_idx > 0 &&
                               rb_cache->can_reuse(at.block, at.step, st.sparse_rows, heads);
       if (want_reuse) {
         rb_cache->load_async(at.block, at.step, key_perm, stream);
@@ -261,7 +261,7 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
 
       if (!want_reuse) {
         attn::chunked::spark_even_reblock(sctx, stream);
-        if (rb_cache && at.steps >= warmup + 2 && spark_idx >= 0 && ((spark_idx & 1) == 0))
+        if (rb_cache && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
           rb_cache->store_async(at.block, at.step, key_perm, stream);
         if (rows.reuse == attn::Reuse::load)
           attn::compact_query_permutation(key_perm, st.order, total_rows, st.sparse_rows, heads, n, query_perm, stream);
@@ -270,6 +270,7 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
       }
 
       attn::chunked::spark_finish_and_run(sctx, b.attn, stream);
+      if (rb_cache) rb_cache->wait_d2h(stream);
       b.qkv_stats_valid[stat_slot] = true;
     }
   } else {

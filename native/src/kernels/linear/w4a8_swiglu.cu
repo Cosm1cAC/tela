@@ -44,49 +44,6 @@ struct W4A8SwiGLUQuantArgs {
   bool n_serpentine;
 };
 
-__device__ __forceinline__ void mma_s8_m16n8k32_zero_sq(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
-                                                        std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
-                                                        std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
-                                                        std::uint32_t b1) {
-  const std::int32_t z = 0;
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-      : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
-}
-
-__device__ __forceinline__ void mma_s8_m16n8k32_acc_sq(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
-                                                       std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
-                                                       std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
-                                                       std::uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
-__device__ __forceinline__ void unpack_s4x8_to_s8x8_sq(std::uint32_t w, std::uint32_t& out_lo, std::uint32_t& out_hi) {
-  const std::uint32_t w_hi = w >> 4;
-  const std::uint32_t even = w & 0x0F0F0F0Fu;
-  const std::uint32_t odd = w_hi & 0x0F0F0F0Fu;
-  const std::uint32_t se_even = (w & 0x08080808u) * 30u + even;
-  const std::uint32_t se_odd = (w_hi & 0x08080808u) * 30u + odd;
-  out_lo = __byte_perm(se_even, se_odd, 0x5140u);
-  out_hi = __byte_perm(se_even, se_odd, 0x7362u);
-}
-
-__device__ __forceinline__ void unpack_and_store_b32_sq(uint4 packed, std::int8_t* dst0, std::int8_t* dst1) {
-  uint4 u0, u1;
-  unpack_s4x8_to_s8x8_sq(packed.x, u0.x, u0.y);
-  unpack_s4x8_to_s8x8_sq(packed.y, u0.z, u0.w);
-  unpack_s4x8_to_s8x8_sq(packed.z, u1.x, u1.y);
-  unpack_s4x8_to_s8x8_sq(packed.w, u1.z, u1.w);
-  *reinterpret_cast<uint4*>(dst0) = u0;
-  *reinterpret_cast<uint4*>(dst1) = u1;
-}
-
 __device__ __forceinline__ uint2 quantize_group_s8_pack_256(const float (&v)[8], __half& scale_out) {
   float amax = 0.f;
 #pragma unroll
@@ -166,8 +123,8 @@ __global__ void __launch_bounds__(kThreads_W4A8_SQ, 1)
     auto unpack_stage = [&](int st_src, int st_dst) {
       const uint4 p0 = *reinterpret_cast<const uint4*>(main.B_s4[st_src] + bs4_off0);
       const uint4 p1 = *reinterpret_cast<const uint4*>(main.B_s4[st_src] + bs4_off1);
-      unpack_and_store_b32_sq(p0, main.B_s8[st_dst] + bs8_0a, main.B_s8[st_dst] + bs8_0b);
-      unpack_and_store_b32_sq(p1, main.B_s8[st_dst] + bs8_1a, main.B_s8[st_dst] + bs8_1b);
+      unpack_and_store_b32(p0, main.B_s8[st_dst] + bs8_0a, main.B_s8[st_dst] + bs8_0b);
+      unpack_and_store_b32(p1, main.B_s8[st_dst] + bs8_1a, main.B_s8[st_dst] + bs8_1b);
     };
 
     __half2 acc_h2[4][8][2];
@@ -201,59 +158,34 @@ __global__ void __launch_bounds__(kThreads_W4A8_SQ, 1)
         const std::int8_t* sA_cur = main.A[st];
         const std::int8_t* sB_cur = main.B_s8[st];
 
-        // ks = 0
-        {
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
           std::uint32_t fa[4][4];
 #pragma unroll
           for (int mi = 0; mi < 4; ++mi) {
             const int ra = wm * 64 + mi * 16 + (lane & 15);
-            ldmatrix_x4(fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], sA_cur + swizzle64_offset(ra, lane >> 4));
+            ldmatrix_x4(fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], sA_cur + swizzle64_offset(ra, ks * 2 + (lane >> 4)));
           }
 #pragma unroll
           for (int ni2 = 0; ni2 < 4; ++ni2) {
             const int b_base = (ni2 < 2) ? (wn * 32 + ni2 * 16) : (128 + wn * 32 + (ni2 - 2) * 16);
             const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
             std::uint32_t b00, b10, b01, b11;
-            ldmatrix_x4(b00, b10, b01, b11, sB_cur + swizzle64_offset(br, (lane >> 3) & 1));
+            ldmatrix_x4(b00, b10, b01, b11, sB_cur + swizzle64_offset(br, ks * 2 + ((lane >> 3) & 1)));
             const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
 #pragma unroll
             for (int mi = 0; mi < 4; ++mi) {
-              if (sub == 0) {
-                mma_s8_m16n8k32_zero_sq(d[mi][n0][0], d[mi][n0][1], d[mi][n0][2], d[mi][n0][3],
-                                        fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], b00, b10);
-                mma_s8_m16n8k32_zero_sq(d[mi][n1][0], d[mi][n1][1], d[mi][n1][2], d[mi][n1][3],
-                                        fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], b01, b11);
-              } else {
-                mma_s8_m16n8k32_acc_sq(d[mi][n0][0], d[mi][n0][1], d[mi][n0][2], d[mi][n0][3],
-                                       fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], b00, b10);
-                mma_s8_m16n8k32_acc_sq(d[mi][n1][0], d[mi][n1][1], d[mi][n1][2], d[mi][n1][3],
-                                       fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], b01, b11);
-              }
-            }
-          }
-        }
-
-        // ks = 1
-        {
-          std::uint32_t fa[4][4];
-#pragma unroll
-          for (int mi = 0; mi < 4; ++mi) {
-            const int ra = wm * 64 + mi * 16 + (lane & 15);
-            ldmatrix_x4(fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], sA_cur + swizzle64_offset(ra, 2 + (lane >> 4)));
-          }
-#pragma unroll
-          for (int ni2 = 0; ni2 < 4; ++ni2) {
-            const int b_base = (ni2 < 2) ? (wn * 32 + ni2 * 16) : (128 + wn * 32 + (ni2 - 2) * 16);
-            const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
-            std::uint32_t b00, b10, b01, b11;
-            ldmatrix_x4(b00, b10, b01, b11, sB_cur + swizzle64_offset(br, 2 + ((lane >> 3) & 1)));
-            const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
-#pragma unroll
-            for (int mi = 0; mi < 4; ++mi) {
-              mma_s8_m16n8k32_acc_sq(d[mi][n0][0], d[mi][n0][1], d[mi][n0][2], d[mi][n0][3],
+              if (sub == 0 && ks == 0) {
+                mma_s8_m16n8k32_zero(d[mi][n0][0], d[mi][n0][1], d[mi][n0][2], d[mi][n0][3],
                                      fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], b00, b10);
-              mma_s8_m16n8k32_acc_sq(d[mi][n1][0], d[mi][n1][1], d[mi][n1][2], d[mi][n1][3],
+                mma_s8_m16n8k32_zero(d[mi][n1][0], d[mi][n1][1], d[mi][n1][2], d[mi][n1][3],
                                      fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], b01, b11);
+              } else {
+                mma_s8_m16n8k32_acc(d[mi][n0][0], d[mi][n0][1], d[mi][n0][2], d[mi][n0][3],
+                                    fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], b00, b10);
+                mma_s8_m16n8k32_acc(d[mi][n1][0], d[mi][n1][1], d[mi][n1][2], d[mi][n1][3],
+                                    fa[mi][0], fa[mi][1], fa[mi][2], fa[mi][3], b01, b11);
+              }
             }
           }
         }
@@ -423,57 +355,7 @@ __global__ void __launch_bounds__(kThreads_W4A8_SQ, 1)
   if (tid < kBM_W4A8_SQ && bm + tid < a.fc2_s_stride)
     a.fc2_s_x[std::size_t(bn_grp >> 8) * a.fc2_s_stride + bm + tid] = (bm + tid < a.M) ? sSc[tid] : __float2half(0.f);
 
-  const int lwm = warp >> 1;
-  const int lwn = warp & 1;
-  const int b_r = lwn * 16 + (lane & 7) + ((lane & 16) >> 1);
-  const int b_c = ((lane >> 3) & 1) << 3;
-  float lacc[2][2][4] = {{{0.f}}};
-
-#pragma unroll
-  for (int half_k = 0; half_k < 2; ++half_k) {
-    const __nv_bfloat16* sXh = (half_k == 0) ? sX0 : sX1;
-    const __nv_bfloat16* sLh = (half_k == 0) ? sL0 : sL1;
-#pragma unroll 1
-    for (int ks = 0; ks < 8; ++ks) {
-      std::uint32_t a0[2], a1[2], a2[2], a3[2];
-#pragma unroll
-      for (int mi = 0; mi < 2; ++mi) {
-        const int ar = lwm * 32 + mi * 16 + (lane & 15);
-        const int ac = ks * 16 + ((lane >> 4) << 3);
-        ldmatrix_x4(a0[mi], a1[mi], a2[mi], a3[mi], &sXh[swz_bf16_128(ar, ac)]);
-      }
-      std::uint32_t b00, b10, b01, b11;
-      ldmatrix_x4(b00, b10, b01, b11, &sLh[swz_bf16_128(b_r, ks * 16 + b_c)]);
-#pragma unroll
-      for (int mi = 0; mi < 2; ++mi) {
-        mma_bf16_m16n8k16(lacc[mi][0][0], lacc[mi][0][1], lacc[mi][0][2], lacc[mi][0][3], a0[mi], a1[mi], a2[mi], a3[mi], b00, b10);
-        mma_bf16_m16n8k16(lacc[mi][1][0], lacc[mi][1][1], lacc[mi][1][2], lacc[mi][1][3], a0[mi], a1[mi], a2[mi], a3[mi], b01, b11);
-      }
-    }
-  }
-
-  float* part_base = a.fc2_lora_t_f32 + std::size_t(tg) * std::size_t(a.M) * kRank32_W4A8;
-#pragma unroll
-  for (int mi = 0; mi < 2; ++mi) {
-    const int r0 = bm + lwm * 32 + mi * 16 + gid, r1 = r0 + 8;
-#pragma unroll
-    for (int ni = 0; ni < 2; ++ni) {
-      const int c0 = lwn * 16 + ni * 8 + t4 * 2;
-      if (r0 < a.M) *reinterpret_cast<float2*>(part_base + std::size_t(r0) * kRank32_W4A8 + c0) = make_float2(lacc[mi][ni][0], lacc[mi][ni][1]);
-      if (r1 < a.M) *reinterpret_cast<float2*>(part_base + std::size_t(r1) * kRank32_W4A8 + c0) = make_float2(lacc[mi][ni][2], lacc[mi][ni][3]);
-    }
-  }
-}
-
-__global__ void w4a8_reduce_lora_t_r32_kernel(const float* __restrict__ partials, __nv_bfloat16* __restrict__ dst,
-                                              int rows, int g_tiles) {
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  const int total = rows * kRank32_W4A8;
-  if (idx >= total) return;
-  const std::size_t stride = std::size_t(rows) * kRank32_W4A8;
-  float sum = 0.f;
-  for (int tg = 0; tg < g_tiles; ++tg) sum += partials[std::size_t(tg) * stride + idx];
-  dst[idx] = __float2bfloat16_rn(sum);
+  epilogue_lora_down_r32(sX0, sX1, sL0, sL1, a.fc2_lora_t_f32, a.M, bm, tg, warp, lane);
 }
 
 }  // namespace
@@ -528,9 +410,7 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
     gemm_w4a8_swiglu_quant256_r32_kernel<<<grid, kThreads_W4A8_SQ, kW4A8SwiGLUQuantSmem, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
 
-    const int total = rows * kRank32_W4A8;
-    w4a8_reduce_lora_t_r32_kernel<<<(total + 255) / 256, 256, 0, stream>>>(lora_t_f32, lora_t, rows, g_tiles);
-    CUDA_CHECK(cudaGetLastError());
+    launch_reduce_lora_t_r32(lora_t_f32, lora_t, rows, g_tiles, stream);
   }
   return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, fc2.rank, 256};
 }

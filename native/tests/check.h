@@ -70,7 +70,7 @@ inline std::filesystem::path models_dir() {
 // A file under models_dir(); a missing one skips the test.
 inline std::filesystem::path model(const std::filesystem::path& relative) {
   const std::filesystem::path root = models_dir();
-  if (root.empty()) throw Skip{"H3_MODELS is not set (needed " + relative.string() + ")"};
+  if (root.empty()) throw Skip{"models dir not found (set TELA_MODELS / H3_MODELS or populate ~/.tela/models; needed " + relative.string() + ")"};
   const std::filesystem::path path = root / relative;
   if (!std::filesystem::exists(path)) throw Skip{"missing " + path.string()};
   return path;
