@@ -1,5 +1,5 @@
-// The text encoder: the sheet, each clip's guide frames and prompt in, each clip's layer-50 states and AdaLN tags out
-// (engine::Prompt). The one entry point engine/stages.cpp calls; a smaller encoder later is a second file set behind it.
+// The text encoder (Qwen3-VL-32B, 50 layers): sheets, clips and prompts in, layer-50 states and AdaLN tags out
+// (text_encoder::Batch). Called by engine/codecs.cpp.
 #pragma once
 
 #include "models/text/weights.h"
@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -43,7 +44,7 @@ struct Prefix {
   std::vector<std::int32_t> ids;      // [rows]: the tokens it stands for, checked against a fresh presentation
   std::vector<__nv_bfloat16> states;  // [rows, 5120]: layer-50 states, the first rows of every clip's Prompt
   std::vector<std::uint8_t> tags;     // [rows]
-  std::vector<__nv_bfloat16> kv;      // [layers, 2, 8, rows, 128]: K and V after q/k RMSNorm + RoPE
+  std::vector<__nv_bfloat16> kv;      // [layers, 2, 8, rows, 128]: post-norm+RoPE K and raw V
   float position = 0;                 // the MRoPE position the next row resumes at (all three axes)
   std::vector<std::uint8_t> vision_keep;  // sheet vision_keep mask this prefix was encoded with
   std::vector<std::pair<int, int>> grids; // per-sheet patch (h, w) grids
@@ -87,8 +88,10 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
                                 std::size_t vram_budget = 0, bool save_prefix = true);
 
 Batch encode(Encoder& encoder, std::span<const Picture> sheets, std::span<const Clip> clips,
-             std::optional<Prefix> cached, cudaStream_t stream, bool save_prefix = true);
+             std::optional<Prefix> cached, cudaStream_t stream, bool save_prefix = true,
+             std::string_view picture_label = "<Picture %d>: ");
 Batch encode(Encoder& encoder, const Picture& sheet, std::span<const Clip> clips, std::optional<Prefix> cached,
-             cudaStream_t stream, bool save_prefix = true);
+             cudaStream_t stream, bool save_prefix = true,
+             std::string_view picture_label = "<Picture %d>: ");
 
 }  // namespace h3::text_encoder

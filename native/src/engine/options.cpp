@@ -5,7 +5,6 @@
 #include "models/dit/model.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <stdexcept>
@@ -15,11 +14,10 @@
 namespace h3::engine {
 namespace {
 
+using parse::ascii_lower;
 using parse::fail;
 using parse::named;
 using parse::number;
-
-constexpr std::string_view k_default_ref_lora = "codecopsd_minimax_h3_ref2va.safetensors";
 
 template <class T = float>
 T positive(std::string_view key, std::string_view value, std::string_view text) {
@@ -42,12 +40,6 @@ std::string_view trim(std::string_view text) {
   constexpr std::string_view blanks = " \t\r";
   const std::size_t first = text.find_first_not_of(blanks);
   return first == std::string_view::npos ? "" : text.substr(first, text.find_last_not_of(blanks) - first + 1);
-}
-
-std::string lower(std::string_view text) {
-  std::string out(text);
-  for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  return out;
 }
 
 void set_path(std::filesystem::path& target, std::string_view key, std::string_view value) {
@@ -81,7 +73,7 @@ void clear_default_ref_lora(Options& options, const ParseState& state) {
 
 // Parse vram_budget=<auto|0|<GiB>gb|<MiB>mb> into bytes (0 = auto).
 std::size_t parse_vram_budget(std::string_view key, std::string_view value) {
-  const std::string low = lower(value);
+  const std::string low = ascii_lower(value);
   if (low == "auto" || low == "0" || low == "off" || low == "none") return 0;
   std::size_t unit = 0;
   std::string_view num;
@@ -109,7 +101,7 @@ std::size_t parse_vram_budget(std::string_view key, std::string_view value) {
 }
 
 int parse_nonneg_int(std::string_view key, std::string_view value) {
-  const std::string low = lower(value);
+  const std::string low = ascii_lower(value);
   if (low == "auto" || low == "off") return 0;
   const int n = number<int>(key, value, value);
   if (n < 0) fail(key, value, "must be 0 or more");
@@ -128,12 +120,13 @@ std::vector<float> parse_knots(std::string_view key, std::string_view value) {
 }
 
 void apply_sampler(Options& options, std::string_view key, std::string_view value, const ParseState& state) {
-  const std::string low = lower(value);
+  const std::string low = ascii_lower(value);
   for (const auto& [name, val] : model::sampler_names) {
     if (low == name) {
       if (val != options.pack.sampler && !state.has_knots) options.pack.knots.clear();
       options.pack.sampler = val;
       options.sampler_name = low;
+      options.has_explicit_sampler = true;
       return;
     }
   }
@@ -165,7 +158,7 @@ void apply_quant(Options& options, std::string_view value) {
   const std::size_t eq = value.find('=');
   if (eq == std::string_view::npos || eq == 0 || eq + 1 == value.size() || value.find('=', eq + 1) != std::string_view::npos)
     fail("quant", value, "wanted <part>=<type> (parts: dit, dense, sparse, vae-enc, vae-dec, text, audio)");
-  const std::string part = lower(value.substr(0, eq)), type = lower(value.substr(eq + 1));
+  const std::string part = ascii_lower(value.substr(0, eq)), type = ascii_lower(value.substr(eq + 1));
 
   if (part == "dit") {
     if (type == "bf16") { options.overrides.weights = linear::Format::bf16; options.overrides.linear = linear::Path::base; }
@@ -202,7 +195,7 @@ void apply_quant(Options& options, std::string_view value) {
 void apply_ref_tokens(Options& options, std::string_view key, std::string_view value, const ParseState& state) {
   if (value.empty()) fail(key, value, "wanted full, codec[:drop], or pcrg[:drop[:sigma]]");
   const std::vector<std::string_view> parts = split(value, ':');
-  const std::string mode = lower(parts[0]);
+  const std::string mode = ascii_lower(parts[0]);
   auto& co = options.codec_opsd;
   if (mode == "full" || mode == "off") {
     if (parts.size() > 1) fail(key, value, "full takes no parameters");
@@ -211,7 +204,7 @@ void apply_ref_tokens(Options& options, std::string_view key, std::string_view v
     if (parts.size() > 2) fail(key, value, "wanted codec[:drop|threshold]");
     co.mode = RefTokensMode::codec, co.is_enabled = true;
     if (parts.size() == 1 || parts[1].empty()) co.video_drop = 0.70f;
-    else if (lower(parts[1]) == "threshold") co.video_drop.reset();
+    else if (ascii_lower(parts[1]) == "threshold") co.video_drop.reset();
     else co.video_drop = parse_drop(key, value, parts[1]);
     clear_default_ref_lora(options, state);
   } else if (mode == "pcrg") {
@@ -253,7 +246,7 @@ void apply_lora(Options& options, std::string_view key, std::string_view value, 
   const std::vector<std::string_view> parts = split(value, ':');
   if (parts[0].empty() || parts.size() > 3) fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
   const float strength = (parts.size() > 1 && !parts[1].empty()) ? number<float>(key, value, parts[1]) : 1.f;
-  if (parts.size() > 2 && lower(parts[2]) == "ref") {
+  if (parts.size() > 2 && ascii_lower(parts[2]) == "ref") {
     options.codec_opsd.lora = std::filesystem::path(parts[0]);
     options.codec_opsd.lora_strength = strength;
     state.has_ref_lora = true;
@@ -268,16 +261,21 @@ void apply_lora(Options& options, std::string_view key, std::string_view value, 
 
 void apply(Options& options, std::string_view key, std::string_view value, ParseState& state) {
   if (key == "preset") return read_preset(options, value, state);
-  if (key == "checkpoint") set_path(options.checkpoint, key, value);
+  if (key == "checkpoint") {
+    const std::filesystem::path prev = options.checkpoint;
+    set_path(options.checkpoint, key, value);
+    if (options.checkpoint != prev && !state.has_knots) options.pack.knots.clear();
+  }
   else if (key == "models") set_path(options.models, key, value);
   else if (key == "text_encoder" || key == "text-encoder") set_path(options.text_encoder, key, value);
   else if (key == "video_vae" || key == "video-vae") set_path(options.video_vae, key, value);
   else if (key == "video_vae_decode" || key == "video-vae-decode") { set_path(options.video_vae_decode, key, value); options.is_vae_decode_int4 = false; }
   else if (key == "image_vae" || key == "image-vae") {
-    const std::string low = lower(value);
+    const std::string low = ascii_lower(value);
     if (low == "off" || low == "none" || low == "0" || low == "false") options.image_vae.clear();
     else if (low.empty() || low == "auto") options.image_vae = "auto";
     else set_path(options.image_vae, key, value);
+    options.has_explicit_image_vae = true;
   } else if (key == "audio_vae" || key == "audio-vae") set_path(options.audio_vae, key, value);
   else if (key == "tokenizer") set_path(options.tokenizer, key, value);
   else if (key == "w4a4_weights" || key == "w4a4-weights") set_path(options.w4a4_weights, key, value);
@@ -291,25 +289,27 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
     options.is_vae_encode_int8 = parse_toggle(key, value);
   } else if (key == "preload_codecs" || key == "preload-codecs") {
     options.is_preload_codecs = parse_toggle(key, value);
+    options.has_explicit_preload_codecs = true;
   } else if (key == "vram_budget" || key == "vram-budget") {
     options.vram_budget = parse_vram_budget(key, value);
+    options.has_explicit_vram_budget = true;
   } else if (key == "window_frames" || key == "window-frames") {
     options.window_frames = parse_nonneg_int(key, value);
   } else if (key == "window_overlap" || key == "window-overlap") {
     options.window_overlap = parse_nonneg_int(key, value);
   } else if (key == "window_rope" || key == "window-rope") {
-    const std::string mode = lower(value);
+    const std::string mode = ascii_lower(value);
     if (mode == "local") options.is_window_rope_global = false;
     else if (mode == "global") options.is_window_rope_global = true;
     else fail(key, value, "wanted local or global");
   } else if (key == "window_blend" || key == "window-blend") {
-    const std::string mode = lower(value);
+    const std::string mode = ascii_lower(value);
     if (mode == "auto") options.window_blend = WindowBlend::auto_;
     else if (mode == "average") options.window_blend = WindowBlend::average;
     else if (mode == "pin") options.window_blend = WindowBlend::pin;
     else fail(key, value, "wanted auto, average, or pin");
   } else if (key == "preview") {
-    const std::string mode = lower(value);
+    const std::string mode = ascii_lower(value);
     if (mode == "auto") options.preview = PreviewMode::auto_;
     else if (mode.empty() || mode == "on" || mode == "1" || mode == "true") options.preview = PreviewMode::on;
     else if (mode == "off" || mode == "0" || mode == "false") options.preview = PreviewMode::off;
@@ -318,13 +318,14 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
     const float cfg = number<float>(key, value, value);
     if (cfg < 0.f) fail(key, value, "must be 0 or more");
     options.cfg_scale = cfg;
+    options.has_explicit_cfg = true;
   } else if (key == "prompt_neg" || key == "prompt-neg") {
     options.prompt_neg = std::string(value);
   } else if (key == "dwd_adapter" || key == "dwd-adapter") {
     if (value == "off" || value == "none") options.dwd_adapter.clear();
     else set_path(options.dwd_adapter, key, value);
   } else if (key == "audio") {
-    const std::string mode = lower(value);
+    const std::string mode = ascii_lower(value);
     if (mode == "forced") options.pack.audio_mode = AudioMode::forced;
     else if (mode == "generate") options.pack.audio_mode = AudioMode::generate;
     else if (mode == "none") options.pack.audio_mode = AudioMode::none;
@@ -342,10 +343,12 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
     if (options.steps < 1) fail(key, value, "must be 1 or more");
     options.pack.knots.clear();
     state.has_knots = false;
+    options.has_explicit_knots = true;
   } else if (key == "knots") {
     options.pack.knots = parse_knots(key, value);
     options.steps = 0;
     state.has_knots = true;
+    options.has_explicit_knots = true;
   } else if (key == "shift") {
     const std::vector<std::string_view> parts = split(value, '/');
     if (parts.size() != 2) fail(key, value, "wanted video/audio");
@@ -354,7 +357,7 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
       options.pack.knots.clear();
     options.pack.shift_video = sv;
     options.pack.shift_audio = sa;
-  } else if (key == "megapixels") options.pack.megapixels = positive<double>(key, value, value);
+  } else if (key == "megapixels") { options.pack.megapixels = positive<double>(key, value, value); options.has_explicit_megapixels = true; }
   else if (key == "guide_megapixels" || key == "guide-megapixels") options.pack.guide_megapixels = positive<double>(key, value, value);
   else if (key == "sheet_megapixels" || key == "sheet-megapixels") options.pack.sheet_megapixels = positive<double>(key, value, value);
   else if (key == "ref_tokens" || key == "ref-tokens") apply_ref_tokens(options, key, value, state);
@@ -416,7 +419,7 @@ std::filesystem::path find_default_checkpoint(const std::filesystem::path& model
   for (const auto& entry : fs::directory_iterator(dir, ec)) {
     std::error_code f_ec;
     if (!fs::is_regular_file(entry.path(), f_ec)) continue;
-    const std::string name = lower(entry.path().filename().string());
+    const std::string name = ascii_lower(entry.path().filename().string());
     if (!name.ends_with(".safetensors")) continue;
     if (name.find("minimax") == std::string::npos || name.find("h3") == std::string::npos) continue;
     if (name.find("w4a4") != std::string::npos || name.find("int4") != std::string::npos) w4a4.push_back(entry.path());
@@ -441,10 +444,35 @@ std::filesystem::path find_default_image_vae(const std::filesystem::path& models
   return {};
 }
 
+void apply_env_defaults(Options& options) {
+  options.models = parse::resolve_models_dir(options.models);
+  if (!options.has_explicit_vram_budget) options.vram_budget = parse::default_vram_budget();
+  if (!options.has_explicit_preload_codecs) options.is_preload_codecs = parse::default_preload_codecs();
+}
+
 Options parse(std::span<const std::string_view> pairs, Options options) {
   ParseState state;
   for (const std::string_view pair : pairs) apply_pair(options, pair, state);
   return options;
+}
+
+void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> pdd_sigmas, bool has_audio) {
+  if (!has_audio && !options.has_explicit_audio_mode) options.pack.audio_mode = AudioMode::none;
+  if (pdd_steps <= 1) return;
+  if (!options.has_explicit_knots && options.steps == 0 && !pdd_sigmas.empty()) {
+    options.pack.knots.assign(pdd_sigmas.begin(), pdd_sigmas.end());
+    if (!options.has_explicit_sampler) {
+      options.pack.sampler = model::Sampler::euler;
+      options.sampler_name = "euler";
+    }
+  }
+  if (!options.has_explicit_cfg) options.cfg_scale = 1.0f;
+  if (!options.has_explicit_audio_mode) options.pack.audio_mode = AudioMode::none;
+  if (!options.has_explicit_image_vae && (options.image_vae.empty() || options.image_vae == "auto")) {
+    options.image_vae = find_default_image_vae(options.models);
+  }
+  options.pack.is_image_model = !has_audio;
+  if (!has_audio && !options.has_explicit_megapixels) options.pack.megapixels = 16.0;
 }
 
 }  // namespace h3::engine

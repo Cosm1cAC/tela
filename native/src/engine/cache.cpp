@@ -67,7 +67,9 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
     sheet_key.reserve(sheet_cap);
     sheet_key.put(identity_).put(pics.size());
     for (std::size_t i = 0; i < pics.size(); ++i)
-      sheet_key.put(g.sheets[i].width).put(g.sheets[i].height).put(pics[i].width).put(pics[i].height)
+      sheet_key.put(g.sheets[i].width).put(g.sheets[i].height)
+               .put(g.sheets[i].vision_width).put(g.sheets[i].vision_height)
+               .put(pics[i].width).put(pics[i].height)
                .put(pics[i].rgb, picture_bytes(pics[i].width, pics[i].height));
 
     const std::size_t guide_rgb_bytes =

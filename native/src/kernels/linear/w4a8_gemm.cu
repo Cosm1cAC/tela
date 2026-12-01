@@ -45,52 +45,6 @@ union SmemUnionW4A8 {
 constexpr std::size_t kSmemBytesW4A8 = sizeof(SmemUnionW4A8);
 static_assert(kSmemBytesW4A8 == 98304 && kSmemBytesW4A8 <= 101376);
 
-__device__ __forceinline__ void mma_s8_m16n8k32_zero(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
-                                                     std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
-                                                     std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
-                                                     std::uint32_t b1) {
-  const std::int32_t z = 0;
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-      : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
-}
-
-__device__ __forceinline__ void mma_s8_m16n8k32_acc(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
-                                                    std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
-                                                    std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
-                                                    std::uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
-// 9-instruction SWAR signed 4-bit -> signed 8-bit unpack of 8 consecutive nibbles [n0..n7] into two
-// uint32_t registers: lo=[s8(n0..n3)], hi=[s8(n4..n7)]. (w & 0x08080808)*30 + (w & 0x0F0F0F0F) sign-extends
-// 4 nibbles in 1 IMAD with independent mask ops and zero cross-byte carry; __byte_perm restores K-order.
-__device__ __forceinline__ void unpack_s4x8_to_s8x8(std::uint32_t w, std::uint32_t& out_lo, std::uint32_t& out_hi) {
-  const std::uint32_t w_hi = w >> 4;
-  const std::uint32_t even = w & 0x0F0F0F0Fu;
-  const std::uint32_t odd = w_hi & 0x0F0F0F0Fu;
-  const std::uint32_t se_even = (w & 0x08080808u) * 30u + even;
-  const std::uint32_t se_odd = (w_hi & 0x08080808u) * 30u + odd;
-  out_lo = __byte_perm(se_even, se_odd, 0x5140u);
-  out_hi = __byte_perm(se_even, se_odd, 0x7362u);
-}
-
-__device__ __forceinline__ void unpack_and_store_b32(uint4 packed, std::int8_t* dst0, std::int8_t* dst1) {
-  uint4 u0, u1;
-  unpack_s4x8_to_s8x8(packed.x, u0.x, u0.y);
-  unpack_s4x8_to_s8x8(packed.y, u0.z, u0.w);
-  unpack_s4x8_to_s8x8(packed.z, u1.x, u1.y);
-  unpack_s4x8_to_s8x8(packed.w, u1.z, u1.w);
-  *reinterpret_cast<uint4*>(dst0) = u0;
-  *reinterpret_cast<uint4*>(dst1) = u1;
-}
-
 __device__ __forceinline__ void map_cta_swizzle_w4a8(int linear_cta, int m_tiles, int n_tiles, bool n_serpentine,
                                                      int& tile_m, int& tile_n) {
   if (n_serpentine) {

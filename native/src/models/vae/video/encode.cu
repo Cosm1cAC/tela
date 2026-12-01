@@ -11,8 +11,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -206,7 +204,7 @@ void blend_tile_x(const std::vector<__half>& prev, std::vector<__half>& cur, int
 void run_conv(const DevConv& dc, const __half* x, conv::Shape shape, const DevNorm* norm, conv::Pad pad, int stride_t,
               int stride_hw, const __half* residual, __half* y, const EncodeScratch& ws, cudaStream_t stream,
               bool has_stats = false, bool emit_next_stats = false, bool fast_fp16 = false) {
-  const bool is_int8 = dc.format == conv::Format::int8 || dc.format == conv::Format::int8_rot;
+  const bool is_int8 = dc.format == conv::Format::int8_rot;
   const bool needs_prep = norm != nullptr || is_int8 || pad.front > 0 || pad.top > 0 ||
                           pad.bottom > 0 || pad.left > 0 || pad.right > 0 || dc.w.c != shape.c;
   conv::Input in{.codes = x, .scale = nullptr, .shape = shape};

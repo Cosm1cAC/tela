@@ -450,7 +450,8 @@ __device__ void build_directions(Proxy& p, WarpScratch* scratch, const int* cum,
 // product per row.
 constexpr int gram_threads = 1024, gram_stride = head_dim + 1;
 
-__global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, const Domain domain, __nv_bfloat16* factor) {
+template <bool from_samples>
+__global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, const __nv_bfloat16* q_samples, const Domain domain, __nv_bfloat16* factor) {
   extern __shared__ __align__(16) float smem[];
   float* m = smem;                              // [128][129]
   float* batch = smem + head_dim * gram_stride;  // [32][128]: the next 32 sample rows
@@ -463,7 +464,11 @@ __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, 
     float part[16] = {};
     if (first + warp < count) {
       float x[4];
-      load_head_row(src.q, src.q_norm, src, domain.rows[domain.samples[first + warp]], h, lane, x);
+      if constexpr (from_samples) {
+        unpack_bf16x4(*reinterpret_cast<const uint2*>(q_samples + (std::size_t(first + warp) * domain.heads + h) * head_dim + 4 * lane), x);
+      } else {
+        load_head_row(src.q, src.q_norm, src, domain.rows[domain.samples[first + warp]], h, lane, x);
+      }
       for (int k = 0; k < 4; ++k) batch[warp * head_dim + 4 * lane + k] = round_bf16(x[k]);
     }
     __syncthreads();
@@ -522,9 +527,10 @@ constexpr int project_chunks = 4;
 // Packed lower-triangular factor (36 * 512 B = 18.4 KB) + 7 warp staging tiles (30.5 KB) = 48.9 KB (< 48 KiB
 // -> 2 CTAs/SM = 14 warps/SM, up from 1 CTA/SM = 8 warps/SM). Launched as dim3(g_heads, tiles) so all heads of a
 // row chunk run concurrently and share src.rope in L2 (crucial for 3090's 6 MiB L2).
+template <bool from_int8>
 __global__ void __launch_bounds__(project_threads, 2)
-    project_kernel(const Source src, const Domain domain, const __nv_bfloat16* factor, __nv_bfloat16* kp, float* norms,
-                   int h0) {
+    project_kernel(const Source src, const std::int8_t* k_int8, const float* k_scale,
+                   const Domain domain, const __nv_bfloat16* factor, __nv_bfloat16* kp, float* norms, int h0) {
   extern __shared__ __align__(16) unsigned char raw[];
   using TriBlock = __nv_bfloat16[16 * 16];
   using Row = __nv_bfloat16[head_dim + project_pad];
@@ -549,7 +555,19 @@ __global__ void __launch_bounds__(project_threads, 2)
     const int first = base_row + warp * 16;
     for (int r = 0; r < 16; ++r) {
       float x[4] = {0.f, 0.f, 0.f, 0.f};
-      if (first + r < n) load_head_row(src.k, src.k_norm, src, domain.rows[first + r], h, lane, x);
+      if (first + r < n) {
+        const int e = domain.rows[first + r];
+        if constexpr (from_int8) {
+          const uint32_t w = *reinterpret_cast<const uint32_t*>(k_int8 + (std::size_t(e) * domain.heads + h) * head_dim + 4 * lane);
+          const float sc = k_scale[std::size_t(e) * domain.heads + h];
+          x[0] = float(static_cast<std::int8_t>(w & 0xffu)) * sc;
+          x[1] = float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * sc;
+          x[2] = float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * sc;
+          x[3] = float(static_cast<std::int8_t>(w >> 24)) * sc;
+        } else {
+          load_head_row(src.k, src.k_norm, src, e, h, lane, x);
+        }
+      }
       const __nv_bfloat162 lo = __floats2bfloat162_rn(x[0], x[1]), hi = __floats2bfloat162_rn(x[2], x[3]);
       *reinterpret_cast<uint2*>(&a[warp * 16 + r][4 * lane]) =
           make_uint2(*reinterpret_cast<const unsigned*>(&lo), *reinterpret_cast<const unsigned*>(&hi));
@@ -1135,7 +1153,7 @@ void launch_level(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_
   CUDA_CHECK(cudaGetLastError());
 }
 
-int pick_reblock_head_group(int heads, int) {
+int pick_reblock_head_group(int heads) {
   if (const char* env = std::getenv("H3_REBLOCK_GROUP"); env && *env) {
     const int g = std::atoi(env);
     if (g > 0) return std::min(heads, g);
@@ -1168,22 +1186,35 @@ void reblock_factor(const Source& src, const Domain& domain, __nv_bfloat16* fact
   check_call(src, domain);
   const std::size_t bytes = (head_dim * gram_stride + 32 * head_dim) * sizeof(float);
   static std::array<std::atomic<int>, 64> max_factor{};
-  set_max_smem(factor_kernel, int(bytes), max_factor);
-  factor_kernel<<<domain.heads, gram_threads, bytes, stream>>>(src, domain, factor);
+  set_max_smem(factor_kernel<false>, int(bytes), max_factor);
+  factor_kernel<false><<<domain.heads, gram_threads, bytes, stream>>>(src, nullptr, domain, factor);
   CUDA_CHECK(cudaGetLastError());
 }
 
-// The one implementation. Its two probes are for tests and null in a render; the production reblock() below calls it
-// with none, and only tests/reblock_probe.h declares it, so the public header carries no test hooks.
-void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
-                    std::int32_t* key_permutation, float* margin, const std::int32_t* teacher, cudaStream_t stream) {
-  check_call(src, domain);
+template <bool chunked>
+void run_reblock(const Source& src, const __nv_bfloat16* q_samples, const std::int8_t* k_int8, const float* k_scale,
+                 const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
+                 std::int32_t* key_permutation, float* margin, const std::int32_t* teacher, cudaStream_t stream) {
+  if constexpr (chunked) {
+    if (domain.video_tokens < 17 * leaf) throw std::runtime_error("reblock_chunked: too few video rows");
+  } else {
+    check_call(src, domain);
+  }
   const int tokens = domain.video_tokens, heads = domain.heads, leaves = tokens / leaf;
   const Carve c = carve(tokens, heads);
   unsigned char* base = static_cast<unsigned char*>(scratch);
   if (!factor) {
-    reblock_factor(src, domain, reinterpret_cast<__nv_bfloat16*>(base + c.factor), stream);
-    factor = reinterpret_cast<const __nv_bfloat16*>(base + c.factor);
+    __nv_bfloat16* dst_factor = reinterpret_cast<__nv_bfloat16*>(base + c.factor);
+    if constexpr (chunked) {
+      const std::size_t bytes = (head_dim * gram_stride + 32 * head_dim) * sizeof(float);
+      static std::array<std::atomic<int>, 64> max_factor_c{};
+      set_max_smem(factor_kernel<true>, int(bytes), max_factor_c);
+      factor_kernel<true><<<heads, gram_threads, bytes, stream>>>(Source{}, q_samples, domain, dst_factor);
+      CUDA_CHECK(cudaGetLastError());
+    } else {
+      reblock_factor(src, domain, dst_factor, stream);
+    }
+    factor = dst_factor;
   }
   __nv_bfloat16* kp = reinterpret_cast<__nv_bfloat16*>(base + c.kp);
   float* norms = reinterpret_cast<float*>(base + c.norms);
@@ -1195,7 +1226,7 @@ void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16
   const std::size_t project_bytes =
       project_tri_blocks * 16 * 16 * sizeof(__nv_bfloat16) + project_rows * (head_dim + project_pad) * sizeof(__nv_bfloat16);
   static std::array<std::atomic<int>, 64> max_proj{};
-  set_max_smem(project_kernel, int(project_bytes), max_proj);
+  set_max_smem(project_kernel<chunked>, int(project_bytes), max_proj);
 
   const std::size_t root_bytes = sizeof(Proxy) + record_warps * sizeof(WarpScratch) + 32 * sizeof(int);
   static std::array<std::atomic<int>, 64> max_root{};
@@ -1211,11 +1242,11 @@ void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16
   std::vector<Level> levels;
   walk(leaves, 0, levels);
 
-  const int group = pick_reblock_head_group(heads, tokens);
+  const int group = pick_reblock_head_group(heads);
   for (int h0 = 0; h0 < heads; h0 += group) {
     const int g_heads = std::min(group, heads - h0);
-    project_kernel<<<dim3(g_heads, div_up(tokens, project_rows * project_chunks)), project_threads, project_bytes, stream>>>(
-        src, domain, factor, kp, norms, h0);
+    project_kernel<chunked><<<dim3(g_heads, div_up(tokens, project_rows * project_chunks)), project_threads, project_bytes, stream>>>(
+        src, k_int8, k_scale, domain, factor, kp, norms, h0);
     CUDA_CHECK(cudaGetLastError());
 
     root_kernel<<<g_heads, root_threads, root_bytes, stream>>>(kp, norms, tokens, leaves, aside, dirs, h0);
@@ -1236,9 +1267,23 @@ void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16
     CUDA_CHECK(cudaMemcpyAsync(query_permutation, key_permutation, std::size_t(heads) * tokens * sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream));
 }
 
+// The one implementation. Its two probes are for tests and null in a render; the production reblock() below calls it
+// with none, and only tests/reblock_probe.h declares it, so the public header carries no test hooks.
+void reblock_probed(const Source& src, const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
+                    std::int32_t* key_permutation, float* margin, const std::int32_t* teacher, cudaStream_t stream) {
+  run_reblock<false>(src, nullptr, nullptr, nullptr, domain, factor, scratch, query_permutation, key_permutation,
+                     margin, teacher, stream);
+}
+
 void reblock(const Source& src, const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
              std::int32_t* key_permutation, cudaStream_t stream) {
   reblock_probed(src, domain, factor, scratch, query_permutation, key_permutation, nullptr, nullptr, stream);
+}
+
+void reblock_chunked(const __nv_bfloat16* q_samples, const std::int8_t* k_int8, const float* k_scale,
+                     const Domain& domain, void* scratch, std::int32_t* key_permutation, cudaStream_t stream) {
+  run_reblock<true>(Source{}, q_samples, k_int8, k_scale, domain, nullptr, scratch, key_permutation, key_permutation,
+                    nullptr, nullptr, stream);
 }
 
 }  // namespace h3::attn

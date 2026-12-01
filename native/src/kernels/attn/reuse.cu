@@ -26,28 +26,22 @@ __global__ void __launch_bounds__(warps * 32)
       *reinterpret_cast<const uint2*>(src.v + e * src.row_stride + h * src.head_stride + 4 * lane);
 }
 
-// Reuse step: active rows have raw Q/K normed+roped in-place in qkv (V already sits there); tail rows
-// get zero Q (so reblock_factor never sees uninitialized memory) and cached post-RoPE K/V from reuse_kv.
-// After this pass, every row of qkv is Input::normed for reblock, dense prepare/run, and Spark.
+// Reuse step: active rows [0, active_rows) stay raw Input::qkv (zero in-place rewrite!); tail rows [active_rows, rows)
+// receive zero Q (so reblock never sees uninitialized memory) and cached post-RoPE K/V from reuse_kv.
+// Consumers read through Source{.input = Input::qkv, .reuse_tail = true}, norming+roping active rows on the fly
+// and reading cached post-RoPE tail rows directly.
 __global__ void __launch_bounds__(warps * 32)
-    fill_qkv_kernel(const Source src, int active_rows, int heads, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
-                    __nv_bfloat16* qkv) {
-  const int e = blockIdx.x, h = blockIdx.y * warps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    fill_qkv_tail_kernel(int active_rows, int heads, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+                         __nv_bfloat16* qkv) {
+  const int r = blockIdx.x, h = blockIdx.y * warps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (h >= heads) return;
+  const int e = active_rows + r;
   const long long width = 1LL * heads * head_dim;
   const long long row_base = e * 3 * width + h * head_dim + 4 * lane;
-  if (e < active_rows) {
-    float x[4];
-    load_head_row(src.q, src.q_norm, src, e, h, lane, x);
-    *reinterpret_cast<uint2*>(qkv + row_base) = pack_bf16x4(x);
-    load_head_row(src.k, src.k_norm, src, e, h, lane, x);
-    *reinterpret_cast<uint2*>(qkv + row_base + width) = pack_bf16x4(x);
-  } else {
-    const std::size_t src_at = (std::size_t(e - active_rows) * heads + h) * head_dim + 4 * lane;
-    *reinterpret_cast<uint2*>(qkv + row_base) = make_uint2(0u, 0u);
-    *reinterpret_cast<uint2*>(qkv + row_base + width) = *reinterpret_cast<const uint2*>(k_in + src_at);
-    *reinterpret_cast<uint2*>(qkv + row_base + 2 * width) = *reinterpret_cast<const uint2*>(v_in + src_at);
-  }
+  const std::size_t src_at = (std::size_t(r) * heads + h) * head_dim + 4 * lane;
+  *reinterpret_cast<uint2*>(qkv + row_base) = make_uint2(0u, 0u);
+  *reinterpret_cast<uint2*>(qkv + row_base + width) = *reinterpret_cast<const uint2*>(k_in + src_at);
+  *reinterpret_cast<uint2*>(qkv + row_base + 2 * width) = *reinterpret_cast<const uint2*>(v_in + src_at);
 }
 
 // One CTA per head stably partitions key_permutation[h, 0..sparse_rows) into active rows first and
@@ -114,13 +108,13 @@ void extract_reuse_kv(const Source& src, int active_rows, int rows, int heads, _
   CUDA_CHECK(cudaGetLastError());
 }
 
-void fill_reuse_qkv(const Source& src, int active_rows, int rows, int heads, const __nv_bfloat16* reuse_kv,
+void fill_reuse_qkv(const Source&, int active_rows, int rows, int heads, const __nv_bfloat16* reuse_kv,
                     __nv_bfloat16* qkv, cudaStream_t stream) {
   const int reusable = rows - active_rows;
   if (reusable <= 0) return;
   const __nv_bfloat16* v_in = reuse_kv + std::size_t(reusable) * heads * head_dim;
-  fill_qkv_kernel<<<dim3(rows, div_up(heads, warps)), warps * 32, 0, stream>>>(src, active_rows, heads, reuse_kv, v_in,
-                                                                               qkv);
+  fill_qkv_tail_kernel<<<dim3(reusable, div_up(heads, warps)), warps * 32, 0, stream>>>(active_rows, heads, reuse_kv,
+                                                                                        v_in, qkv);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -68,12 +68,16 @@ fs::path resolve(const fs::path& file, const fs::path& models, const char* folde
   return file.is_relative() && !models.empty() ? models / folder / file : file;
 }
 
+std::string_view picture_label_of(const h3_engine& e) {
+  return e.model.weights.has_audio ? "<Picture %d>: " : "Picture %d: ";
+}
+
 bool is_ref_lora_active(const CodecOpsdSettings& co) {
-  return !co.lora.empty() && (co.is_enabled || co.lora.filename() != "codecopsd_minimax_h3_ref2va.safetensors");
+  return !co.lora.empty() && (co.is_enabled || co.lora.filename() != k_default_ref_lora);
 }
 
 Options resolved(Options options) {
-  if (options.models.empty()) options.models = parse::default_models_dir();
+  apply_env_defaults(options);
   if (options.checkpoint.empty()) options.checkpoint = find_default_checkpoint(options.models);
   if (options.checkpoint.empty()) throw std::runtime_error("the checkpoint is not set (--checkpoint, or a preset that names it)");
   options.checkpoint = resolve(options.checkpoint, options.models, "diffusion_models");
@@ -236,8 +240,8 @@ Codecs& ensure_codecs(h3_engine& e) {
         .audio_vae = e.options.audio_vae, .tokenizer = e.options.tokenizer, .models = e.options.models,
         .is_vae_encode_int8 = e.options.is_vae_encode_int8, .is_vae_decode_int4 = e.options.is_vae_decode_int4,
         .is_text_int4 = e.options.is_text_int4, .vram_budget = e.options.vram_budget,
+        .is_preload_codecs = e.options.is_preload_codecs,
     });
-    e.codecs->configure(e.options.vram_budget, e.options.is_preload_codecs);
   }
   return *e.codecs;
 }
@@ -249,7 +253,7 @@ Cache make_cache(h3_engine& e) {
         const bool cap = (e.active_prompt_frames == 0) && (e.options.codec_opsd.mode == RefTokensMode::pcrg);
         Geometry pg = g;
         if (e.active_prompt_frames > 0 && pg.guide_frames > e.active_prompt_frames) pg.guide_frames = e.active_prompt_frames;
-        return ensure_codecs(e).encode_prompt(in, pg, e.model.arena, e.stream, e.options.is_cache, e.active_gazes, cap);
+        return ensure_codecs(e).encode_prompt(in, pg, e.model.arena, e.stream, e.options.is_cache, e.active_gazes, cap, picture_label_of(e));
       },
       .sheets = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_sheets(in, g, e.model.arena, e.stream); },
       .guide = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_guide(in, g, e.model.arena, e.stream); },
@@ -300,22 +304,23 @@ void load_weights(h3_engine& e) {
   };
   if (dwd_has_dit) log("dwd_adapter", std::format("folding DiT adapter overlay + LoRA from {}", e.options.dwd_adapter.filename().string()));
   if (e.progress_fn && e.model.profile.precision.weights == linear::Format::int4 && e.options.w4a4_weights.empty()) {
-    std::string cal_key;
-    try {
-      linear::int4::CacheKeyInputs key_in{
-          .checkpoint = e.options.checkpoint, .fold_loras = {}, .act_scales = linear::int4::find_act_scales({}),
-          .adapter_overlay = w4a4_opts.adapter_overlay};
-      for (const lora::File& lf : fold_loras) {
-        std::error_code ec;
-        const auto sz = fs::file_size(lf.path, ec);
-        key_in.fold_loras.push_back({lf.path.filename().string(), lf.strength, ec ? 0ull : std::uint64_t(sz)});
-      }
-      cal_key = linear::int4::compute_cache_key(key_in);
-    } catch (...) {}
     w4a4_opts.on_calibrate = make_calibrate_cb(e.progress_fn, e.progress_ctx, e.model.profile.facts.cc, e.gpu_name,
-                                               e.options.vram_budget, e.stream, std::move(cal_key));
+                                               e.options.vram_budget, e.stream, {});
   }
   model::load(e.model, e.options.checkpoint, e.stack, e.stream, w4a4_opts);
+  apply_pdd_defaults(e.options, e.model.weights.pdd_steps, e.model.weights.pdd_sigmas, e.model.weights.has_audio);
+  if (e.model.weights.pdd_steps > 1) {
+    log("pdd", std::format("active config: steps={} sampler={} cfg={:.1f} mp={:.2f} audio={} image_vae={}",
+                           e.options.pack.knots.size() > 1 ? int(e.options.pack.knots.size()) - 1 : 0,
+                           e.options.sampler_name, e.options.cfg_scale, e.options.pack.megapixels,
+                           e.options.pack.audio_mode == AudioMode::none ? "none" : "on",
+                           e.options.image_vae.empty() ? "off" : e.options.image_vae.filename().string()));
+    if (!e.model.weights.has_audio && e.options.image_vae.empty() && !e.options.has_explicit_image_vae) {
+      write_text("tela: hint: no 2D Image VAE found in models/vae/ (falling back to 3D video VAE); "
+                 "download minimax_h3_image_vae_fp16.safetensors from Comfy-Org/MiniMax-H3-Image "
+                 "(vae/minimax_h3_image_vae_fp16.safetensors)");
+    }
+  }
   if (!loras_with(eff, lora::Apply::branch).empty()) model::attach_branches(e.model, e.stack, e.stream);
   else e.model.branch_heap.reset();
   load_ref_lora(e);
@@ -408,8 +413,12 @@ model::Request pack_with_pcrg(const Encoded& encoded, const h3_inputs& eff, cons
 model::Request pack_with_codec_gaze(const Encoded& encoded, const GazeSet& gazes, double gaze_ms,
                                     const h3_inputs& eff, const Geometry& geometry, const Options& options) {
   Encoded pruned = encoded;
-  if (pruned.sheets.empty()) pruned.sheet.keep = gazes.sheets[0].keep;
-  else for (std::size_t i = 0; i < pruned.sheets.size(); ++i) pruned.sheets[i].keep = gazes.sheets[i].keep;
+  if (pruned.sheets.empty()) {
+    if (!gazes.sheets.empty()) pruned.sheet.keep = gazes.sheets[0].keep;
+  } else {
+    for (std::size_t i = 0; i < std::min(pruned.sheets.size(), gazes.sheets.size()); ++i)
+      pruned.sheets[i].keep = gazes.sheets[i].keep;
+  }
   pruned.guide.keep = gazes.guide.keep;
   if (!options.codec_opsd.ref_mask.empty()) {
     const auto rmask = load_ref_mask(options.codec_opsd.ref_mask, pruned.guide.t, pruned.guide.h / 2, pruned.guide.w / 2, geometry.guide_frames);
@@ -534,7 +543,8 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     enc_cfg = encoded.encoded;
     enc_cfg->prompt_neg = codecs.encode_prompt(
         neg_in, neg_geom, e.model.arena, e.stream, /*use_prefix_cache=*/e.options.is_cache,
-        (gazes && e.options.codec_opsd.is_vlm_drop) ? &*gazes : nullptr, /*capture_saliency=*/false);
+        (gazes && e.options.codec_opsd.is_vlm_drop) ? &*gazes : nullptr, /*capture_saliency=*/false,
+        picture_label_of(e));
     const double neg_ms = since_ms(neg_t0);
     s.prompt_ms += neg_ms, out.encode_ms += neg_ms, pack_src = &*enc_cfg;
   }
@@ -564,7 +574,7 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
                    "tela: context windowing enabled (single-pass needs ~%.1f GiB > %.1f GiB VRAM budget; %zu windows of %df, blend=%s).%s%s\n",
                    need_gb, bud_gb, s.wplan.windows.size(), window_pixel_frames(s.wplan.window_t),
                    use_pin ? "pin" : "average",
-                   has_guide ? "" : " Tip: use `(at X.X s)` anchors or `||` delimiters so each window gets its own beat.",
+                   has_guide ? "" : " Tip: separate per-window prompt beats with `||` (or `|`) so each window gets its own prompt.",
                    is_int4 ? " Lower --size/--frames or raise --vram-budget for single-pass."
                            : " Consider --quant dit=w4a8 with an INT4/W4A4 checkpoint (~11.8 GB) or lower --size/--frames for single-pass.");
     }
@@ -582,7 +592,8 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
           wp_in.prompt = wp_str.c_str();
           win_prompts.push_back(codecs.encode_prompt(
               wp_in, wp_geom, e.model.arena, e.stream, /*use_prefix_cache=*/e.options.is_cache,
-              (gazes && e.options.codec_opsd.is_vlm_drop) ? &*gazes : nullptr, /*capture_saliency=*/false));
+              (gazes && e.options.codec_opsd.is_vlm_drop) ? &*gazes : nullptr, /*capture_saliency=*/false,
+              picture_label_of(e)));
         }
         const double sp_ms = since_ms(sp_t0);
         s.prompt_ms += sp_ms, out.encode_ms += sp_ms;
@@ -796,6 +807,7 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
 
   RenderState s;
   s.eff = in, s.eff_pack = e.options.pack, s.eff_attn = effective_attention(e.options);
+  if (s.eff.frames == 0 && (e.model.weights.pdd_steps > 1 || !e.model.weights.has_audio)) s.eff.frames = 1;
   if (s.eff.cfg_scale <= 0.f && e.options.cfg_scale > 0.f) s.eff.cfg_scale = e.options.cfg_scale;
   if (!s.eff.prompt_neg && !e.options.prompt_neg.empty()) s.eff.prompt_neg = e.options.prompt_neg.c_str();
   if (s.eff_pack.audio_mode == AudioMode::forced && !s.eff.audio && !e.options.has_explicit_audio_mode) s.eff_pack.audio_mode = AudioMode::generate;

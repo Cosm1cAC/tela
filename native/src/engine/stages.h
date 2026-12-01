@@ -69,17 +69,19 @@ enum class AudioMode : std::uint8_t { forced, generate, none };
 // pack's settings and their defaults (the workflow's values); engine::Options holds one by value.
 struct PackSettings {
   model::Sampler sampler = model::Sampler::lcm;
-  std::vector<float> knots;           // the sigma knots; required (the preset gives Pika's)
+  std::vector<float> knots;           // sigma knots (optional; defaults generated per sampler when empty)
   float shift_video = model::shift_video, shift_audio = model::shift_audio;
   double megapixels = 0.92;           // output size when the inputs give none, at the guide's aspect
   double guide_megapixels = 0.23;     // the guide feed's size, before the reference canvas rounds it
   std::optional<double> sheet_megapixels;  // optional sheet pixel area cap; unset = output's pixel area
   float visual_aug = 0.999f, audio_aug = 1.f;  // condition timesteps (VISUAL/AUDIO_COND_TIMESTEP)
   AudioMode audio_mode = AudioMode::forced;
+  bool is_image_model = false;  // MiniMax-H3-Image: short-edge ref scaling (1024 vision, [1024, 2048] VAE)
 };
 
 struct SheetGeometry {
-  int width = 0, height = 0;
+  int width = 0, height = 0;                // VAE reference latent size (pixels, multiple of 32)
+  int vision_width = 0, vision_height = 0;  // Qwen3-VL vision input size (0 = same as width/height)
 };
 
 // What a render's inputs resolve to: the output's size and length, the grids the encoders must produce, and the sound the
@@ -98,6 +100,8 @@ struct Geometry {
 std::vector<h3_picture> input_sheets(const h3_inputs& inputs);
 // Throws on inputs no render can run: the guide not at 24 fps, a size that is not a multiple of 32, too few guide frames.
 Geometry geometry(const h3_inputs& inputs, const PackSettings& settings);
+// Exact ComfyUI MiniMax-H3-Image _size_short_edge: scales so min(w, h) lands in [low, high], rounded to 32.
+std::pair<int, int> size_short_edge(int width, int height, int low, int high);
 // The latent frames of a clip of `frames` frames (17n + 5): the video VAE packs 4 frames per latent after the first.
 int latent_frames(int frames);
 
@@ -120,8 +124,9 @@ struct CodecPaths {
   std::filesystem::path models;     // fallback search root for qwen2-tokenizer
   bool is_vae_encode_int8 = true;   // ConvRot INT8 video VAE encoder for levels 0-1
   bool is_vae_decode_int4 = true;   // W4A4 + quantized-attn video VAE decoder (--quant vae-dec=int4|int8)
-  bool is_text_int4 = false;        // Qwen3-VL 32B group-32 W4 streaming (--quant text=int4)
-  std::size_t vram_budget = 0;      // 0 = auto; explicit VRAM ceiling in bytes
+  bool is_text_int4 = false;              // Qwen3-VL 32B group-32 W4 streaming (--quant text=int4)
+  std::optional<std::size_t> vram_budget; // nullopt = TELA_VRAM_BUDGET/H3_VRAM_BUDGET; 0 = auto
+  std::optional<bool> is_preload_codecs;  // nullopt = TELA_PRELOAD_CODECS/H3_PRELOAD_CODECS
 };
 
 // The standalone codecs (Qwen3-VL text encoder, video VAE encoder/decoder, audio VAE): opened lazily on the first
@@ -141,7 +146,8 @@ class Codecs {
   void start_prep(const h3_inputs& inputs, const Geometry& geometry, bool need_guide, bool need_sound);
   void clear_prep();
   Prompt encode_prompt(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream,
-                       bool use_prefix_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false);
+                       bool use_prefix_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false,
+                       std::string_view picture_label = "<Picture %d>: ");
   std::vector<Sheet> encode_sheets(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   Sheet encode_sheet(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   Guide encode_guide(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);

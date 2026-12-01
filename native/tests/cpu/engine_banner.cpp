@@ -65,7 +65,7 @@ std::string strip_ansi(const std::string& text) {
 
 void check_fixed_text() {
   const std::string expected =
-      "  . : = +###   sfumato - tela v0.1  ready in 7.9 s\n"
+      "  . : = +###   sfumato - tela v0.3.0  ready in 7.9 s\n"
       "   : = +####   gpu        RTX 3090 (sm_86, 25.8 GB) | int4.base.mma_int8.mma_int8 | 300 W\n"
       "  . : = +###   weights    Singularity v1.3 INT8 | 20.9 GB resident\n"
       "   : = +####   LoRAs      pika_h3_flex 1.0 fold | realism slider 1.5 fold\n"
@@ -133,7 +133,7 @@ void check_colour_monochrome_doctrine() {
   const std::string stripped = strip_ansi(text);
   const auto rows = lines_of(stripped);
   require(rows.size() == 6, "coloured banner has 6 rows");
-  require(rows[0].starts_with("  \xc2\xb7 \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   sfumato \xc2\xb7 tela v0.1  ready in 7.9 s"),
+  require(rows[0].starts_with("  \xc2\xb7 \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   sfumato \xc2\xb7 tela v0.3.0  ready in 7.9 s"),
           "row 0 Bayer square lockup mismatch: " + rows[0]);
   require(rows[1].starts_with("   \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   gpu"),
           "row 1 Bayer odd phase mismatch: " + rows[1]);

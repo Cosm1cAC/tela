@@ -44,6 +44,7 @@ struct Buffers {
 };
 
 // With a null base only `bytes` is meaningful: spark_bytes asks for it.
+Dims make_dims(int rows, int queries, int heads, int video_tokens, float topk);
 Buffers carve(void* workspace, const Dims& dims);
 
 // Fused Spark entry reading directly through an optional [heads, rows] engine-row map (nullptr = identity, Spark order).

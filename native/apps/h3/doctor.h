@@ -131,7 +131,7 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
     std::sort(dst.begin(), dst.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
   };
 
-  r.models_dir = models_override.empty() ? parse::default_models_dir() : models_override;
+  r.models_dir = parse::resolve_models_dir(models_override);
   if (!r.models_dir.empty()) {
     scan_dir(r.models_dir / "diffusion_models",
              [](const fs::path& p, std::uint64_t sz) -> std::optional<DoctorFileEntry> {
@@ -201,9 +201,9 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
   };
 
   std::string out = is_colour
-                        ? std::format("{}{}sfumato \xc2\xb7 tela doctor{}  {}v0.2.0 (abi v{}){}\n",
-                                      mark, pal::bone_bold, pal::reset, pal::smoke400, h3_abi_version(), pal::reset)
-                        : std::format("{}sfumato - tela doctor  v0.2.0 (abi v{})\n", mark, h3_abi_version());
+                        ? std::format("{}{}sfumato \xc2\xb7 tela doctor{}  {}v{} (abi v{}){}\n",
+                                      mark, pal::bone_bold, pal::reset, pal::smoke400, H3_VERSION, h3_abi_version(), pal::reset)
+                        : std::format("{}sfumato - tela doctor  v{} (abi v{})\n", mark, H3_VERSION, h3_abi_version());
   out += row(1, "gpu", r.cuda_ok ? std::format("{} (sm_{}){}{} / {} free{}{}", r.gpu_name, r.cc, sep,
                                                fmt_gb(r.vram_free_bytes), fmt_gb(r.vram_total_bytes), sep, r.support_status)
                                  : std::string("not detected (CUDA device unavailable)"));
@@ -214,12 +214,12 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
   out += row(3, "host", r.ram_total_bytes > 0 ? std::format("{} / {} free RAM", fmt_gb(r.ram_avail_bytes), fmt_gb(r.ram_total_bytes)) : "unknown");
   out += row(4, "models",
              r.models_dir.empty()
-                 ? std::string("not found (set H3_MODELS or pass --models <dir>)")
+                 ? std::string("not found (create ~/.tela/models/{diffusion_models,text_encoders,vae,loras}, set TELA_MODELS/H3_MODELS, or pass --models <dir>)")
                  : std::format("{}{}{} H3 checkpoints{}text={} vae_enc={} vae_dec={} image_vae={} audio={}",
                                r.models_dir.string(), sep, r.checkpoints.size(), sep,
                                r.has_text_encoder ? "ok" : "missing", r.has_video_vae_enc ? "ok" : "missing",
                                r.has_video_vae_dec ? (r.video_vae_dec_file.empty() ? "ok" : r.video_vae_dec_file) : "missing",
-                               r.image_vae_file.empty() ? "none" : r.image_vae_file, r.has_audio_vae ? "ok" : "missing"));
+                               r.image_vae_file.empty() ? "none (optional: Comfy-Org/MiniMax-H3-Image vae/minimax_h3_image_vae_fp16.safetensors)" : r.image_vae_file, r.has_audio_vae ? "ok" : "missing"));
   if (!r.checkpoints.empty()) {
     std::string list;
     const std::size_t show = std::min<std::size_t>(r.checkpoints.size(), 4);

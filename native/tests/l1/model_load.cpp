@@ -289,7 +289,7 @@ int main() {
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreate(&stream));
     model::Model model;
-    model.profile = gpu::pick(gpu::read(0), {});
+    model.profile = gpu::pick(gpu::read(0), gpu::Overrides{.weights = linear::Format::int8});
     const std::vector<lora::Linear> linears = model::linears();
     const lora::Stack none = lora::open(std::vector<lora::File>{}, linears);
     const lora::Stack chain = lora::open(std::vector<lora::File>{{pika, 1.f}, {slider, 1.5f}}, linears);

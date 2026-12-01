@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace h3::text_encoder {
@@ -20,7 +21,7 @@ struct Grid {
 
 struct Tokens {
   std::vector<std::int32_t> ids;     // [rows]; vision rows hold 0, the vision tower fills them
-  std::vector<Grid> grids;           // per span: the sheet, then the guide blocks
+  std::vector<Grid> grids;           // per span in this Tokens slice (sheets in prefix, guide blocks in clip)
   std::vector<std::int32_t> vision;  // row of each merged vision row, spans in order (where merged and DeepStack land)
   std::vector<std::uint8_t> tags;    // [rows]: 0 on vision rows and their start/end tokens, 1 elsewhere
   std::vector<float> positions;      // [3, rows]: T, H, W, exactly qwen2vl_mrope_position_ids
@@ -33,8 +34,10 @@ struct Tokens {
 // "<T.T seconds>" (the mean of the block's two 2 fps timestamps, printf "%.1f") and its span, then the prompt with
 // ComfyUI's "\(" -> "(" and "\)" -> ")". A clip's rows count from its own first row; its positions are absolute, resuming
 // at the prefix's (qwen2vl_mrope_position_ids' offset = prefix.position - prefix.rows).
-Tokens present(const Tokenizer& tokenizer, std::span<const Picture> sheets);
-Tokens present(const Tokenizer& tokenizer, const Picture& sheet);
+Tokens present(const Tokenizer& tokenizer, std::span<const Picture> sheets,
+               std::string_view picture_label = "<Picture %d>: ");
+Tokens present(const Tokenizer& tokenizer, const Picture& sheet,
+               std::string_view picture_label = "<Picture %d>: ");
 Tokens present(const Tokenizer& tokenizer, const Clip& clip, int prefix_rows, float prefix_position);
 
 // [rows, 64] (cos, sin) for the LM's interleaved MRoPE: the angle is FP32 inv_freq times the FP32 position as the

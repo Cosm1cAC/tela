@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/math.h"
 
+#include <atomic>
 #include <stdexcept>
 #include <string>
 
@@ -122,13 +123,22 @@ gate_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float* gat
 
 // The grid is the blocks that fit on the card at once, so every warp gets rows from the first range to the last
 // and there is no second wave of blocks to leave the card half empty at the end. Each launcher asks once per process
-// (a static), so no launch pays for the occupancy query.
-int resident_blocks(const void* kernel) {
-  int device = 0, sms = 0, per_sm = 0;
+// (per device), so no launch pays for the occupancy query and multi-GPU switches stay accurate.
+template <class Kernel>
+int resident_blocks_cached(Kernel kernel) {
+  static std::atomic<int> cached[16]{};
+  int device = 0;
   CUDA_CHECK(cudaGetDevice(&device));
+  if (device >= 0 && device < 16) {
+    const int n = cached[device].load(std::memory_order_relaxed);
+    if (n > 0) return n;
+  }
+  int sms = 0, per_sm = 0;
   CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
-  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, block_threads, 0));
-  return sms * per_sm;
+  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, reinterpret_cast<const void*>(kernel), block_threads, 0));
+  const int blocks = sms * (per_sm > 0 ? per_sm : 1);
+  if (device >= 0 && device < 16) cached[device].store(blocks, std::memory_order_relaxed);
+  return blocks;
 }
 
 void require_vectors(const void* pointer, const char* name, int width) {
@@ -156,7 +166,7 @@ void modulate(const __nv_bfloat16* x, const __nv_bfloat16* weight, float eps, co
   require_vectors(shift, "shift", width);
   require_vectors(scale, "scale", width);
   if (width > max_vectors * warp_size * vector_width) throw std::invalid_argument("norm: modulate holds rows up to 6144 wide");
-  static const int grid = resident_blocks(reinterpret_cast<const void*>(modulate_kernel));
+  const int grid = resident_blocks_cached(modulate_kernel);
   modulate_kernel<<<grid, block_threads, 0, stream>>>(reinterpret_cast<const uint4*>(x), reinterpret_cast<const uint4*>(weight), eps,
                                                       shift, scale, stride, ranges, count, width, reinterpret_cast<uint4*>(out));
   CUDA_CHECK(cudaGetLastError());
@@ -167,7 +177,7 @@ void gate(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int strid
   require_vectors(x, "x", width);
   require_vectors(y, "y", width);
   require_vectors(gate, "gate", width);
-  static const int grid = resident_blocks(reinterpret_cast<const void*>(gate_kernel));
+  const int grid = resident_blocks_cached(gate_kernel);
   gate_kernel<<<grid, block_threads, 0, stream>>>(reinterpret_cast<uint4*>(x), reinterpret_cast<const uint4*>(y), gate, stride, ranges,
                                                   count, width);
   CUDA_CHECK(cudaGetLastError());

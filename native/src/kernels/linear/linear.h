@@ -19,12 +19,12 @@ namespace h3::linear {
 enum class Format : std::uint8_t {
   int8,  // int8 codes of rows rotated by a 256-wide Hadamard (convrot), FP32 scale per row; activations coded alike per row
   bf16,  // BF16 rows, no scale (the token refiner and condition_proj)
-  int4,  // SVDQuant W4A4: packed signed s4 [-8,+7] with group-64 FP16 scales, Walsh-Hadamard H_64, RMS SmoothQuant, r=64 BF16 SVD
+  int4,  // HSVDQuant W4A4/W4A8: packed signed s4 [-8,+7] with group-256/128/64 FP16 scales, Walsh-Hadamard H_g, SmoothQuant, BF16 SVD
 };
 inline constexpr std::pair<std::string_view, Format> format_names[] = {
     {"int8", Format::int8}, {"bf16", Format::bf16}, {"int4", Format::int4}};
 
-// The GEMM implementation for a format, chosen by gpu::pick from a hardware fact.
+// Execution path within a format (`w4a8` runs INT4 weights with INT8 activations on the same Format::int4 layout).
 enum class Path : std::uint8_t { base, w4a8 };
 inline constexpr std::pair<std::string_view, Path> path_names[] = {{"base", Path::base}, {"w4a8", Path::w4a8}};
 
@@ -36,9 +36,9 @@ struct Weight {
   float* scale = nullptr;                      // [rows]; null for bf16 and int4
   const __nv_bfloat16* bias = nullptr;         // [rows]; null when the layer has none (only condition_proj has one)
   int rows = 0, cols = 0;
-  // SVDQuant W4A4 fields (null / 0 for int8 & bf16). Device w_scale is stored transposed [cols/64, rows] for
-  // coalesced GEMM loads, and lora_down holds L_down / smooth_scale so plain inputs avoid writing X_smooth.
-  const __half* w_scale = nullptr;             // [cols/64, rows] FP16
+  // SVDQuant W4A4/W4A8 fields (null / 0 for int8 & bf16). Device w_scale is stored transposed [cols/group_size, rows]
+  // for coalesced GEMM loads, and lora_down holds L_down / smooth_scale so plain inputs avoid writing X_smooth.
+  const __half* w_scale = nullptr;             // [cols/group_size, rows] FP16
   const __nv_bfloat16* lora_up = nullptr;      // [rows, rank] BF16
   const __nv_bfloat16* lora_down = nullptr;    // [rank, cols] BF16 (effective L_down / smooth_scale)
   const __nv_bfloat16* smooth_scale = nullptr; // [cols] BF16
@@ -57,8 +57,8 @@ struct Coded {
   const void* codes = nullptr;              // [rows, cols] (int4: uint8 [rows, cols/2])
   const float* scale = nullptr;             // [rows] (int8)
   int rows = 0, cols = 0;
-  // SVDQuant W4A4 fields (null / 0 for int8 & bf16).
-  const __half* group_scale = nullptr;      // [cols/64, scale_stride] FP16
+  // SVDQuant W4A4/W4A8 fields (null / 0 for int8 & bf16).
+  const __half* group_scale = nullptr;      // [cols/group_size, scale_stride] FP16
   const __nv_bfloat16* lora_t = nullptr;    // [rows, rank] BF16 (X_smooth @ L_down^T)
   int scale_stride = 0;                     // padded row stride (>= rows, multiple of 8)
   int rank = 0;
@@ -158,7 +158,7 @@ Weight place_weight(void* memory, int rows, int cols, int rank = default_rank, i
 void prepare_weight(const __half* w_scale_nk, const __nv_bfloat16* lora_down_raw, const __nv_bfloat16* smooth_scale,
                     const Weight& out, cudaStream_t stream);
 
-// Default group=64 sizes the upper bound covering both g=64 and g=128 W4A4 checkpoints.
+// Default group=64 sizes the upper bound covering g=64, g=128, and g=256 W4A4 checkpoints.
 std::size_t coded_bytes(Input input, int rows, int cols, int rank = max_rank, int group = 64);
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, const Weight& w, void* memory, cudaStream_t stream);
 Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, const Weight& w, void* memory,
@@ -166,10 +166,10 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
-// Fused FC1 DualSwiGLU -> FC2 smooth + H_128 + INT4 quantize + lora_down in one pass (eliminates [M, N/2] BF16 HBM roundtrip).
+// Fused FC1 DualSwiGLU -> FC2 smooth + H_{128,256} + INT4 quantize + lora_down in one pass (eliminates [M, N/2] BF16 HBM roundtrip).
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
                                void* scratch_f32, cudaStream_t stream);
-// Rotate [rows, cols] FP32 by Walsh-Hadamard H_{group} (64 or 128) and quantize per-(row, group) to signed
+// Rotate [rows, cols] FP32 by Walsh-Hadamard H_{group} (64, 128, or 256) and quantize per-(row, group) to signed
 // [-8,+7] with clip_ratio (0.90) -> packed uint8 [rows, cols/2] and disk-order FP16 scales [rows, cols/group].
 void quantize_residual_weight(const float* residual, int rows, int cols, float clip_ratio, std::uint8_t* q_weight,
                               __half* w_scale_nk, cudaStream_t stream, int group = default_group_size);
@@ -191,6 +191,8 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
+                               void* scratch_f32, cudaStream_t stream);
 }  // namespace w4a8
 
 }  // namespace h3::linear

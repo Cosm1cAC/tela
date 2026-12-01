@@ -341,6 +341,21 @@ int main() {
       expect_rejected("step-cache-thresh", "-0.1");
       expect_rejected("step-cache-alpha", "2.5");
       expect_rejected("step-cache-alpha", "-1.5");
+      plan::Settings qc;
+      check::require(qc.qkv_chunk == -1 && plan::resolve_qkv_chunk(qc, 90000, 72ull << 20) == 4096 &&
+                         plan::resolve_qkv_chunk(qc, 30312, 72ull << 20) == 0 &&
+                         plan::resolve_qkv_chunk(qc, 2048, 72ull << 20) == 0,
+                     "qkv-chunk default auto resolves to 4096 for long clips (>32768 rows) and off for short clips");
+      check::require(plan::set(qc, "qkv-chunk", "off") && qc.qkv_chunk == 0 &&
+                         plan::resolve_qkv_chunk(qc, 90000, 72ull << 20) == 0,
+                     "qkv-chunk=off disables chunking");
+      check::require(plan::set(qc, "qkv-chunk", "4096") && qc.qkv_chunk == 4096 &&
+                         plan::resolve_qkv_chunk(qc, 90000, 72ull << 20) == 4096 &&
+                         plan::set(qc, "qkv-chunk", "auto") && qc.qkv_chunk == -1,
+                     "qkv-chunk parses explicit multiples of 64 and auto");
+      expect_rejected("qkv-chunk", "32");
+      expect_rejected("qkv-chunk", "100");
+      expect_rejected("qkv-chunk", "bogus");
       expect_rejected("reuse-schedule", "random");
 
       // FP64 oracle verification of rel_l1_distance and forecast_x0 (< 1e-6 relative error).

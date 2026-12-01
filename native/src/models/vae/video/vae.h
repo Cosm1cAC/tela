@@ -1,5 +1,5 @@
 // The video VAE: pixels to latents (the 3D causal CNN encoder) and latents to frames (the ViT decoder), both tiled as the
-// reference. Called only by engine/codecs.cpp.
+// reference.
 #pragma once
 
 #include <cuda_fp16.h>
@@ -31,8 +31,8 @@ struct Tiles {
 };
 Tiles split_tiles(int input_len, int tile_overlap_min, int tile_size = 256, int vae_ratio = 16);
 
-// Encoder convolution precision: fp16 matches the reference cuDNN path; int8_levels01 runs the heavy levels 0-1 (87% of
-// FLOPs) in INT8 and keeps conv_in and levels 2-5 in FP16.
+// Encoder convolution precision: fp16 matches the reference cuDNN path; int8_levels01 runs 3x3x3 convs across levels 0-5
+// in block-256 ConvRot INT8 with fast FP16-accum 1x1/conv_in MMA and fused GroupNorm moments.
 enum class EncodePrecision : std::uint8_t {
   fp16,
   int8_levels01,
@@ -85,7 +85,7 @@ struct DecodeTap {
 };
 
 // Decoder linear precision: int8 runs the checkpoint's ConvRot INT8 weights; int4 re-quantizes transformer linears to
-// group-128 Walsh-Hadamard W4A4 at load time (zero persistent VRAM, 2x smaller weights, native s4xs4 Tensor Cores).
+// Walsh-Hadamard W4A4 (g=128 qkv/w1/w2, g=64 out) at load time (zero persistent VRAM, 2x smaller weights, native s4xs4 Tensor Cores).
 enum class DecodePrecision : std::uint8_t {
   int8,
   int4,

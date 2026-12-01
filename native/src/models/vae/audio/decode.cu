@@ -1,4 +1,4 @@
-// The audio VAE's BigVGAN decoder on the GPU, in FP32: dec_in_proj -> conv_pre -> 7 upsample stages x 3 AMPBlock1
+// The audio VAE's BigVGAN decoder on the GPU (FP32/TF32): dec_in_proj -> conv_pre -> 7 upsample stages x 3 AMPBlock1
 // (anti-aliased SnakeBeta + dilated Conv1d) -> activation_post -> conv_post -> interleaved 32 kHz stereo PCM.
 #include "models/vae/audio/audio_vae.h"
 
@@ -8,7 +8,6 @@
 #include "kernels/linear/blas.h"
 
 #include <algorithm>
-#include <cmath>
 #include <stdexcept>
 
 namespace h3::audio_vae {

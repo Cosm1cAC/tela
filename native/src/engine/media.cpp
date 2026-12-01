@@ -2,8 +2,8 @@
 #include "engine/media.h"
 
 #include "core/os.h"
+#include "core/parse.h"
 
-#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -93,17 +93,13 @@ std::vector<int> pick_frames(int source_frames, double fps) {
   return picked;
 }
 
-std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height, int* count, const Args& filter) {
-  Args options = filter;
-  options.insert(options.end(), {"-f", "rawvideo", "-pix_fmt", "rgb24"});
-  std::vector<std::uint8_t> rgb = capture(ffmpeg(file, options));
+std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height, int* count) {
+  std::vector<std::uint8_t> rgb = capture(ffmpeg(file, {"-f", "rawvideo", "-pix_fmt", "rgb24"}));
   const std::size_t frame = std::size_t(width) * height * 3;
   if (rgb.empty() || rgb.size() % frame) fail(file.string() + ": ffmpeg gave " + std::to_string(rgb.size()) + " bytes, not whole " + std::to_string(width) + "x" + std::to_string(height) + " frames");
   *count = int(rgb.size() / frame);
   return rgb;
 }
-
-}  // namespace
 
 struct ClipProbe {
   int width = 0, height = 0;
@@ -153,6 +149,8 @@ ClipProbe probe_clip(const fs::path& file) {
   return p;
 }
 
+}  // namespace
+
 Clip read_clip(const fs::path& video) {
   const ClipProbe info = probe_clip(video);
   Clip clip;
@@ -165,7 +163,7 @@ Clip read_clip(const fs::path& video) {
     audio_fut = std::async(std::launch::async, [&] { return read_stereo_pcm(video); });
   }
   int source_frames = 0;
-  std::vector<std::uint8_t> source = read_rgb(video, clip.width, clip.height, &source_frames, {});
+  std::vector<std::uint8_t> source = read_rgb(video, clip.width, clip.height, &source_frames);
   const std::vector<int> picked = pick_frames(source_frames, info.fps);
   bool is_identity = int(picked.size()) == source_frames;
   for (int k = 0; is_identity && k < source_frames; ++k)
@@ -194,7 +192,7 @@ Picture read_picture(const fs::path& image) {
   Picture picture;
   std::tie(picture.width, picture.height) = probe_size(image);
   int count = 0;
-  picture.rgb = read_rgb(image, picture.width, picture.height, &count, {});
+  picture.rgb = read_rgb(image, picture.width, picture.height, &count);
   if (count != 1) fail(image.string() + " is not one picture");
   return picture;
 }
@@ -240,8 +238,7 @@ void write_clip(const h3_outputs& out, const fs::path& mp4) {
 void write_image(const h3_outputs& out, const fs::path& image) {
   if (!out.frames || out.frame_count < 1 || out.width <= 0 || out.height <= 0)
     fail("no image frame to write");
-  std::string ext = image.extension().string();
-  for (char& c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
+  const std::string ext = parse::ascii_lower(image.extension().string());
   Args args = {"ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
                "-s", std::to_string(out.width) + "x" + std::to_string(out.height),
                "-i", "-", "-frames:v", "1"};

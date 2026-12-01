@@ -701,8 +701,6 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
     pw.layout = std::move(packed.layout);
     pw.cond_video = std::move(packed.cond_video);
     if (!window_prompts.empty()) pw.text = win_prompt.states;
-    pw.video_t = win.video_len;
-    pw.audio_t = win.audio_len;
     if (has_ref_audio && win.ref_audio_len > 0) {
       // audio_rows stores stream 0 [0..ref_t) then stream 1 [ref_t..2*ref_t), each row audio_in floats wide.
       pw.cond_audio.reserve(std::size_t(audio_streams) * win.ref_audio_len * audio_in);

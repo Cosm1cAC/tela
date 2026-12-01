@@ -120,7 +120,7 @@ int main() {
     std::printf("load: %.2f s, pinned %.2f GB for %.2f GB of pieces, resident %.2f GB (%zu B), slot %.1f MB, %zu pieces\n",
                 seconds_since(start), host.region->size() / 1e9, total / 1e9, rss / 1e9, rss,
                 host.pieces.slot_bytes / 1e6, host.pieces.copies.size());
-    require(int(host.pieces.copies.size()) == pieces, "53 pieces");
+    require(int(host.pieces.copies.size()) == vision_pieces + layers, "53 pieces");
 
     const Layer shape = layer_at(host.pieces.copies[vision_pieces][0].host);
     require(shape.qkv.rows == 10240 && shape.gate_up.rows == 51200 && shape.down.cols == 25600, "layer view shapes");
@@ -152,7 +152,7 @@ int main() {
         ring.release(vision_pieces + layer);
       }
     }
-    std::printf("bytes: all %d pieces equal the checkpoint\n", pieces);
+    std::printf("bytes: all %d pieces equal the checkpoint\n", vision_pieces + layers);
 
     // Rate: the ring against plain copies of the same pieces into one slot, interleaved, three rounds each.
     const auto plain = [&] {
@@ -168,7 +168,7 @@ int main() {
       const auto t = std::chrono::steady_clock::now();
       {
         Ring ring(host.pieces, slots, device, stream);
-        for (int piece = 0; piece < pieces; ++piece) {
+        for (int piece = 0; piece < vision_pieces + layers; ++piece) {
           ring.acquire(piece);
           ring.release(piece);
         }

@@ -1,4 +1,4 @@
-// Live terminal first-frame preview HUD: 3x24 latent-to-RGB projection, half-block ANSI / Kitty encoder, and telemetry.
+// Live terminal preview HUD: 3x24 latent-to-RGB projection, half-block ANSI / Kitty encoder, and telemetry.
 #pragma once
 
 #include "h3/engine.h"

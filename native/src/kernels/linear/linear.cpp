@@ -12,7 +12,7 @@ namespace {
 #if defined(_MSC_VER)
   __assume(0);
 #else
-  unreachable();
+  __builtin_unreachable();
 #endif
 }
 

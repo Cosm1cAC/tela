@@ -7,8 +7,50 @@
 #include <algorithm>
 #include <optional>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace h3::model {
+namespace {
+
+std::vector<float> fallback_pdd_grid(int n, float flow_shift) {
+  std::vector<float> grid(std::size_t(n) + 1);
+  const float shift = flow_shift > 0.f ? flow_shift : 1.f;
+  for (int k = 0; k <= n; ++k)
+    grid[std::size_t(k)] = shift_sigma(float(n - k) / float(n), 1.f, shift);
+  return grid;
+}
+
+std::pair<const __nv_bfloat16*, const float*> select_video_head(const Weights& w, const Request& request,
+                                                                int step, cudaStream_t stream) {
+  if (w.pdd_steps <= 1) return {w.video_head, w.video_head_bias};
+  const float cur_sigma = request.sigmas[step];
+  const float next_sigma = request.sigmas[std::min(step + 1, int(request.sigmas.size()) - 1)];
+  std::vector<float> fallback;
+  std::span<const float> grid = w.pdd_sigmas;
+  if (int(grid.size()) < w.pdd_steps + 1) {
+    fallback = fallback_pdd_grid(w.pdd_steps, request.shift_video);
+    grid = fallback;
+  }
+  const PddSpan span = pdd_span(grid, w.pdd_steps, cur_sigma, next_sigma);
+  const std::size_t one_w = std::size_t(video_in) * hidden;
+  const std::size_t one_b = std::size_t(video_in);
+  if (span.stop == span.start + 1) {
+    return {w.video_head + std::size_t(span.start) * one_w,
+            w.video_head_bias + std::size_t(span.start) * one_b};
+  }
+  std::vector<float> blended_w(one_w), blended_b(one_b);
+  blend_pdd_head(w.video_head_raw_w, one_w, grid, span.start, span.stop, blended_w.data());
+  blend_pdd_head(w.video_head_raw_b, one_b, grid, span.start, span.stop, blended_b.data());
+  std::vector<__nv_bfloat16> dyn_w(one_w);
+  for (std::size_t i = 0; i < one_w; ++i) dyn_w[i] = __float2bfloat16_rn(blended_w[i]);
+  CUDA_CHECK(cudaMemcpyAsync(w.video_head_dyn, dyn_w.data(), one_w * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(w.video_head_dyn_bias, blended_b.data(), one_b * sizeof(float), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  return {w.video_head_dyn, w.video_head_dyn_bias};
+}
+
+}  // namespace
 
 void evaluate(Model& model, const Request& request, int step, const plan::Settings& attention, const float* x_in,
               float* denoised, cudaStream_t stream) {
@@ -21,6 +63,8 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
   const Buffers& b = model.buffers;
   const layout::Layout& layout = request.layout;
   const float sigma = request.sigmas[step];
+  if (!w.has_audio && (request.audio_t > 0 || !request.cond_audio.empty()))
+    throw std::runtime_error("evaluate: image-only checkpoint has no audio stream (pass --frames 1 --audio none)");
   const Modulation mod = assign_modulation(request, sigma);
   const float* x_audio = x_in + b.latents.video_floats;
 
@@ -51,11 +95,15 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
         break;
       case layout::Kind::cond_audio:
       case layout::Kind::ref_audio:
+        if (!w.audio_patch)
+          throw std::runtime_error("evaluate: image-only checkpoint has no audio stream (pass --frames 1 --audio none)");
         embed::project(b.cond_audio + std::size_t(cond_audio) * audio_in, n, audio_in, w.audio_patch,
                        w.audio_patch_bias, to, stream);
         cond_audio += n;
         break;
       case layout::Kind::audio:
+        if (!w.audio_patch)
+          throw std::runtime_error("evaluate: image-only checkpoint has no audio stream (pass --frames 1 --audio none)");
         embed::project(b.audio_rows, n, audio_in, w.audio_patch, w.audio_patch_bias, to, stream);
         break;
       case layout::Kind::video:
@@ -108,8 +156,9 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
   norm::project_adaln(curve, int(mod.timesteps.size()), w.head_adaln, w.head_adaln_bias,
                       2 * hidden, b.head_adaln, stream);
   const float* shift = b.head_adaln + std::size_t(mod.video_t) * 2 * hidden;
+  const auto [vh_ptr, vb_ptr] = select_video_head(w, request, step, stream);
   embed::run_head(b.h + std::size_t(layout.engine_row[video->begin]) * hidden, video->end - video->begin,
-                  w.head_norm, eps, shift, shift + hidden, w.video_head, w.video_head_bias, video_in, b.head_rows, stream);
+                  w.head_norm, eps, shift, shift + hidden, vh_ptr, vb_ptr, video_in, b.head_rows, stream);
   embed::denoise(b.head_rows, request.video_t, request.video_h, request.video_w, x_in, sigma, denoised, stream);
   if (request.audio_t > 0) {
     const bool audio_forced =

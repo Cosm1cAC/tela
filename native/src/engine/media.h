@@ -1,5 +1,5 @@
-// Media files in and out through ffmpeg subprocesses: the CLI reads mp4, png and wav into the engine's raw inputs and
-// writes the render's frames and sound to an mp4. No ffmpeg library is linked; ffmpeg and ffprobe must be on PATH.
+// Media files in and out through ffmpeg/ffprobe subprocesses on PATH: reads mp4/png/wav into raw inputs and writes
+// rendered frames and sound to mp4 or png/jpg/webp.
 #pragma once
 
 #include "h3/engine.h"

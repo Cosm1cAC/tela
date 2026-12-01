@@ -11,8 +11,8 @@
 
 namespace h3::conv {
 
-// The implementation of this family's kernels, chosen by gpu::pick from a hardware fact.
-enum class Path : std::uint8_t { base, fast };  // fast: 4x-strided magnitude estimation for int8_rot
+// Execution path for Conv3D kernels (`fast`: FP16-accum MMA and 4x-strided amax sampling on large frames).
+enum class Path : std::uint8_t { base, fast };
 
 // The operands' format. Accumulation is FP32 (fp16) or INT32 (int8); the output is FP16 in both.
 enum class Format : std::uint8_t {

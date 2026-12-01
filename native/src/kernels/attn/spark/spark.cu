@@ -54,7 +54,7 @@ Dims validate(const Source& src, const SparkArgs& a) {
   return dims;
 }
 
-int pick_spark_head_group(int heads, int) {
+int pick_spark_head_group(int heads) {
   if (const char* env = std::getenv("H3_SPARK_GROUP"); env && *env) {
     const int g = std::atoi(env);
     if (g > 0) return std::min(heads, g);
@@ -65,6 +65,15 @@ int pick_spark_head_group(int heads, int) {
 }  // namespace
 
 namespace spark {
+
+Dims make_dims(int rows, int queries, int heads, int video_tokens, float topk) {
+  Dims dims = dims_of(rows, heads);
+  dims.queries = queries;
+  dims.video_tokens = video_tokens;
+  dims.sink_first = video_tokens / tile;
+  dims.topk = count_topk(topk, dims.sink_first);
+  return dims;
+}
 
 Buffers carve(void* workspace, const Dims& dims) {
   const std::size_t rows = dims.rows, heads = dims.heads, tiles = dims.tiles, padded = dims.padded, words = dims.words;
@@ -80,7 +89,6 @@ Buffers carve(void* workspace, const Dims& dims) {
   b.q_scale = reinterpret_cast<float*>(take(rows * heads * 4));
   b.k = reinterpret_cast<std::int8_t*>(take(heads * rows_p * head_dim));
   b.k_scale = reinterpret_cast<float2*>(take(heads * rows_p * 8));
-  b.v_t = reinterpret_cast<std::int8_t*>(take(heads * head_dim * rows_p));
   b.v_scale = reinterpret_cast<float*>(take(heads * head_dim * 4));
   b.pool_mean = reinterpret_cast<float*>(take(heads * padded * head_dim * 4));
   b.k_mean = reinterpret_cast<float*>(take(heads * head_dim * 4));
@@ -96,6 +104,7 @@ Buffers carve(void* workspace, const Dims& dims) {
   b.keys = reinterpret_cast<std::uint16_t*>(take(heads * tiles * tiles * 2));
   b.key_count = reinterpret_cast<std::int32_t*>(take(heads * tiles * 4));
   b.unrouted = reinterpret_cast<std::uint32_t*>(take(heads * tiles * words * 4));
+  b.v_t = reinterpret_cast<std::int8_t*>(take(heads * head_dim * rows_p));
   b.bytes = used;
   return b;
 }
@@ -107,7 +116,7 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
   const bool is_fp8_v = (path == Path::mma_fp8) && ptx::device_has_fp8();
   if (src.input == Input::qkv) {
     CUDA_CHECK(cudaMemsetAsync(b.v_scale, 0, std::size_t(dims.heads) * head_dim * sizeof(float), stream));
-    const int group = pick_spark_head_group(dims.heads, dims.tiles);
+    const int group = pick_spark_head_group(dims.heads);
     for (int h0 = 0; h0 < dims.heads; h0 += group) {
       const int g_heads = std::min(group, dims.heads - h0);
       quantize_qkv_fast(src, dims, a.query_permutation, order, b, h0, g_heads, stream);

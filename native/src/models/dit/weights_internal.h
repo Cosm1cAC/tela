@@ -63,6 +63,7 @@ std::string_view detect_root(const Safetensors& file);
 std::string_view detect_overlay_root(const Safetensors& file);
 std::string strip_diffusion_prefix(std::string_view key);
 ResolvedTensor resolve_tensor(const Load& l, std::string_view rel_name, bool count_hit = true);
+bool has_tensor(const Load& l, std::string_view rel_name);
 
 const TensorView& expect(const Safetensors& file, const std::filesystem::path& path, const std::string& name,
                          Dtype dtype, const std::vector<std::int64_t>& shape);

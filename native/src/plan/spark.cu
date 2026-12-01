@@ -44,7 +44,8 @@ SparkOrder spark_order(const layout::Layout& layout) {
 int spark_sparse_rows(const layout::Layout& layout) { return sparse_rows(layout); }
 
 std::size_t spark_state_bytes(const layout::Layout& layout, int heads) {
-  return round_up(std::size_t(heads) * layout.rows * 4, 256) + round_up(samples(layout).size() * 4, 256);
+  return round_up(std::size_t(heads) * layout.rows * 4, 256) + round_up(samples(layout).size() * 4, 256) +
+         round_up(std::size_t(layout.rows) * 4, 256);
 }
 
 // Only the two permutations live from plan::make into attend(); reblock's own temporary workspace borrows
@@ -60,9 +61,29 @@ void begin_spark(const layout::Layout& layout, int heads, void* state, cudaStrea
   for (int h = 0; h < heads; ++h)
     for (int r = 0; r < layout.rows; ++r) table[std::size_t(h) * layout.rows + r] = layout.engine_row[order.rows[r]];
   const std::vector<std::int32_t> q_samples = samples(layout);
+  std::vector<std::int32_t> sample_slot(std::size_t(layout.rows), -1);
+  for (int i = 0; i < int(q_samples.size()); ++i) {
+    const int e = layout.engine_row[order.rows[q_samples[i]]];
+    if (e >= 0 && e < layout.rows) sample_slot[e] = i;
+  }
   auto* at = static_cast<char*>(state);
+  const std::size_t t_bytes = round_up(table.size() * 4, 256);
+  const std::size_t s_bytes = round_up(q_samples.size() * 4, 256);
   CUDA_CHECK(cudaMemcpyAsync(at, table.data(), table.size() * 4, cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(at + round_up(table.size() * 4, 256), q_samples.data(), q_samples.size() * 4, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(at + t_bytes, q_samples.data(), q_samples.size() * 4, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(at + t_bytes + s_bytes, sample_slot.data(), sample_slot.size() * 4, cudaMemcpyHostToDevice, stream));
+}
+
+SparkTables spark_tables(const layout::Layout& layout, int heads, const void* spark_state) {
+  const auto* base = static_cast<const char*>(spark_state);
+  const std::size_t t_bytes = round_up(std::size_t(heads) * layout.rows * 4, 256);
+  const int sparse = sparse_rows(layout);
+  const std::size_t s_bytes = round_up(std::size_t(sparse / attn::tile) * 4, 256);
+  return {reinterpret_cast<const std::int32_t*>(base),
+          reinterpret_cast<const std::int32_t*>(base + t_bytes),
+          reinterpret_cast<const std::int32_t*>(base + t_bytes + s_bytes),
+          sparse,
+          sparse / attn::tile};
 }
 
 // `state` here is Spark's part of the seam's state (after the dense tables). The planner reads the raw qkv rows
@@ -89,19 +110,19 @@ attn::Plan make_spark(const Settings& settings, const Position& at, const attn::
   auto* key_permutation = reinterpret_cast<std::int32_t*>(static_cast<char*>(scratch) + perm_stride);
   const attn::Domain domain{.rows = order, .samples = q_samples, .video_tokens = sparse, .heads = heads};
   attn::Source src = attn::source(args, rows.active_rows);
-  if (rows.reuse == attn::Reuse::load) src.input = attn::Input::normed;
-  // Cross-step reblock reuse: even Spark steps compute reblock() and async-D2H cache key_permutation behind
-  // attend(); odd Spark steps restore the cached permutation via H2D, cutting reblock cost in half (4x -> 2x).
+  if (rows.reuse == attn::Reuse::load) src.reuse_tail = true;
+  // Cross-step reblock reuse: any computed Spark step whose previous step was cached restores key_permutation via H2D
+  // (leaving cached_step unchanged so the following step recomputes & stores); survives step-cache (tea/taylor) skips.
   if (reblock_cache) reblock_cache->wait_d2h(stream);
   const int warmup = warmup_steps(settings, at.steps);
   const int spark_idx = at.step - warmup;
-  const bool want_reuse = reblock_cache && at.steps >= warmup + 2 && spark_idx > 0 && ((spark_idx & 1) == 1) &&
+  const bool want_reuse = reblock_cache && at.steps >= warmup + 2 && spark_idx > 0 &&
                           reblock_cache->can_reuse(at.block, at.step, sparse, heads);
   if (want_reuse) {
     reblock_cache->load_async(at.block, at.step, key_permutation, stream);
   } else {
     attn::reblock(src, domain, nullptr, args.workspace, key_permutation, key_permutation, stream);
-    if (reblock_cache && at.steps >= warmup + 2 && spark_idx >= 0 && ((spark_idx & 1) == 0))
+    if (reblock_cache && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
       reblock_cache->store_async(at.block, at.step, key_permutation, stream);
   }
   if (rows.reuse == attn::Reuse::load)

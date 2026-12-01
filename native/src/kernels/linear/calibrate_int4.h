@@ -43,7 +43,7 @@ int calibration_rank_for_block(int block_idx, int total_blocks);
 // act_scales hash, and active calibration contract.
 std::string compute_cache_key(const CacheKeyInputs& in);
 
-// Resolves $H3_CACHE/w4a4/<key>.safetensors (default ~/.cache/h3/w4a4/<key>.safetensors).
+// Resolves $TELA_CACHE/$H3_CACHE/w4a4/<key>.safetensors (default ~/.cache/h3/w4a4/<key>.safetensors).
 std::filesystem::path default_cache_path(std::string_view key);
 
 // Discovers native/assets/h3-act-scales.safetensors from preferred path or standard fallbacks.
@@ -82,8 +82,8 @@ class Calibrator {
   float* d_dn_f32_ = nullptr;   // [r, max_k]
   float* d_wrms_ = nullptr;     // [max_k]
   float* d_hweight_ = nullptr;  // [max_k] diagonal Hessian weight d^gamma
-  float* d_rnorm_ = nullptr;    // [2*max_rank] rank-1 balancing norms
-  __half* d_wscale_nk_ = nullptr;      // [max_n, max_k/64]
+  float* d_rnorm_ = nullptr;    // [rank_] rank-1 balancing norms
+  __half* d_wscale_nk_ = nullptr;      // [max_n, max_k/group]
   __nv_bfloat16* d_dn_raw_ = nullptr;  // [r, max_k]
   void* d_blas_ws_ = nullptr;
   std::size_t blas_ws_bytes_ = 0;

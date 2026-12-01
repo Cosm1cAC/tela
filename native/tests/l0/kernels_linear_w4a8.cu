@@ -571,6 +571,55 @@ int main(int argc, char** argv) {
   check_epilogues_and_norm(rng, 145, 512, 512, 64, 128);
   check_epilogues_and_norm(rng, 73, 256, 320, 32, 64);
 
+  // Fused w4a8::multiply_swiglu_quantize (g=256, r=32) vs separate multiply_swiglu + quantize
+  for (int r_fc1 : {32, 0}) {
+    const int m = 277, k_fc1 = 512, n_half = 512, n_fc1 = 2 * n_half, n_fc2 = 256, r = 32, grp = 256;
+    const HostWeight h_fc1 = make_synthetic_weight(rng, n_fc1, k_fc1, r_fc1, grp, false);
+    const HostWeight h_fc2 = make_synthetic_weight(rng, n_fc2, n_half, r, grp, false);
+    DeviceWeight d_fc1(h_fc1), d_fc2(h_fc2);
+    std::vector<__nv_bfloat16> hx(std::size_t(m) * k_fc1);
+    for (auto& v : hx) v = __float2bfloat16_rn(float(gaussian(rng) * 0.4));
+    Buffer<__nv_bfloat16> dx(hx.size());
+    CUDA_CHECK(cudaMemcpy(dx.pointer, hx.data(), hx.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    Buffer<std::uint8_t> c1_mem(linear::w4a8::coded_bytes(linear::Input::plain, m, k_fc1, r_fc1, grp));
+    const linear::Coded c1 = linear::quantize(linear::Format::int4, linear::Path::w4a8, linear::Input::plain,
+                                              dx.pointer, m, k_fc1, c1_mem.pointer, 0, &d_fc1.w);
+
+    Buffer<__nv_bfloat16> mid(std::size_t(m) * n_half);
+    Buffer<std::uint8_t> c_ref_mem(linear::w4a8::coded_bytes(linear::Input::plain, m, n_half, r, grp));
+    Buffer<__nv_bfloat16> y_ref(std::size_t(m) * n_fc2);
+    linear::multiply_swiglu(linear::Format::int4, linear::Path::w4a8, c1, d_fc1.w, mid.pointer, 0);
+    const linear::Coded c_ref = linear::quantize(linear::Format::int4, linear::Path::w4a8, linear::Input::plain,
+                                                 mid.pointer, m, n_half, c_ref_mem.pointer, 0, &d_fc2.w);
+    linear::multiply(linear::Format::int4, linear::Path::w4a8, c_ref, d_fc2.w, y_ref.pointer, 0);
+
+    Buffer<std::uint8_t> c_fus_mem(linear::w4a8::coded_bytes(linear::Input::plain, m, n_half, r, grp));
+    Buffer<float> scratch_f32(std::size_t(m) * (n_half / grp) * r);
+    Buffer<__nv_bfloat16> y_fus(std::size_t(m) * n_fc2);
+    const linear::Coded c_fus = linear::w4a8::multiply_swiglu_quantize(
+        c1, d_fc1.w, d_fc2.w, c_fus_mem.pointer, scratch_f32.pointer, 0);
+    linear::multiply(linear::Format::int4, linear::Path::w4a8, c_fus, d_fc2.w, y_fus.pointer, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<std::int8_t> q_ref(std::size_t(m) * n_half), q_fus(std::size_t(m) * n_half);
+    CUDA_CHECK(cudaMemcpy(q_ref.data(), c_ref.codes, q_ref.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(q_fus.data(), c_fus.codes, q_fus.size(), cudaMemcpyDeviceToHost));
+    int q_diffs = 0;
+    for (std::size_t i = 0; i < q_ref.size(); ++i) if (q_ref[i] != q_fus[i]) ++q_diffs;
+
+    std::vector<__nv_bfloat16> hr(std::size_t(m) * n_fc2), hf(std::size_t(m) * n_fc2);
+    CUDA_CHECK(cudaMemcpy(hr.data(), y_ref.pointer, hr.size() * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hf.data(), y_fus.pointer, hf.size() * 2, cudaMemcpyDeviceToHost));
+    double e2 = 0.0, r2 = 0.0;
+    for (std::size_t i = 0; i < hr.size(); ++i) {
+      const double a = __bfloat162float(hr[i]), b = __bfloat162float(hf[i]);
+      e2 += (a - b) * (a - b); r2 += a * a;
+    }
+    const double y_rel = std::sqrt(e2 / std::max(r2, 1e-24));
+    std::printf("  [PASS] multiply_swiglu_quantize g=256 r_fc1=%d -> q_diffs=%d y_rel=%.3e\n", r_fc1, q_diffs, y_rel);
+    require(q_diffs == 0 && y_rel < 1e-3, "w4a8 multiply_swiglu_quantize mismatch");
+  }
+
   // Accuracy vs unquantized FP32 reference: W4A8 must beat W4A4 dramatically
   check_w4a8_vs_w4a4_accuracy_gain(rng);
 

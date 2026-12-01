@@ -221,11 +221,10 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
   }
 }
 
-template <bool IsFp8, bool FusedQuantH64>
+template <bool IsFp8>
 __global__ void __launch_bounds__(256, 2)
-attend_dec_quant_kernel(DecAttnBufs bufs, int S, int t_win, __nv_bfloat16* __restrict__ out,
-                        std::uint8_t* __restrict__ q_out, __half* __restrict__ s_out, int s_out_stride,
-                        TileShareGather gather) {
+attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_out, __half* __restrict__ s_out,
+                        int s_out_stride, TileShareGather gather) {
   constexpr int kStages = 3;
   constexpr int kTileBytes = k_attn_tile * k_dec_head_dim;  // 4096 B
   __shared__ __align__(128) std::uint8_t kv_smem[kStages * 2 * kTileBytes];  // 24,576 B
@@ -288,23 +287,8 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, int t_win, __nv_bfloat16* __res
     ptx::cp_commit();
   };
 
-  const int n_tiles = bufs.num_tiles;
-  int k_start = 0, k_end = n_tiles;
-  bool add_suffix = false;
-  if (t_win > 0 && n_tiles > 4) {
-    const int q_t0 = (q_block * 128) >> 8;
-    const int q_t1 = min(S - 1, q_block * 128 + 127) >> 8;
-    const bool is_suffix_q = (q_block * 128 + 127 >= (n_tiles - 1) * k_attn_tile);
-    if (!is_suffix_q) {
-      k_start = max(0, (q_t0 - t_win) * 4);
-      k_end = min(n_tiles, (q_t1 + t_win + 1) * 4);
-      add_suffix = (k_end < n_tiles);
-    }
-  }
-  const int active_tiles = (k_end - k_start) + (add_suffix ? 1 : 0);
-  auto tile_at = [&](int idx) -> int {
-    return (add_suffix && idx == active_tiles - 1) ? (n_tiles - 1) : (k_start + idx);
-  };
+  const int n_tiles = bufs.num_tiles, active_tiles = n_tiles;
+  auto tile_at = [](int idx) -> int { return idx; };
 
   if (active_tiles > 0) load_stage(tile_at(0), 0);
   if (active_tiles > 1) load_stage(tile_at(1), 1);
@@ -503,7 +487,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, int t_win, __nv_bfloat16* __res
   const float inv_l0 = l[0] > 0.f ? (out_scale / l[0]) : 0.f;
   const float inv_l1 = l[1] > 0.f ? (out_scale / l[1]) : 0.f;
 
-  if constexpr (FusedQuantH64) {
+  {
     // Fused H_64 + INT4 quantization directly from warp output fragments into q_out [M, 1024] + s_out [32, s_stride],
     // reusing kv_smem (24.6 KB -> 64x68 floats = 17.4 KB) in two warp-local 8-row halves (zero BF16 HBM roundtrip).
     __syncthreads();
@@ -557,33 +541,6 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, int t_win, __nv_bfloat16* __res
       }
       __syncwarp();
     }
-  } else {
-    if (r0_seg < S) {
-      __nv_bfloat16* dst0 = out + std::size_t(b * S + r0_seg) * k_dec_dim + std::size_t(h) * k_dec_head_dim;
-#pragma unroll
-      for (int nt = 0; nt < 8; ++nt) {
-        float2 fv;
-        if constexpr (IsFp8)
-          fv = __half22float2(*reinterpret_cast<const __half2*>(&o_h[nt][0]));
-        else
-          fv = {o_f[nt][0], o_f[nt][1]};
-        *reinterpret_cast<__nv_bfloat162*>(dst0 + nt * 8 + col_pair) =
-            __floats2bfloat162_rn(fv.x * inv_l0, fv.y * inv_l0);
-      }
-    }
-    if (r1_seg < S) {
-      __nv_bfloat16* dst1 = out + std::size_t(b * S + r1_seg) * k_dec_dim + std::size_t(h) * k_dec_head_dim;
-#pragma unroll
-      for (int nt = 0; nt < 8; ++nt) {
-        float2 fv;
-        if constexpr (IsFp8)
-          fv = __half22float2(*reinterpret_cast<const __half2*>(&o_h[nt][1]));
-        else
-          fv = {o_f[nt][2], o_f[nt][3]};
-        *reinterpret_cast<__nv_bfloat162*>(dst1 + nt * 8 + col_pair) =
-            __floats2bfloat162_rn(fv.x * inv_l1, fv.y * inv_l1);
-      }
-    }
   }
 }
 
@@ -599,28 +556,21 @@ std::size_t dec_attn_workspace_bytes(int B, int S) {
 }
 
 void launch_dec_attend_quant(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
-                             __nv_bfloat16* out, cudaStream_t stream, int t_win,
-                             std::uint8_t* q_out, __half* s_out, int s_out_stride, TileShareGather gather) {
+                             std::uint8_t* q_out, __half* s_out, int s_out_stride, cudaStream_t stream,
+                             TileShareGather gather) {
   const DecAttnBufs bufs = carve_dec_attn(workspace, B, S);
   const int s_q_max = (gather.owned_counts != nullptr) ? (gather.T * gather.max_owned + k_dec_suffix_tokens) : S;
   const dim3 pgrid(unsigned(bufs.num_tiles), unsigned(B * k_dec_heads));
   const dim3 agrid(unsigned(div_up(s_q_max, 128)), unsigned(B * k_dec_heads));
-  const bool fused_q = (q_out != nullptr && s_out != nullptr);
   if (ptx::device_has_fp8()) {
     prepare_qkv_dec_quant_kernel<true><<<pgrid, 256, 0, stream>>>(qkv, rope, S, bufs, gather);
     CUDA_CHECK(cudaGetLastError());
-    if (fused_q)
-      attend_dec_quant_kernel<true, true><<<agrid, 256, 0, stream>>>(bufs, S, t_win, out, q_out, s_out, s_out_stride, gather);
-    else
-      attend_dec_quant_kernel<true, false><<<agrid, 256, 0, stream>>>(bufs, S, t_win, out, nullptr, nullptr, 0, gather);
+    attend_dec_quant_kernel<true><<<agrid, 256, 0, stream>>>(bufs, S, q_out, s_out, s_out_stride, gather);
     CUDA_CHECK(cudaGetLastError());
   } else {
     prepare_qkv_dec_quant_kernel<false><<<pgrid, 256, 0, stream>>>(qkv, rope, S, bufs, gather);
     CUDA_CHECK(cudaGetLastError());
-    if (fused_q)
-      attend_dec_quant_kernel<false, true><<<agrid, 256, 0, stream>>>(bufs, S, t_win, out, q_out, s_out, s_out_stride, gather);
-    else
-      attend_dec_quant_kernel<false, false><<<agrid, 256, 0, stream>>>(bufs, S, t_win, out, nullptr, nullptr, 0, gather);
+    attend_dec_quant_kernel<false><<<agrid, 256, 0, stream>>>(bufs, S, q_out, s_out, s_out_stride, gather);
     CUDA_CHECK(cudaGetLastError());
   }
 }

@@ -3,7 +3,6 @@
 // once on the clips (reading it), each clip a causal segment.
 #pragma once
 
-#include "kernels/linear/linear.h"
 #include "models/text/weights.h"
 
 #include <cuda_bf16.h>
@@ -41,7 +40,7 @@ struct Scratch {
   __nv_bfloat16 *normed, *qkv, *attn, *out, *gate_up;  // [rows, 5120] · [rows, 10240] · [rows, 8192] · [rows, 5120] · [mlp_chunk, 25600]
   void* coded;                                        // linear::coded_bytes(int8, max(rows x 8192, mlp_chunk x 25600))
   __nv_bfloat16* prefix_kv;                           // [layers, 2, 8, cached_rows, 128]
-  std::int8_t* w_unpack = nullptr;                    // [2 * ffn * hidden] scratch for NF4 -> INT8 unpack (null for INT8)
+  std::int8_t* w_unpack = nullptr;                    // [2 * ffn * hidden] scratch for W4G32 -> INT8 unpack (null for INT8)
   const AttnCapture* capture = nullptr;               // optional PCRG attention saliency tap
 };
 

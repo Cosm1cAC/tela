@@ -7,6 +7,7 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "kernels/attn/attn.h"
+#include "kernels/attn/chunked.h"
 #include "kernels/embed/embed.h"
 #include "plan/cache.h"
 
@@ -189,8 +190,14 @@ struct CfgSwapGuard {
     std::swap(b.plan_state, cfg.plan_state);
     std::swap(model.plan, cfg.plan);
   }
-  CfgSwapGuard(Model& m, CfgState& c) : model(m), cfg(c) { swap_all(); }
-  ~CfgSwapGuard() { swap_all(); }
+  CfgSwapGuard(Model& m, CfgState& c) : model(m), cfg(c) {
+    swap_all();
+    model.buffers.qkv_cfg_branch = 1;
+  }
+  ~CfgSwapGuard() {
+    model.buffers.qkv_cfg_branch = 0;
+    swap_all();
+  }
 };
 
 void carve_cfg_arena(Bump& b, CfgState& cfg, std::size_t floats, int text_u, int u_rows, int steps,
@@ -443,21 +450,43 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
   b.timesteps = timesteps, b.range_count = range_count, b.swiglu_chunk = swiglu_chunk;
   b.latents.video_floats = video_floats, b.latents.floats = floats;
 
-  // One combined attention scratch holds [prefix | tail]: prefix serves h1 + codes_qkv during attention_in,
-  // reblock scratch during plan::make, dense operands during dense attend(), and Spark's workspace during routed attend();
-  // tail holds qkv disjoint from prefix throughout attention_in and attend().
-  const std::size_t qkv_bytes = std::size_t(rows) * 3 * inner * sizeof(__nv_bfloat16);
-  const std::size_t h1_bytes = round_up(std::size_t(rows) * hidden * sizeof(__nv_bfloat16), 256);
+  bool can_chunk_qkv = linear::is_quantized(format);
+  for (const Block& blk : model.weights.blocks) {
+    if (!blk.branch[0].empty()) can_chunk_qkv = false;
+  }
+  const int qkv_chunk = can_chunk_qkv ? plan::resolve_qkv_chunk(attention, rows, model.profile.facts.l2) : 0;
+  b.qkv_chunk = qkv_chunk;
+  b.qkv_cfg_branch = 0;
+  b.qkv_stats_valid.fill(false);
+
+  // One combined attention scratch holds [prefix | tail].
+  // Unchunked: prefix holds h1 + codes_qkv (before attend) and dense/Spark operands (during attend); tail holds full qkv.
+  // Chunked:   prefix holds dense/Spark operands (kept live across chunks!); tail holds tiny chunked [h1 | codes_qkv | qkv].
+  const int qkv_rows = qkv_chunk > 0 ? std::max(qkv_chunk, text) : rows;
+  const std::size_t qkv_bytes = std::size_t(qkv_rows) * 3 * inner * sizeof(__nv_bfloat16);
+  const std::size_t h1_bytes = round_up(std::size_t(qkv_rows) * hidden * sizeof(__nv_bfloat16), 256);
   const std::size_t codes_qkv_bytes =
-      round_up(std::max({linear::coded_bytes(format, plain, rows, hidden, precision.linear),
+      round_up(std::max({linear::coded_bytes(format, plain, qkv_rows, hidden, precision.linear),
                          linear::coded_bytes(bf16, plain, text, hidden),
                          linear::coded_bytes(bf16, plain, text, text_dim)}),
                256);
-  std::size_t attn_prefix = std::max(attn::workspace_bytes(precision.dense, rows, heads), h1_bytes + codes_qkv_bytes);
-  if (attention.variant == plan::Variant::spark)
-    attn_prefix = std::max(attn_prefix, attn::workspace_bytes(precision.sparse, rows, heads));
-  attn_prefix = round_up(attn_prefix, 256);
-  b.attn_workspace_bytes = attn_prefix + qkv_bytes;
+  std::size_t attn_prefix = 0;
+  if (qkv_chunk > 0) {
+    attn_prefix = attn::chunked::dense_workspace_bytes(precision.dense, rows, heads);
+    if (attention.variant == plan::Variant::spark) {
+      const int sparse_n = req_cfg ? std::max(plan::spark_sparse_rows(layout), plan::spark_sparse_rows(request.layout_uncond))
+                                   : plan::spark_sparse_rows(layout);
+      attn_prefix = std::max(attn_prefix, attn::chunked::spark_workspace_bytes(rows, sparse_n, heads));
+    }
+    attn_prefix = round_up(attn_prefix, 256);
+    b.attn_workspace_bytes = attn_prefix + h1_bytes + codes_qkv_bytes + qkv_bytes;
+  } else {
+    attn_prefix = std::max(attn::workspace_bytes(precision.dense, rows, heads), h1_bytes + codes_qkv_bytes);
+    if (attention.variant == plan::Variant::spark)
+      attn_prefix = std::max(attn_prefix, attn::workspace_bytes(precision.sparse, rows, heads));
+    attn_prefix = round_up(attn_prefix, 256);
+    b.attn_workspace_bytes = attn_prefix + qkv_bytes;
+  }
   const bool has_mask = !request.mask_audio.empty() || !request.mask_video.empty();
 
   Slots slots;
@@ -483,6 +512,10 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
   slots.add(b.text_range, 1, setup, head);
   slots.add(b.zeros, hidden, setup, head);
   slots.add(b.ones, hidden, setup, head);
+  if (qkv_chunk > 0) {
+    slots.add(b.qkv_stats, std::size_t(block_count * 2) * attn::chunked::stats_floats_per_slot(heads), setup, head);
+    slots.add(b.qkv_v_peak_next, std::size_t(heads) * attn::head_dim, attention_in, attend);
+  }
 
   model.plan.step_cache = {};
   if (attention.step_cache == plan::StepCache::tea || attention.step_cache == plan::StepCache::taylor) {
@@ -600,9 +633,15 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
                     double(model.arena.capacity()) / (1024.0 * 1024.0), double(model.heap.mapped()) / (1024.0 * 1024.0)));
   }
   auto* ws = static_cast<std::byte*>(b.attn_workspace);
-  b.h1 = reinterpret_cast<__nv_bfloat16*>(ws);
-  b.codes_qkv = ws + h1_bytes;
-  b.qkv = reinterpret_cast<__nv_bfloat16*>(ws + attn_prefix);
+  if (qkv_chunk > 0) {
+    b.h1 = reinterpret_cast<__nv_bfloat16*>(ws + attn_prefix);
+    b.codes_qkv = ws + attn_prefix + h1_bytes;
+    b.qkv = reinterpret_cast<__nv_bfloat16*>(ws + attn_prefix + h1_bytes + codes_qkv_bytes);
+  } else {
+    b.h1 = reinterpret_cast<__nv_bfloat16*>(ws);
+    b.codes_qkv = ws + h1_bytes;
+    b.qkv = reinterpret_cast<__nv_bfloat16*>(ws + attn_prefix);
+  }
   if (!has_mask) b.latents.mask = nullptr;
 }
 
@@ -641,6 +680,8 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
   }
 
   Buffers& b = model.buffers;
+  b.qkv_stats_valid.fill(false);
+  b.qkv_cfg_branch = 0;
   const std::size_t video_floats = b.latents.video_floats, floats = b.latents.floats;
   upload_request_inputs(model, request, step_kind, steps, stream);
   detail::init_render_tables(model, request, attention, stream);

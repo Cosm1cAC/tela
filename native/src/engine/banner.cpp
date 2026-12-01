@@ -1,6 +1,7 @@
 #include "engine/banner.h"
 
 #include "core/os.h"
+#include "h3/engine.h"
 
 #include <array>
 #include <format>
@@ -94,10 +95,10 @@ std::string banner(const Banner& b) {
 
   std::string text;
   if (b.is_colour) {
-    text += std::format("{}{}sfumato \xc2\xb7 tela v0.1{}  {}ready in {:.1f} s{}\n",
-                        gutter(0), palette::bone_bold, palette::reset, palette::smoke400, b.ready_s, palette::reset);
+    text += std::format("{}{}sfumato \xc2\xb7 tela v{}{}  {}ready in {:.1f} s{}\n",
+                        gutter(0), palette::bone_bold, H3_VERSION, palette::reset, palette::smoke400, b.ready_s, palette::reset);
   } else {
-    text += std::format("{}sfumato - tela v0.1  ready in {:.1f} s\n", gutter(0), b.ready_s);
+    text += std::format("{}sfumato - tela v{}  ready in {:.1f} s\n", gutter(0), H3_VERSION, b.ready_s);
   }
 
   for (std::size_t i = 0; i < fields.size(); ++i) {

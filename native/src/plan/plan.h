@@ -38,8 +38,12 @@ struct Settings {
   bool reuse_explicit = false;  // true when user set --reuse on / --reuse-blocks N explicitly (stacks with tea/taylor)
   float tea_threshold = 0.22f;  // step-cache=tea: skip eligible late step when previous x0_hat rel L1 <= threshold
   float taylor_alpha = -0.15f;  // step-cache=taylor: damped x0 forecast (1 + alpha)*x_{k-1} - alpha*x_{k-2}
+  int qkv_chunk = -1;           // -1 = auto (4096 when rows > 32768, else off), 0 = off, >0 = explicit rows
   bool operator==(const Settings&) const = default;
 };
+
+// Resolves settings.qkv_chunk against sequence length and GPU L2 cache size; returns 0 when unchunked.
+int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t l2_bytes);
 
 // Where one call is in the render.
 struct Position {
@@ -112,7 +116,7 @@ void finish(const Settings& settings, const Position& at, const attn::Plan& plan
             __nv_bfloat16* out, cudaStream_t stream);
 
 // Applies one option of this seam ("spark" on/off, "spark-topk", "spark-tau", "spark-warmup", "spark-min-rows",
-// "step-cache", "step-cache-thresh", "step-cache-alpha", "reuse" on/off, "reuse-blocks", "reuse-anchor",
+// "step-cache", "step-cache-thresh", "step-cache-alpha", "qkv-chunk", "reuse" on/off, "reuse-blocks", "reuse-anchor",
 // "reuse-schedule"); false when the key is not ours; a bad value throws naming the key.
 bool set(Settings& settings, std::string_view key, std::string_view value);
 // How many of a render's first steps run dense under Spark: ceil(steps * warmup), the workflow's rule.
@@ -136,5 +140,14 @@ SparkOrder spark_order(const layout::Layout& layout);
 std::size_t spark_state_bytes(const layout::Layout& layout, int heads);
 std::size_t spark_scratch_bytes(const layout::Layout& layout, int heads);
 void begin_spark(const layout::Layout& layout, int heads, void* state, cudaStream_t stream);
+struct SparkTables {
+  const std::int32_t* order = nullptr;        // [heads, rows]
+  const std::int32_t* q_samples = nullptr;    // [sample_count]
+  const std::int32_t* sample_slot = nullptr;  // [rows]: -1 or 0..sample_count-1
+  int sparse_rows = 0, sample_count = 0;
+};
+SparkTables spark_tables(const layout::Layout& layout, int heads, const void* spark_state);
+bool is_dense_step(const Settings& settings, const Position& at);
+std::size_t dense_state_bytes(const layout::Layout& layout, int heads);
 
 }  // namespace h3::plan

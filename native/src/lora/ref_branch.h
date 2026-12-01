@@ -55,7 +55,7 @@ class RefBranch {
   // Reference-row-only linear additions (never touch rows outside [ref_begin, ref_end)).
   // add_qkv: computes norm1 ONLY on [ref_begin, ref_end) (no residual) and accumulates Q/K/V LoRAs into qkv[ref_begin:ref_end].
   void add_qkv(const RefBlock& blk, const linear::Norm& norm1, const __nv_bfloat16* h, int ref_begin, int ref_end,
-               __nv_bfloat16* qkv, void* scratch, cudaStream_t stream) const;
+               __nv_bfloat16* qkv, void* scratch, cudaStream_t stream, int qkv_row_offset = 0) const;
   // add_out: accumulates attn.to_out LoRA from attn[ref_begin:ref_end] into y[ref_begin:ref_end].
   void add_out(const RefBlock& blk, const __nv_bfloat16* attn, int ref_begin, int ref_end,
                __nv_bfloat16* y, void* scratch, cudaStream_t stream) const;

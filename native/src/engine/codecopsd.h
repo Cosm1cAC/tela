@@ -6,10 +6,12 @@
 #include <filesystem>
 #include <optional>
 #include <span>
-#include <utility>
+#include <string_view>
 #include <vector>
 
 namespace h3::engine {
+
+inline constexpr std::string_view k_default_ref_lora = "codecopsd_minimax_h3_ref2va.safetensors";
 
 enum class RefTokensMode : std::uint8_t {
   full,   // 100% exact reference tokens every step (default)
@@ -25,7 +27,7 @@ struct CodecOpsdSettings {
   std::optional<float> video_drop;   // nullopt = threshold only; 0.70f default for codec / pcrg
   float pcrg_sigma = 0.40f;          // PCRG saliency threshold g > sigma -> CACHE-KV, else PRUNE
   std::filesystem::path ref_mask;    // optional generic binary/luma mask video or image (pixel > 127 -> never pruned)
-  std::filesystem::path lora = "codecopsd_minimax_h3_ref2va.safetensors";  // empty = training-free
+  std::filesystem::path lora = k_default_ref_lora;  // empty = training-free
   float lora_strength = 1.f;
 };
 
@@ -45,7 +47,7 @@ enum class PcrgTier : std::uint8_t { prune = 0, cache = 1, keep = 2 };
 struct PcrgAssignment {
   std::vector<PcrgTier> tiers;           // [ph * pw]
   std::vector<std::uint8_t> keep_mask;   // [ph * pw]: 1 for KEEP or CACHE-KV (survives into DiT), 0 for PRUNE
-  std::vector<std::uint8_t> cache_mask;  // [ph * pw]: 1 for CACHE-KV (Step-1 KV cached, skipped on Steps 2..N)
+  std::vector<std::uint8_t> cache_mask;  // [ph * pw]: 1 for CACHE-KV (Step-0 KV cached, skipped on later steps)
   int ph = 0, pw = 0;
   int keep_count = 0, cache_count = 0, prune_count = 0;
 };

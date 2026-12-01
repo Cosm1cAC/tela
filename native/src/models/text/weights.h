@@ -20,7 +20,6 @@ namespace h3::text_encoder {
 inline constexpr int slots = 3;
 inline constexpr int vision_pieces = 3;
 inline constexpr int vision_pieces_w4 = 5;
-inline constexpr int pieces = vision_pieces + layers;
 inline constexpr int w4_group = 32;
 
 enum class WeightPrecision : std::uint8_t { int8, int4 };
