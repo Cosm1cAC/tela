@@ -95,7 +95,8 @@ void run_mlp_block(const Model& model, linear::Format format, const linear::Weig
         lora::branch(fc1_branch, linear::Input::plain, b.h2, n, fc1.cols, b.fc1, b.branch_scratch, stream);
       if (chunk_ref_fc1)
         model.ref_lora->add_fc1(*ref_blk, norm, h, begin, n, ref_begin, ref_end, b.fc1, b.ref_branch_scratch, stream);
-      if (format == linear::Format::int4) {
+      if (format == linear::Format::int4 ||
+          (format == linear::Format::nvfp4 && (lora::active(fc2_branch) || chunk_ref_fc2))) {
         auto* sw = reinterpret_cast<__nv_bfloat16*>(
             static_cast<std::byte*>(b.codes_fc2) + linear::coded_bytes(format, linear::Input::plain, n, fc2.cols, path));
         lora::swiglu_strip(b.fc1, 0, n, fc2.cols, sw, stream);
@@ -264,7 +265,10 @@ void run_ffn_phase(Model& model, const BlockCtx& ctx, const float* table, int st
   const gpu::Precision& precision = model.profile.precision;
   Buffers& b = model.buffers;
   const Block& block = ctx.block;
-  const bool fuse_gate = (model.profile.facts.l2 >= (32ull << 20) || precision.weights == linear::Format::int4) && fused_quant;
+  const bool fuse_gate =
+      (model.profile.facts.l2 >= (32ull << 20) || precision.weights == linear::Format::int4 ||
+       precision.weights == linear::Format::nvfp4) &&
+      fused_quant;
   const char* gate_off = !fused_quant ? "bf16" : "small_l2";
   perf::state().attn_gate.hit(fuse_gate, gate_off, false);
   perf::Range nvtx_lin("linear");
@@ -321,6 +325,7 @@ Block rebase_block(const Block& src, std::uintptr_t old_base, std::uintptr_t new
   auto shift = [delta]<class T>(T* p) -> T* { return p ? reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(p) + delta) : nullptr; };
   auto shift_w = [&](linear::Weight w) {
     w.codes = shift(w.codes); w.scale = shift(w.scale); w.bias = shift(w.bias); w.w_scale = shift(w.w_scale);
+    w.block_scale = shift(w.block_scale);
     w.lora_up = shift(w.lora_up); w.lora_down = shift(w.lora_down); w.smooth_scale = shift(w.smooth_scale);
     return w;
   };

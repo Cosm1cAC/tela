@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -60,6 +61,9 @@ struct ResolvedTensor {
 std::string_view detect_root(const Safetensors& file);
 std::string_view detect_overlay_root(const Safetensors& file);
 std::string strip_diffusion_prefix(std::string_view key);
+Load make_load(const std::filesystem::path& checkpoint, const Safetensors& file, const lora::Stack& stack,
+               Heap& heap, cudaStream_t stream, const std::filesystem::path& adapter_overlay,
+               std::optional<Safetensors>& overlay_owner, PinnedUploader* uploader = nullptr);
 ResolvedTensor resolve_tensor(const Load& l, std::string_view rel_name, bool count_hit = true);
 bool has_tensor(const Load& l, std::string_view rel_name);
 
@@ -143,9 +147,39 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
   return resident;
 }
 
+inline bool has_non_block_tensors(const Safetensors& file) {
+  const std::string r(detect_root(file));
+  return file.has(r + "adaln_t_table") && file.has(r + "token_refiner.final_norm.weight") &&
+         file.has(r + "condition_proj.weight");
+}
+
+struct ExportPrefix {
+  std::vector<ResolvedTensor> verbatim;
+  std::vector<TensorSpec> specs;
+  std::size_t max_value_bytes = 0;
+  std::size_t max_stage_bytes = 0;
+  std::size_t max_factor_bytes = 0;
+  std::size_t max_ref_bf16_bytes = 0;
+  bool needs_ref_gpu() const { return max_ref_bf16_bytes > 0; }
+};
+
+ExportPrefix prepare_export_prefix(const Load& l, const std::vector<lora::Linear>& linears, bool inspect_blocks);
+void write_export_prefix(Load& l, const std::vector<lora::Linear>& linears, const ExportPrefix& prefix,
+                         void* d_ref_out, SafetensorsStreamWriter& writer);
+
+std::string build_calib_cache_key(const std::filesystem::path& checkpoint, const lora::Stack& stack,
+                                  const std::filesystem::path& act_scales_path,
+                                  const std::filesystem::path& adapter_overlay,
+                                  std::string_view tag_override = {});
+
 int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
                      bool self_contained, const W4A4LoadOptions& w4a4, const std::vector<lora::Linear>& linears,
                      std::size_t effective_budget_bytes, std::size_t blk_value_bytes, std::size_t blk_stage_bytes,
                      std::size_t blk_factor_bytes, std::chrono::steady_clock::time_point t_load_start);
+
+int load_nvfp4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem::path& checkpoint,
+                      bool self_contained, const W4A4LoadOptions& opts, const std::vector<lora::Linear>& linears,
+                      std::size_t effective_budget_bytes, std::size_t blk_value_bytes, std::size_t blk_stage_bytes,
+                      std::size_t blk_factor_bytes, std::chrono::steady_clock::time_point t_load_start);
 
 }

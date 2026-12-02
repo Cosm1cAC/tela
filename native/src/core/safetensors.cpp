@@ -1,11 +1,12 @@
 #include "core/safetensors.h"
 
+#include "core/check.h"
+#include "core/os.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
-#include "core/os.h"
-
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -19,9 +20,11 @@ struct DtypeInfo {
   const char* name;
   std::size_t size;
 };
-constexpr std::array<DtypeInfo, 8> kDtypes{{{Dtype::f32, "F32", 4}, {Dtype::f16, "F16", 2}, {Dtype::bf16, "BF16", 2},
-                                            {Dtype::i8, "I8", 1},   {Dtype::u8, "U8", 1},   {Dtype::i32, "I32", 4},
-                                            {Dtype::i64, "I64", 8}, {Dtype::f64, "F64", 8}}};
+constexpr std::array<DtypeInfo, 9> kDtypes{{{Dtype::f32, "F32", 4},   {Dtype::f16, "F16", 2},
+                                            {Dtype::bf16, "BF16", 2}, {Dtype::i8, "I8", 1},
+                                            {Dtype::u8, "U8", 1},     {Dtype::i32, "I32", 4},
+                                            {Dtype::i64, "I64", 8},   {Dtype::f64, "F64", 8},
+                                            {Dtype::f8_e4m3, "F8_E4M3", 1}}};
 
 const DtypeInfo& info(Dtype dtype) {
   return *std::find_if(kDtypes.begin(), kDtypes.end(), [&](const DtypeInfo& d) { return d.dtype == dtype; });
@@ -133,7 +136,8 @@ void Safetensors::advise_dontneed(const std::byte* data, std::size_t bytes) cons
   mapped->advise_dontneed(static_cast<std::size_t>(data - base), bytes);
 }
 
-void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors) {
+void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors,
+                       std::span<const std::pair<std::string, std::string>> metadata) {
 
   std::vector<const std::pair<std::string, TensorView>*> order;
   for (const auto& tensor : tensors) order.push_back(&tensor);
@@ -141,6 +145,11 @@ void write_safetensors(const std::filesystem::path& file, std::span<const std::p
                    [](auto* a, auto* b) { return info(a->second.dtype).size > info(b->second.dtype).size; });
 
   nlohmann::ordered_json header = nlohmann::ordered_json::object();
+  if (!metadata.empty()) {
+    nlohmann::ordered_json meta = nlohmann::ordered_json::object();
+    for (const auto& [k, v] : metadata) meta[k] = v;
+    header["__metadata__"] = std::move(meta);
+  }
   std::size_t offset = 0;
   for (const auto* tensor : order) {
     const auto& [name, view] = *tensor;
@@ -160,6 +169,86 @@ void write_safetensors(const std::filesystem::path& file, std::span<const std::p
   for (const auto* tensor : order) out.write(reinterpret_cast<const char*>(tensor->second.data), static_cast<std::streamsize>(tensor->second.bytes));
   out.close();
   if (!out) fail(file, "cannot write");
+}
+
+SafetensorsStreamWriter::SafetensorsStreamWriter(const std::filesystem::path& final_path,
+                                                 std::span<const TensorSpec> specs,
+                                                 std::span<const std::pair<std::string, std::string>> metadata)
+    : final_path_(final_path) {
+  if (!final_path_.parent_path().empty()) std::filesystem::create_directories(final_path_.parent_path());
+  tmp_path_ = final_path_;
+  tmp_path_ += ".tmp." + std::to_string(os::process_id());
+
+  nlohmann::ordered_json header = nlohmann::ordered_json::object();
+  if (!metadata.empty()) {
+    nlohmann::ordered_json meta = nlohmann::ordered_json::object();
+    for (const auto& [k, v] : metadata) meta[k] = v;
+    header["__metadata__"] = std::move(meta);
+  }
+  std::uint64_t off = 0;
+  for (const TensorSpec& s : specs) {
+    header[s.name] = {{"dtype", s.dtype}, {"shape", s.shape}, {"data_offsets", {off, off + s.bytes}}};
+    off += s.bytes;
+  }
+  expected_bytes_ = off;
+  std::string text = header.dump();
+  text.resize((text.size() + 7) / 8 * 8, ' ');
+
+  try {
+    fp_ = std::fopen(tmp_path_.string().c_str(), "wb");
+    if (!fp_) fail(tmp_path_, "cannot open for write");
+    io_buf_.resize(4ull << 20);
+    std::setvbuf(fp_, io_buf_.data(), _IOFBF, io_buf_.size());
+    const std::uint64_t hdr_len = text.size();
+    if (std::fwrite(&hdr_len, 8, 1, fp_) != 1 || std::fwrite(text.data(), 1, text.size(), fp_) != text.size())
+      fail(tmp_path_, "failed writing header");
+  } catch (...) {
+    if (fp_) {
+      std::fclose(fp_);
+      fp_ = nullptr;
+    }
+    std::error_code ec;
+    std::filesystem::remove(tmp_path_, ec);
+    throw;
+  }
+}
+
+SafetensorsStreamWriter::~SafetensorsStreamWriter() {
+  if (fp_) std::fclose(fp_);
+  if (!finished_ && !tmp_path_.empty()) {
+    std::error_code ec;
+    std::filesystem::remove(tmp_path_, ec);
+  }
+}
+
+void SafetensorsStreamWriter::write_host(const void* data, std::size_t bytes) {
+  if (bytes == 0) return;
+  if (std::fwrite(data, 1, bytes, fp_) != bytes) fail(tmp_path_, "write failed");
+  bytes_written_ += bytes;
+}
+
+void SafetensorsStreamWriter::write_dev(const void* dev_ptr, std::size_t bytes, cudaStream_t stream) {
+  if (bytes == 0) return;
+  if (dev_stage_.size() < bytes) dev_stage_.resize(bytes);
+  CUDA_CHECK(cudaMemcpyAsync(dev_stage_.data(), dev_ptr, bytes, cudaMemcpyDeviceToHost, stream));
+  gpu::sync_download(stream);
+  write_host(dev_stage_.data(), bytes);
+}
+
+void SafetensorsStreamWriter::finish() {
+  if (finished_) return;
+  if (bytes_written_ != expected_bytes_) {
+    fail(tmp_path_, "byte count mismatch (wrote " + std::to_string(bytes_written_) + ", expected " +
+                        std::to_string(expected_bytes_) + ")");
+  }
+  if (std::fflush(fp_) != 0) fail(tmp_path_, "fflush failed");
+  if (std::fclose(fp_) != 0) {
+    fp_ = nullptr;
+    fail(tmp_path_, "fclose failed");
+  }
+  fp_ = nullptr;
+  std::filesystem::rename(tmp_path_, final_path_);
+  finished_ = true;
 }
 
 namespace {

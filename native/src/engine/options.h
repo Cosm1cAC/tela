@@ -32,6 +32,7 @@ struct Options {
   std::filesystem::path audio_vae = "minimax_h3_audio_vae_fp32.safetensors";
   std::filesystem::path tokenizer;
   std::filesystem::path w4a4_weights;
+  std::filesystem::path act_scales;
   std::vector<lora::File> loras;
   int device = 0;
   bool is_cache = true;
@@ -50,6 +51,8 @@ struct Options {
   std::string sampler_name = "lcm";
   int steps = 0;
   std::filesystem::path dwd_adapter;
+  linear::Format quantize_format = linear::Format::int4;
+  bool is_nvfp4_hadamard = false;
   bool has_explicit_audio_mode = false;
   bool has_explicit_knots = false;
   bool has_explicit_sampler = false;
@@ -66,7 +69,7 @@ struct Options {
 
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir = {});
 
-std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir);
+std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4 = false);
 
 std::filesystem::path find_default_image_vae(const std::filesystem::path& models_dir);
 

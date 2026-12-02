@@ -162,7 +162,9 @@ void apply_quant(Options& options, std::string_view value) {
     else if (type == "int8") { options.overrides.weights = linear::Format::int8; options.overrides.linear = linear::Path::base; }
     else if (type == "int4" || type == "w4a4") { options.overrides.weights = linear::Format::int4; options.overrides.linear = linear::Path::base; }
     else if (type == "w4a8") { options.overrides.weights = linear::Format::int4; options.overrides.linear = linear::Path::w4a8; }
-    else fail("quant", value, "dit must be one of bf16 int8 int4 w4a8");
+    else if (type == "nvfp4" || type == "fp4") { options.overrides.weights = linear::Format::nvfp4; options.overrides.linear = linear::Path::base; }
+    else if (type == "nvfp4a8" || type == "fp4a8" || type == "nvfp4-a8") { options.overrides.weights = linear::Format::nvfp4; options.overrides.linear = linear::Path::w4a8; }
+    else fail("quant", value, "dit must be one of bf16 int8 int4 w4a8 nvfp4 nvfp4a8");
   } else if (part == "dense") {
     if (type == "f16") options.overrides.dense = attn::Path::mma_int8_f16;
     else if (type == "fp8") options.overrides.dense = attn::Path::mma_fp8;
@@ -274,10 +276,21 @@ bool apply_model_option(Options& options, std::string_view key, std::string_view
   } else if (key == "audio_vae" || key == "audio-vae") set_path(options.audio_vae, key, value);
   else if (key == "tokenizer") set_path(options.tokenizer, key, value);
   else if (key == "w4a4_weights" || key == "w4a4-weights") set_path(options.w4a4_weights, key, value);
+  else if (key == "act_scales" || key == "act-scales") set_path(options.act_scales, key, value);
   else if (key == "lora") apply_lora(options, key, value, state);
   else if (key == "dwd_adapter" || key == "dwd-adapter") {
     if (value == "off" || value == "none") options.dwd_adapter.clear();
     else set_path(options.dwd_adapter, key, value);
+  } else if (key == "format") {
+    const std::string low = ascii_lower(value);
+    if (low == "int4" || low == "w4a4") options.quantize_format = linear::Format::int4;
+    else if (low == "nvfp4" || low == "fp4") options.quantize_format = linear::Format::nvfp4;
+    else fail(key, value, "must be one of int4 nvfp4");
+  } else if (key == "hadamard") {
+    const std::string low = ascii_lower(value);
+    if (low.empty() || low == "16" || low == "on" || low == "1" || low == "true") options.is_nvfp4_hadamard = true;
+    else if (low == "none" || low == "off" || low == "0" || low == "false") options.is_nvfp4_hadamard = false;
+    else fail(key, value, "must be one of 16 none on off");
   } else return false;
   return true;
 }
@@ -419,24 +432,31 @@ std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir) 
   return {};
 }
 
-std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir) {
+std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4) {
   namespace fs = std::filesystem;
   if (models_dir.empty()) return {};
   const fs::path dir = models_dir / "diffusion_models";
   std::error_code ec;
   if (!fs::is_directory(dir, ec)) return {};
-  std::vector<fs::path> w4a4, others;
+  std::vector<fs::path> nvfp4, w4a4, others;
   for (const auto& entry : fs::directory_iterator(dir, ec)) {
     std::error_code f_ec;
     if (!fs::is_regular_file(entry.path(), f_ec)) continue;
     const std::string name = ascii_lower(entry.path().filename().string());
     if (!name.ends_with(".safetensors")) continue;
     if (name.find("minimax") == std::string::npos || name.find("h3") == std::string::npos) continue;
-    if (name.find("w4a4") != std::string::npos || name.find("int4") != std::string::npos) w4a4.push_back(entry.path());
-    else others.push_back(entry.path());
+    if (name.find("nvfp4") != std::string::npos) {
+      if (prefer_nvfp4) nvfp4.push_back(entry.path());
+    } else if (name.find("w4a4") != std::string::npos || name.find("int4") != std::string::npos) {
+      w4a4.push_back(entry.path());
+    } else {
+      others.push_back(entry.path());
+    }
   }
+  std::sort(nvfp4.begin(), nvfp4.end());
   std::sort(w4a4.begin(), w4a4.end());
   std::sort(others.begin(), others.end());
+  if (!nvfp4.empty()) return nvfp4.front();
   if (!w4a4.empty()) return w4a4.front();
   if (!others.empty()) return others.front();
   return {};
@@ -494,11 +514,17 @@ gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {
   gpu::Overrides overrides = options.overrides;
   if (!overrides.weights) {
     std::error_code ec;
-    const bool is_int4_checkpoint =
-        !options.w4a4_weights.empty() ||
-        (!options.checkpoint.empty() && std::filesystem::is_regular_file(options.checkpoint, ec) && !ec &&
-         model::is_self_contained_w4a4(Safetensors(options.checkpoint)));
-    if (is_int4_checkpoint) overrides.weights = linear::Format::int4;
+    if (!options.w4a4_weights.empty()) {
+      overrides.weights = linear::Format::int4;
+    } else if (!options.checkpoint.empty() && std::filesystem::is_regular_file(options.checkpoint, ec) && !ec) {
+      const Safetensors st(options.checkpoint);
+      if (model::is_self_contained_nvfp4(st)) {
+        overrides.weights = linear::Format::nvfp4;
+        if (!overrides.linear) overrides.linear = linear::Path::base;
+      } else if (model::is_self_contained_w4a4(st)) {
+        overrides.weights = linear::Format::int4;
+      }
+    }
   }
   return gpu::pick(facts, overrides);
 }

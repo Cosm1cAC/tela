@@ -112,7 +112,12 @@ bool is_ref_lora_active(const CodecOpsdSettings& co) {
 
 Options resolved(Options options) {
   apply_env_defaults(options);
-  if (options.checkpoint.empty()) options.checkpoint = find_default_checkpoint(options.models);
+  if (options.checkpoint.empty()) {
+    cudaDeviceProp prop{};
+    const bool has_fp4 = cudaGetDeviceProperties(&prop, options.device) == cudaSuccess &&
+                         (prop.major * 10 + prop.minor == 120 || prop.major * 10 + prop.minor == 121);
+    options.checkpoint = find_default_checkpoint(options.models, has_fp4);
+  }
   if (options.checkpoint.empty()) throw std::runtime_error("the checkpoint is not set (--checkpoint, or a preset that names it)");
   options.checkpoint = resolve(options.checkpoint, options.models, "diffusion_models");
   options.text_encoder = resolve(options.text_encoder, options.models, "text_encoders");
@@ -340,13 +345,15 @@ void load_weights(h3_engine& e) {
   e.model.vram_budget = e.options.vram_budget;
   const std::vector<lora::File> fold_loras = loras_with(eff, lora::Apply::fold);
   model::W4A4LoadOptions w4a4_opts{
-      .w4a4_weights = e.options.w4a4_weights, .act_scales = {}, .fold_loras = fold_loras,
-      .adapter_overlay = dwd_has_dit ? e.options.dwd_adapter : fs::path{}, .vram_budget = e.options.vram_budget, .on_calibrate = {},
+      .w4a4_weights = e.options.w4a4_weights, .act_scales = e.options.act_scales, .fold_loras = fold_loras,
+      .adapter_overlay = dwd_has_dit ? e.options.dwd_adapter : fs::path{}, .vram_budget = e.options.vram_budget,
+      .nvfp4_hadamard = e.options.is_nvfp4_hadamard, .on_calibrate = {},
   };
   if (dwd_has_dit) log("dwd_adapter", std::format("folding DiT adapter overlay + LoRA from {}", e.options.dwd_adapter.filename().string()));
-  if (e.progress_fn && e.model.profile.precision.weights == linear::Format::int4 && e.options.w4a4_weights.empty()) {
+  if (e.progress_fn) {
     w4a4_opts.on_calibrate = make_calibrate_cb(e.progress_fn, e.progress_ctx, e.model.profile.facts.cc, e.gpu_name,
                                                e.options.vram_budget, e.stream, {});
+    w4a4_opts.on_calibrate(0, model::block_count, 0.0, "load:" + e.options.checkpoint.filename().string());
   }
   model::load(e.model, e.options.checkpoint, e.stack, e.stream, w4a4_opts);
   apply_pdd_defaults(e.options, e.model.weights.pdd_steps, e.model.weights.pdd_sigmas, e.model.weights.has_audio);
@@ -392,6 +399,7 @@ const char* quant_label(const gpu::Precision& p) {
     case linear::Format::int4: return p.linear == linear::Path::w4a8 ? "W4A8" : "W4A4";
     case linear::Format::int8: return "W8A8";
     case linear::Format::bf16: return "BF16";
+    case linear::Format::nvfp4: return p.linear == linear::Path::w4a8 ? "NVFP4A8" : "NVFP4";
   }
   return "W4A4";
 }
@@ -619,7 +627,8 @@ void pack_dit_request(h3_engine& e, RenderState& s, Codecs& codecs, const Condit
   if (s.wplan.auto_windowed) {
     const double need_gb = double(s.wplan.est_single_pass_bytes) / double(std::size_t(1) << 30);
     const double bud_gb = double(eff_budget_bytes) / double(std::size_t(1) << 30);
-    const bool is_int4 = e.model.profile.precision.weights == linear::Format::int4;
+    const bool is_int4 = e.model.profile.precision.weights == linear::Format::int4 ||
+                         e.model.profile.precision.weights == linear::Format::nvfp4;
     std::fprintf(stderr,
                  "tela: context windowing enabled (single-pass needs ~%.1f GiB > %.1f GiB VRAM budget; %zu windows of %df, blend=%s).%s%s\n",
                  need_gb, bud_gb, s.wplan.windows.size(), window_pixel_frames(s.wplan.window_t),
@@ -787,7 +796,8 @@ h3_engine* open(const char* const* pairs, int count, h3_progress_fn progress_fn,
   auto e = std::make_unique<h3_engine>();
   e->options = parse_options(pairs, count, {});
   e->progress_fn = progress_fn, e->progress_ctx = progress_ctx;
-  CUDA_CHECK(cudaSetDevice(e->options.device));
+  require_free_vram(e->options.device);
+  check_device_select(cudaSetDevice(e->options.device), e->options.device, "cudaSetDevice", __FILE__, __LINE__);
   e->gpu_name = short_gpu_name(e->options.device);
   e->model.profile = pick_profile(gpu::read(e->options.device), e->options);
   CUDA_CHECK(cudaStreamCreate(&e->stream));
@@ -800,7 +810,8 @@ h3_engine* open(const char* const* pairs, int count, h3_progress_fn progress_fn,
 
 void set(h3_engine& e, const char* const* pairs, int count) {
   const Options next = parse_options(pairs, count, e.options);
-  CUDA_CHECK(cudaSetDevice(next.device));
+  if (next.device != e.options.device) require_free_vram(next.device);
+  check_device_select(cudaSetDevice(next.device), next.device, "cudaSetDevice", __FILE__, __LINE__);
   const gpu::Profile profile = pick_profile(gpu::read(next.device), next);
 
   const std::vector<lora::File> next_eff = effective_loras(next, has_dit_adapter_tensors(next.dwd_adapter));
@@ -929,7 +940,8 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   check_file(opts.checkpoint, "checkpoint");
   for (const lora::File& lf : opts.loras) check_file(lf.path, "LoRA");
   if (!opts.dwd_adapter.empty()) check_file(opts.dwd_adapter, "DWD adapter");
-  CUDA_CHECK(cudaSetDevice(opts.device));
+  require_free_vram(opts.device);
+  check_device_select(cudaSetDevice(opts.device), opts.device, "cudaSetDevice", __FILE__, __LINE__);
   cudaDeviceProp prop{};
   CUDA_CHECK(cudaGetDeviceProperties(&prop, opts.device));
   cudaStream_t stream = nullptr;
@@ -937,14 +949,24 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   ScopeGuard destroy_stream{[&] { if (stream) cudaStreamDestroy(stream); }};
   const bool dwd_has_dit = has_dit_adapter_tensors(opts.dwd_adapter);
   const std::vector<lora::File> eff_loras = effective_loras(opts, dwd_has_dit);
+  for (const lora::File& lf : eff_loras) {
+    if (lf.apply == lora::Apply::branch) {
+      throw std::runtime_error("tela quantize folds LoRAs into exported weights; drop ':branch' from --lora " +
+                               lf.path.filename().string());
+    }
+  }
   const lora::Stack stack = lora::open(eff_loras, model::linears());
   model::W4A4LoadOptions w4a4_opts{
-      .w4a4_weights = opts.w4a4_weights, .act_scales = {}, .fold_loras = loras_with(eff_loras, lora::Apply::fold),
+      .w4a4_weights = opts.w4a4_weights, .act_scales = opts.act_scales, .fold_loras = loras_with(eff_loras, lora::Apply::fold),
       .adapter_overlay = dwd_has_dit ? opts.dwd_adapter : fs::path{}, .vram_budget = opts.vram_budget,
+      .nvfp4_hadamard = opts.is_nvfp4_hadamard,
       .on_calibrate = make_calibrate_cb(fn, ctx, prop.major * 10 + prop.minor, parse::clean_gpu_name(prop.name),
                                         opts.vram_budget, stream, fs::path(out_path).filename().string()),
   };
-  model::export_self_contained_w4a4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
+  if (opts.quantize_format == linear::Format::nvfp4)
+    model::export_self_contained_nvfp4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
+  else
+    model::export_self_contained_w4a4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
   CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 

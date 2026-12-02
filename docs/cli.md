@@ -44,13 +44,21 @@ huggingface-cli download Comfy-Org/MiniMax-H3 \
   vae/minimax_h3_audio_vae_fp32.safetensors \
   --local-dir "$TELA_MODELS"
 
-# 2. Calibrated 11.8 GB Sfumato INT4/W4A8 DiT checkpoints (0 s runtime calib, 1.37 s load)
+# 2. Calibrated 11.8 GB Sfumato INT4/W4A8 DiT checkpoints (universal sm_86/sm_89/sm_120/sm_121, 1.37 s load)
 huggingface-cli download sfumato-ai/MiniMax-H3-INT4 \
   dit/minimax-h3-ref2va-int4.safetensors \
   dit/minimax-h3-fl2va-int4.safetensors \
   dit/minimax-h3-image-int4.safetensors \
   --local-dir /tmp/h3-dl
 mv /tmp/h3-dl/dit/minimax-h3-*.safetensors "$TELA_MODELS/diffusion_models/"
+
+# 2a. Optional Blackwell-only (sm_120 RTX 5090 / RTX PRO 6000 & sm_121 DGX Spark) 12.53 GB NVFP4 checkpoints
+huggingface-cli download sfumato-ai/MiniMax-H3-NVFP4 \
+  dit/minimax-h3-ref2va-nvfp4.safetensors \
+  dit/minimax-h3-fl2va-nvfp4.safetensors \
+  dit/minimax-h3-image-nvfp4.safetensors \
+  --local-dir /tmp/h3-nvfp4
+mv /tmp/h3-nvfp4/dit/minimax-h3-*.safetensors "$TELA_MODELS/diffusion_models/"
 
 # 2b. Optional 21 GB FL2VA INT8 oracle & LightX2V 8-step LoRA (also used as base for pi-H3)
 huggingface-cli download Comfy-Org/MiniMax-H3 \
@@ -81,7 +89,7 @@ tela doctor
 
 ## CLI Recipes
 
-Omit `-o` to auto-save timestamped files into `$TELA_OUTPUT_DIR`, which defaults to `~/tela-output/`. Pass `--seed -1` for a random seed, and add `--preview on` for the live terminal HUD and sharp Kitty Graphics preview.
+Omit `-o` to auto-save into `$TELA_OUTPUT_DIR` (`~/tela-output/`) using the ComfyUI-style template `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%` (never overwrites existing files — explicit `-o name.png` auto-bumps to `name_00001.png` if it already exists unless `TELA_OVERWRITE=1`). Customize naming with one flag: `--name "<template>"` (or `TELA_OUTPUT_NAME`), supporting `%date:yyyy-MM-dd%`, `%time:HHmmss%`, `%counter%`, `%prompt%`, `%guide%`, `%ref%`, `%seed%`, `%model%`, `%quant%`, `%w%`, `%h%`, `%frames%`, and `/` subfolders. Pass `--seed -1` for a clean 32-bit random seed, and `--preview on` for the live terminal HUD.
 
 ```bash
 # 1. Ref2VA Character Swap (W4A8 HQ, 11.9 GB DiT, forced guide audio)
@@ -212,7 +220,9 @@ tela render \
 | **LoRA on INT4 · `:branch`** | `--lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch` | Runtime BF16 branch with no re-quantization |
 | **LoRA on INT8 · `:fold`** | `--lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0` | `0 ms` runtime cost; `--lora none` clears preset defaults |
 | **Ref-Only CodecOPSD LoRA** | `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref --ref-tokens codec` | Prunes reference tokens to `18.9 s` DiT on RTX 4090 |
+| **Blackwell NVFP4 (`sm_120`/`sm_121`)** | `--checkpoint minimax-h3-ref2va-nvfp4.safetensors` | 12.53 GB · auto-selects `dit=nvfp4` (`W4A4-FP`, max speed) on Blackwell; add `--quant dit=nvfp4a8` (`W4A8-FP`, 8-bit MXFP8 activations) on the same checkpoint for higher fidelity (`+1.15 dB` PSNR / `−14%` LPIPS on Ref2VA); passing `--quant dit=nvfp4` or `dit=nvfp4a8` on an INT8/BF16 checkpoint auto-calibrates and caches under `$TELA_CACHE/nvfp4/` |
 | **Bake Custom Folded INT4** | `tela quantize --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_int4.safetensors` | ~22 s on RTX 4090; `0 ms` LoRA cost and `1.02 s` load |
+| **Bake Custom Folded NVFP4** | `tela quantize --format nvfp4 --in base_int8.safetensors --lora pika.safetensors:1.0 -o my_nvfp4.safetensors` | Scale-invariant SmoothQuant + AWQ alpha/clip search + diagonal-Hessian weighted `{6, 5, 4}` calibration; stores `.smooth_scale`, `.weight`, `.weight_scale`, and `.weight_scale_2` (`--act-scales <path>` to override bundled scales; `--hadamard 16` opt-in) |
 
 ---
 
@@ -248,7 +258,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 - `tela render [flags]`: Run a single image or video render.
 - `tela serve [--listen host:port] [flags]`: Persistent HTTP/JSON server keeping weights and Qwen KV prefix cache warm.
 - `tela doctor [--json]`: Inspect GPU, `sm_arch`, 6 to 24 GB residency plan, model paths, cache, and `ffmpeg`.
-- `tela quantize --in <int8.safetensors> [--lora <spec>] -o <int4.safetensors>`: Bake a custom folded 11.77 GB INT4 checkpoint.
+- `tela quantize --in <int8.safetensors> [--format int4|nvfp4] [--act-scales <path>] [--hadamard none|16] [--lora <spec>] -o <out.safetensors>`: Bake a custom folded 11.77 GB INT4 or 12.53 GB Blackwell NVFP4 checkpoint. With `--format nvfp4`, calibration runs SmoothQuant + AWQ joint W4A4 ($\alpha$/clip search) + diagonal-Hessian weighted 4/6 using bundled `h3-act-scales.safetensors` (or `--act-scales <path>`) and stores `.smooth_scale` alongside `.weight`, `.weight_scale`, and `.weight_scale_2`.
 
 ---
 
@@ -273,7 +283,8 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--shift <V/A>` | `12/3` | Dual-clock video/audio flow shift; `12/3` for default and `pi-H3`, `6/3` for LightX2V 8-step FL2VA |
 | `--dwd-adapter <path>` | off | Full LakonLab `pi-H3` `.safetensors`; loads all 544 tensors and bypasses the 2.4B Video VAE |
 | `--image-vae <mode\|path>` | `auto` | 2D FP16 `MiniMaxH3ImageVAE` for `--frames 1` stills only; `auto` prefers `ostris_h3_image_vae_fp16` and falls back to `minimax_h3_image_vae_fp16`; `off` forces 3D Video VAE |
-| `--quant <part>=<type>` | `dit=int8` (`w4a8` for INT4 ckpts), `vae-dec=int8, vae-enc=int8, text=int8` | Repeatable: `dit=bf16\|int8\|int4\|w4a8`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int4\|int8`, `text=int8\|int4` (`int4` W4A4 requires `sm_86`/`sm_89`) |
+| `--quant <part>=<type>` | `dit=int8` (`w4a8` for INT4 ckpts, `nvfp4` for NVFP4 ckpts), `vae-dec=int8, vae-enc=int8, text=int8` | Repeatable: `dit=bf16\|int8\|w4a8\|nvfp4\|int4`, `dense=f16\|fp8\|int8`, `sparse=fp8\|int8`, `vae-enc=int8\|fp16`, `vae-dec=int8\|int4`, `text=int8\|int4` (`nvfp4` requires `sm_120`/`sm_121`; `int4` W4A4 requires `sm_86`/`sm_89`) |
+| `--act-scales <path>` | bundled `h3-act-scales.safetensors` | Per-channel activation RMS scales `.safetensors` for `tela quantize` (INT4 and NVFP4) and on-the-fly auto-calibration |
 | `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; supports Diffusers `.lora_A/.lora_B` and Civitai Kohya `lora_unet_*.lora_down/.lora_up`; pass `--lora none` first to clear preset |
 | `--audio <mode\|path>` | `forced` with guide, else `generate` | `forced`, `generate`, `none`, or path to external audio file |
 | `--spark <on\|off>` | `on`, `min_rows = 12288` | Toggle Spark-H3 block-sparse attention; tune with `--spark-topk`, `--spark-warmup`, `--spark-min-rows` |
@@ -302,6 +313,8 @@ All `TELA_*` variables take precedence over legacy `H3_*` aliases. Explicit CLI 
 | `TELA_MODELS` | `H3_MODELS` | `~/.tela/models`, fallback `~/ComfyUI/models` | Model root containing `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`. Overridden by `--models`. |
 | `TELA_CACHE` | `H3_CACHE` | `~/.cache/h3`, fallback `<tmp>/h3` | Cache root for auto-calibrated DiT weights in `w4a4/` and packed W4A16 text encoder weights in `text-w4a16/`. |
 | `TELA_OUTPUT_DIR` | — | `~/tela-output` | Output folder used when `-o` is omitted on `tela render`. |
+| `TELA_OUTPUT_NAME` | — | `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%` | Default ComfyUI-style filename template when `-o` is omitted or a directory. Overridden by `--name`. |
+| `TELA_OVERWRITE` | — | `0` | Set `1` to overwrite explicit `-o <file>` targets instead of auto-bumping (`file_00001.ext`). |
 | `TELA_VRAM_BUDGET` | `H3_VRAM_BUDGET` | `auto` | VRAM ceiling for DiT, text encoder, and VAEs such as `6gb`, `8gb`, `12gb`, `16gb`, `7230mb`. Overridden by `--vram-budget`. |
 | `TELA_PRELOAD_CODECS` | `H3_PRELOAD_CODECS` | `off` | Set `1`, `true`, or `on` to keep Qwen3-VL and VAEs resident in host RAM when host RAM exceeds 40 GB and VRAM budget exceeds 12 GB. Overridden by `--preload-codecs`. |
 | `TELA_ENCODE_OVERLAP` | `H3_ENCODE_OVERLAP` | `on` | Set `0`, `false`, or `off` to disable concurrent Qwen3-VL and VAE encode overlap on 18+ GB GPUs. |

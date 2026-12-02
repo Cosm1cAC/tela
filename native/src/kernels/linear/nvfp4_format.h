@@ -1,0 +1,243 @@
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+
+#if defined(__CUDACC__)
+#define H3_NVFP4_HD __host__ __device__ __forceinline__
+#else
+#define H3_NVFP4_HD inline
+#endif
+
+#if defined(__CUDA_ARCH__)
+#define H3_NVFP4_UNROLL _Pragma("unroll")
+#else
+#define H3_NVFP4_UNROLL
+#endif
+
+namespace h3::linear::nvfp4 {
+
+inline constexpr int k_block_elems = 16;
+inline constexpr int k_mxfp8_block = 32;
+inline constexpr int k_mma_k = 64;
+inline constexpr float k_e2m1_max = 6.0f;
+inline constexpr float k_ue4m3_max = 448.0f;
+inline constexpr float k_scale_min = 1e-12f;
+
+H3_NVFP4_HD float global_scale_from_amax(float amax) {
+  if (!(amax > 0.0f)) return 1.0f;
+  const float raw = amax / (k_e2m1_max * k_ue4m3_max);
+  return raw > k_scale_min ? raw : k_scale_min;
+}
+
+H3_NVFP4_HD std::uint32_t float_to_bits(float x) {
+#if defined(__CUDA_ARCH__)
+  return __float_as_uint(x);
+#else
+  std::uint32_t u = 0;
+  std::memcpy(&u, &x, sizeof(u));
+  return u;
+#endif
+}
+
+H3_NVFP4_HD float bits_to_float(std::uint32_t u) {
+#if defined(__CUDA_ARCH__)
+  return __uint_as_float(u);
+#else
+  float x = 0.0f;
+  std::memcpy(&x, &u, sizeof(x));
+  return x;
+#endif
+}
+
+H3_NVFP4_HD float decode_e2m1(std::uint8_t code) {
+  const std::uint32_t sign = (static_cast<std::uint32_t>(code) & 0x8u) << 28;
+  const std::uint32_t mag = static_cast<std::uint32_t>(code) & 0x7u;
+  const std::uint32_t exp = mag >> 1;
+  const std::uint32_t mant = mag & 1u;
+  const std::uint32_t bits =
+      exp == 0u ? (mant ? 0x3f000000u : 0u) : (((exp + 126u) << 23) | (mant << 22));
+  return bits_to_float(sign | bits);
+}
+
+H3_NVFP4_HD std::uint8_t encode_e2m1(float x) {
+  const std::uint32_t bits = float_to_bits(x);
+  const std::uint8_t sign = static_cast<std::uint8_t>((bits >> 28) & 0x8u);
+  const float a = bits_to_float(bits & 0x7fffffffu);
+  if (!(a >= 0.0f)) return sign;
+  std::uint8_t mag = 7u;
+  if (a <= 0.25f) mag = 0u;
+  else if (a < 0.75f) mag = 1u;
+  else if (a <= 1.25f) mag = 2u;
+  else if (a < 1.75f) mag = 3u;
+  else if (a <= 2.5f) mag = 4u;
+  else if (a < 3.5f) mag = 5u;
+  else if (a <= 5.0f) mag = 6u;
+  return static_cast<std::uint8_t>(sign | mag);
+}
+
+H3_NVFP4_HD std::uint8_t pack_e2m1_pair(std::uint8_t lo, std::uint8_t hi) {
+  return static_cast<std::uint8_t>((lo & 0xFu) | ((hi & 0xFu) << 4));
+}
+
+H3_NVFP4_HD std::uint8_t unpack_e2m1_lo(std::uint8_t byte) { return static_cast<std::uint8_t>(byte & 0xFu); }
+
+H3_NVFP4_HD std::uint8_t unpack_e2m1_hi(std::uint8_t byte) { return static_cast<std::uint8_t>((byte >> 4) & 0xFu); }
+
+H3_NVFP4_HD float decode_ue4m3(std::uint8_t code) {
+  const std::uint8_t c = static_cast<std::uint8_t>(code & 0x7Fu);
+  if (c == 0x7Fu) return bits_to_float(0x7fc00000u);
+  const std::uint32_t exp = (c >> 3) & 0xFu;
+  const std::uint32_t mant = c & 0x7u;
+  if (exp == 0u) return static_cast<float>(mant) * (1.0f / 512.0f);
+  return bits_to_float(((exp + 120u) << 23) | (mant << 20));
+}
+
+H3_NVFP4_HD std::uint8_t encode_ue4m3(float x) {
+  if (!(x > 0.0f)) return 0u;
+  if (x >= k_ue4m3_max) return 0x7Eu;
+  const std::uint32_t bits = float_to_bits(x);
+  const int fp32_exp = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+  if (fp32_exp < -6) {
+    const float u = x * 512.0f;
+    int q = static_cast<int>(u);
+    const float frac = u - static_cast<float>(q);
+    if (frac > 0.5f || (frac == 0.5f && (q & 1))) ++q;
+    return static_cast<std::uint8_t>(q);
+  }
+  const std::uint32_t fp32_mant = bits & 0x7FFFFFu;
+  const std::uint32_t m3 = fp32_mant >> 20;
+  const std::uint32_t rem = fp32_mant & 0xFFFFFu;
+  const std::uint32_t round_up = (rem > 0x80000u || (rem == 0x80000u && (m3 & 1u))) ? 1u : 0u;
+  std::uint32_t out = (static_cast<std::uint32_t>(fp32_exp + 7) << 3) | m3;
+  out += round_up;
+  return static_cast<std::uint8_t>(out > 0x7Eu ? 0x7Eu : out);
+}
+
+H3_NVFP4_HD float decode_e4m3(std::uint8_t code) {
+  const float mag = decode_ue4m3(static_cast<std::uint8_t>(code & 0x7Fu));
+  return (code & 0x80u) ? -mag : mag;
+}
+
+H3_NVFP4_HD std::uint8_t encode_e4m3(float x) {
+  const std::uint32_t bits = float_to_bits(x);
+  const std::uint8_t sign = static_cast<std::uint8_t>((bits >> 24) & 0x80u);
+  const float a = bits_to_float(bits & 0x7FFFFFFFu);
+  return static_cast<std::uint8_t>(sign | encode_ue4m3(a));
+}
+
+H3_NVFP4_HD std::uint8_t encode_ue8m0_ceil(float x) {
+  if (!(x > 0.0f)) return 127u;
+  const std::uint32_t bits = float_to_bits(x);
+  const std::uint32_t exp = (bits >> 23) & 0xFFu;
+  const std::uint32_t mant = bits & 0x7FFFFFu;
+  if (exp == 0u) return (mant > 0x400000u) ? 1u : 0u;
+  const std::uint32_t e = exp + (mant != 0u ? 1u : 0u);
+  return static_cast<std::uint8_t>(e > 254u ? 254u : e);
+}
+
+H3_NVFP4_HD float decode_ue8m0(std::uint8_t e) {
+  if (e == 255u) return bits_to_float(0x7fc00000u);
+  if (e == 0u) return bits_to_float(0x00400000u);
+  return bits_to_float(static_cast<std::uint32_t>(e) << 23);
+}
+
+H3_NVFP4_HD std::uint32_t pack_sf4(std::uint8_t s0, std::uint8_t s1, std::uint8_t s2, std::uint8_t s3) {
+  return static_cast<std::uint32_t>(s0) | (static_cast<std::uint32_t>(s1) << 8) |
+         (static_cast<std::uint32_t>(s2) << 16) | (static_cast<std::uint32_t>(s3) << 24);
+}
+
+// SM120 m16n8k64 scale_vec::4X (tidA=0, tidB=0): A row = (lane>>2) + (lane&1)*8, B row = lane>>2.
+H3_NVFP4_HD int sf_a_row(int lane) { return (lane >> 2) + (lane & 1) * 8; }
+H3_NVFP4_HD int sf_b_row(int lane) { return lane >> 2; }
+
+H3_NVFP4_HD void hadamard16(float (&v)[16]) {
+  H3_NVFP4_UNROLL
+  for (int i = 0; i < 16; i += 2) {
+    const float a = v[i], b = v[i + 1];
+    v[i] = a + b;
+    v[i + 1] = a - b;
+  }
+  H3_NVFP4_UNROLL
+  for (int i = 0; i < 16; i += 4) {
+    H3_NVFP4_UNROLL
+    for (int j = 0; j < 2; ++j) {
+      const float a = v[i + j], b = v[i + j + 2];
+      v[i + j] = a + b;
+      v[i + j + 2] = a - b;
+    }
+  }
+  H3_NVFP4_UNROLL
+  for (int i = 0; i < 16; i += 8) {
+    H3_NVFP4_UNROLL
+    for (int j = 0; j < 4; ++j) {
+      const float a = v[i + j], b = v[i + j + 4];
+      v[i + j] = a + b;
+      v[i + j + 4] = a - b;
+    }
+  }
+  H3_NVFP4_UNROLL
+  for (int j = 0; j < 8; ++j) {
+    const float a = v[j], b = v[j + 8];
+    v[j] = (a + b) * 0.25f;
+    v[j + 8] = (a - b) * 0.25f;
+  }
+}
+
+H3_NVFP4_HD std::uint8_t choose_sf_4over6(const float (&v)[16], float blk_max, float s2) {
+  const std::uint8_t sf6 = encode_ue4m3(blk_max / (k_e2m1_max * s2));
+  const std::uint8_t sf4 = encode_ue4m3(blk_max / (4.0f * s2));
+  if (sf4 == sf6) return sf6;
+  auto block_mse = [&](std::uint8_t sf) {
+    const float eff = decode_ue4m3(sf) * s2;
+    const float inv = eff > 0.0f ? (1.0f / eff) : 0.0f;
+    float mse = 0.0f;
+    H3_NVFP4_UNROLL
+    for (int j = 0; j < k_block_elems; ++j) {
+      const float d = decode_e2m1(encode_e2m1(v[j] * inv)) * eff - v[j];
+      mse += d * d;
+    }
+    return mse;
+  };
+  return (block_mse(sf4) < block_mse(sf6)) ? sf4 : sf6;
+}
+
+H3_NVFP4_HD std::uint8_t choose_sf_weighted(const float (&v)[16], const float (&a_sq)[16], float blk_max, float s2) {
+  constexpr float k_divs[3] = {6.0f, 5.0f, 4.0f};
+  std::uint8_t best_sf = encode_ue4m3(blk_max / (k_e2m1_max * s2));
+  float best_err = 3.4e38f;
+  std::uint8_t tried[3] = {0u, 0u, 0u};
+  int n_tried = 0;
+  H3_NVFP4_UNROLL
+  for (int c = 0; c < 3; ++c) {
+    const std::uint8_t sf = encode_ue4m3(blk_max / (k_divs[c] * s2));
+    bool seen = false;
+    for (int t = 0; t < n_tried; ++t) {
+      if (tried[t] == sf) seen = true;
+    }
+    if (seen) continue;
+    tried[n_tried++] = sf;
+    const float eff = decode_ue4m3(sf) * s2;
+    const float inv = eff > 0.0f ? (1.0f / eff) : 0.0f;
+    float err = 0.0f;
+    H3_NVFP4_UNROLL
+    for (int j = 0; j < k_block_elems; ++j) {
+      const float d = decode_e2m1(encode_e2m1(v[j] * inv)) * eff - v[j];
+      err += a_sq[j] * d * d;
+    }
+    if (err < best_err) {
+      best_err = err;
+      best_sf = sf;
+    }
+  }
+  return best_sf;
+}
+
+H3_NVFP4_HD int scale_row_stride(int rows) { return (rows + 3) & ~3; }
+H3_NVFP4_HD int mxfp8_scale_stride(int rows) { return (rows + 7) & ~7; }
+H3_NVFP4_HD int scale_k64_count(int cols) { return (cols + k_mma_k - 1) / k_mma_k; }
+
+}
+
+#undef H3_NVFP4_HD
+#undef H3_NVFP4_UNROLL
