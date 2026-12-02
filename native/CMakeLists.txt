@@ -168,6 +168,8 @@ endif()
 
 # Standalone pure-CUDA W4A4 shared library (ComfyUI-Tela): static cudart, zero libtorch, zero Python.
 add_library(tela_w4a4 SHARED
+  src/core/check.cpp
+  src/core/os.cpp
   src/kernels/linear/int4_quant.cu
   src/kernels/linear/int4_gemm.cu
   src/kernels/linear/w4a8_gemm.cu
