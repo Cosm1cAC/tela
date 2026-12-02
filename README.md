@@ -156,7 +156,7 @@ curl -s -X POST http://127.0.0.1:8765/render -H "Content-Type: application/json"
 
 ## Benchmarks
 
-Both charts below compare `tela v0.3.1` against ComfyUI 0.45 in identical dense mode with `--spark off` on an idle RTX 4090 at 400 W.
+Both charts below compare `tela` against ComfyUI 0.45 in identical dense mode with `--spark off` on an idle RTX 4090 at 400 W.
 
 <p align="center">
   <img src="docs/assets/fig_speedup_vs_comfyui.png" alt="ComfyUI 0.45 vs tela Speed and Peak VRAM Across Modalities on RTX 4090" width="100%">
@@ -175,19 +175,6 @@ Turning on built-in Spark sparse attention adds a large extra speedup on top of 
 | **ComfyUI 0.45 INT8 Dense** | `21.0 GB` · `23.3 GiB` peak | `34.6 s` · `48.5 s` E2E | — | `248.6 s` · 10 s dense | — | `4.41 s` aimdo |
 | **`tela` `dit=int8` Oracle** | `21.0 GB` | `27.89 s` · `34.60 s` E2E · `1.40×` | `0.1795` | `116.6 s` | `0.599` | **`1.81 s`** fresh |
 | **★ `tela` `dit=w4a8` HQ** | **`11.9 GB`** · `−43.9%` | `33.43 s` fold / `39.97 s` branch | **`0.2772`** | `132.5 s` | **`0.470`** · `−31.6%` | **`1.13 s`** / **`1.24 s`** |
-
-### `v0.3.0` vs `v0.3.1` Zero-Contention RTX 4090 Gains
-
-Measured on an idle RTX 4090 at `736×1312` with 6-step [Pika Flex](https://huggingface.co/Pika-Labs/Pika-H3-Flex) LoRA and stereo audio. `v0.3.1` introduces a unified 3-stage `W4A8` GEMM, zero-copy `mmap` text weights, preserved DiT fusions under `:branch` LoRA, and cached cuBLASLt plans.
-
-| Workload | Mode | `v0.3.0` DiT | `v0.3.1` DiT | `v0.3.0` Encode | `v0.3.1` Encode | Peak VRAM | End-to-End Wall |
-|---|---|---:|---:|---:|---:|---:|---:|
-| **3 s · 73 f T2V + Audio** | `INT8` Dense `:fold` | `19.5 s` | **`19.2 s`** | `62.2 s` | **`3.5 s`** · `17.8×` | `21.87 → 23.11 GiB` | `104.8 s →` **`94.9 s`** |
-| **3 s · 73 f T2V + Audio** | `W4A8` Spark `:branch` | — | **`20.3 s`** | — | **`2.8 s`** | **`17.13 GiB`** | **`31.2 s`** |
-| **5 s · 124 f T2V + Audio** | `W4A8` Spark `:branch` | `44.0 s` | **`39.1 s`** · `−11.1%` | `23.4 s` | **`7.9 s`** · `3.0×` | **`17.13 GiB`** | `80.9 s →` **`59.8 s`** · `−26.1%` |
-| **10 s · 243 f T2V + Audio** | `W4A8` Spark `:branch` | `108.8 s` | **`98.8 s`** · `−9.2%` | `16.2 s` | **`4.0 s`** · `4.0×` | `19.76 →` **`17.24 GiB`** | `139.7 s →` **`123.0 s`** · `−12.0%` |
-
-`DiT` is denoising compute time, `Encode` is Qwen3-VL 32B prompt encoding time, and `End-to-End Wall` covers cold CLI launch through MP4 muxing.
 
 ---
 
