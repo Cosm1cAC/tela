@@ -2,37 +2,27 @@
 
 #include "core/check.h"
 #include "core/math.h"
-#include "kernels/linear/convrot.cuh"
 
 #include <cstddef>
 
 namespace h3::vae {
 namespace {
 
-__device__ __forceinline__ void load_f4x4(const float* p, float (&dst)[16]) {
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const float4 f = reinterpret_cast<const float4*>(p)[i];
-    dst[4 * i] = f.x, dst[4 * i + 1] = f.y, dst[4 * i + 2] = f.z, dst[4 * i + 3] = f.w;
-  }
-}
-
 __global__ void __launch_bounds__(128)
 add_scaled_rms_norm_quant_kernel(__half* __restrict__ x, const __nv_bfloat16* __restrict__ y,
                                  const float* __restrict__ scale, const float* __restrict__ next_norm,
                                  std::int8_t* __restrict__ q_codes, float* __restrict__ q_scale) {
-  __shared__ float smem[8 * linear::k_convrot_group16_smem_stride];
-  __shared__ float wbuf_ss[4], wbuf_peak[4];
-  const int row = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int hw = tid >> 4, t = tid & 15;
-  const unsigned half_mask = (lane < 16) ? 0x0000ffffu : 0xffff0000u;
-  const int col0 = tid * 16;
-
+  const int row = blockIdx.x, tid = threadIdx.x, col0 = tid * 16;
   uint4* x_vec = reinterpret_cast<uint4*>(x + std::size_t(row) * k_dec_dim + col0);
   const uint4* y_vec = reinterpret_cast<const uint4*>(y + std::size_t(row) * k_dec_dim + col0);
   const uint4 x0 = x_vec[0], x1 = x_vec[1], y0 = y_vec[0], y1 = y_vec[1];
   float sc[16];
-  load_f4x4(scale + col0, sc);
+  const float4* sc4 = reinterpret_cast<const float4*>(scale + col0);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float4 f = sc4[i];
+    sc[4 * i] = f.x, sc[4 * i + 1] = f.y, sc[4 * i + 2] = f.z, sc[4 * i + 3] = f.w;
+  }
 
   float v[16], ss = 0.f;
   uint4 ox[2];
@@ -55,38 +45,7 @@ add_scaled_rms_norm_quant_kernel(__half* __restrict__ x, const __nv_bfloat16* __
   x_vec[0] = ox[0];
   x_vec[1] = ox[1];
   if (!next_norm) return;
-
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(k_all_lanes, ss, off);
-  if (lane == 0) wbuf_ss[warp] = ss;
-  __syncthreads();
-  const float total_ss = wbuf_ss[0] + wbuf_ss[1] + wbuf_ss[2] + wbuf_ss[3];
-  const float rstd = rsqrtf(total_ss * (1.f / float(k_dec_dim)) + k_dec_eps);
-
-  float nw[16];
-  load_f4x4(next_norm + col0, nw);
-#pragma unroll
-  for (int i = 0; i < 16; ++i) v[i] *= rstd * nw[i];
-
-  linear::rotate_group16(v, smem + hw * linear::k_convrot_group16_smem_stride, t, half_mask);
-
-  float peak = 0.f;
-#pragma unroll
-  for (int i = 0; i < 16; ++i) peak = fmaxf(peak, fabsf(v[i]));
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) peak = fmaxf(peak, __shfl_xor_sync(k_all_lanes, peak, off));
-  if (lane == 0) wbuf_peak[warp] = peak;
-  __syncthreads();
-  const float row_peak = fmaxf(fmaxf(wbuf_peak[0], wbuf_peak[1]), fmaxf(wbuf_peak[2], wbuf_peak[3]));
-  const float top = fmaxf(row_peak, 1e-30f), inv = 127.f / top;
-  if (tid == 0) q_scale[row] = top / 127.f;
-
-  uint4 packed;
-  std::int8_t* dst = reinterpret_cast<std::int8_t*>(&packed);
-#pragma unroll
-  for (int i = 0; i < 16; ++i)
-    dst[i] = static_cast<std::int8_t>(fminf(127.f, fmaxf(-127.f, rintf(v[i] * inv))));
-  reinterpret_cast<uint4*>(q_codes + std::size_t(row) * k_dec_dim)[tid] = packed;
+  rms_norm_convrot_quant_int8(v, ss, row, next_norm, q_codes, q_scale);
 }
 
 template <int GroupSize>
@@ -153,14 +112,10 @@ quantize_weight_w4a4_kernel(const float* __restrict__ w, int rows, int cols, std
   if (lane_in_grp == 0) s_out_gn[std::size_t(g) * rows + row] = best_sh;
 }
 
-template <int GroupSize>
 __global__ void __launch_bounds__(256)
 rms_norm_quant_int4_kernel(const __half* __restrict__ x, const float* __restrict__ norm_w,
                            std::uint8_t* __restrict__ q_codes, __half* __restrict__ q_scale_gn, int scale_stride) {
-  constexpr int kLanes = GroupSize / 8;
   const int row = blockIdx.x, tid = threadIdx.x;
-  const int grp = tid / kLanes, lane_in_grp = tid & (kLanes - 1), col0 = tid * 8;
-
   const uint4 xraw = reinterpret_cast<const uint4*>(x + std::size_t(row) * k_dec_dim)[tid];
   const __half2* xh = reinterpret_cast<const __half2*>(&xraw);
   float v[8], ss = 0.f;
@@ -170,20 +125,7 @@ rms_norm_quant_int4_kernel(const __half* __restrict__ x, const float* __restrict
     v[2 * i] = xf.x, v[2 * i + 1] = xf.y;
     ss += xf.x * xf.x + xf.y * xf.y;
   }
-  __shared__ float wbuf[8];
-  const float total_ss = block_reduce_sum_8(ss, wbuf);
-  const float rstd = rsqrtf(total_ss * (1.f / float(k_dec_dim)) + k_dec_eps);
-
-  const float4 n0 = *reinterpret_cast<const float4*>(norm_w + col0);
-  const float4 n1 = *reinterpret_cast<const float4*>(norm_w + col0 + 4);
-  const float nw[8] = {n0.x, n0.y, n0.z, n0.w, n1.x, n1.y, n1.z, n1.w};
-#pragma unroll
-  for (int j = 0; j < 8; ++j) v[j] *= rstd * nw[j];
-  walsh_hadamard_w4<GroupSize>(v, lane_in_grp);
-  __half sh;
-  const std::uint32_t packed = pack_int4_group<GroupSize>(v, 1.0f, sh);
-  reinterpret_cast<std::uint32_t*>(q_codes + std::size_t(row) * (k_dec_dim / 2))[tid] = packed;
-  if (lane_in_grp == 0) q_scale_gn[std::size_t(grp) * scale_stride + row] = sh;
+  rms_norm_quant_int4_128(v, ss, row, norm_w, q_codes, q_scale_gn, scale_stride);
 }
 
 }
@@ -206,7 +148,7 @@ void launch_quantize_weight_w4a4(const float* w_f32, int rows, int cols, int gro
 
 void launch_rms_norm_quant_int4(int rows, int, const __half* x, const float* norm_w,
                                 std::uint8_t* q_codes, __half* q_scale_gn, int scale_stride, cudaStream_t stream) {
-  rms_norm_quant_int4_kernel<128><<<rows, 256, 0, stream>>>(x, norm_w, q_codes, q_scale_gn, scale_stride);
+  rms_norm_quant_int4_kernel<<<rows, 256, 0, stream>>>(x, norm_w, q_codes, q_scale_gn, scale_stride);
   CUDA_CHECK(cudaGetLastError());
 }
 

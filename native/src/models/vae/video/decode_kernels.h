@@ -61,6 +61,8 @@ struct alignas(8) TileCover {
 void launch_dec_attend_quant(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
                              std::uint8_t* q_out, __half* s_out, int s_out_stride, cudaStream_t stream,
                              TileShareGather gather = {});
+void launch_dec_attend_bf16(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
+                            __nv_bfloat16* out, cudaStream_t stream, TileShareGather gather = {});
 
 void launch_dec_w4a4_swiglu_quant(const std::uint8_t* q_x, const __half* s_x, int s_x_stride,
                                   const std::uint8_t* q_w, const __half* s_w, const __nv_bfloat16* bias,
@@ -81,11 +83,20 @@ void launch_layernorm_patches(const __half* x, int total_patches, int num_patche
                               const float* weight, const float* bias, __half* out, cudaStream_t stream);
 void launch_unpatchify_kept(const float* proj, const float* bias, const int* kept_frames, int kept_count, int n_tiles,
                             int T, int H, int W, __half* out, cudaStream_t stream, int t_off = 0, int t_cnt = 0);
-void launch_tileshare_blend_x_norm_quant_int4(const __half* x_tile, const int* ts_offsets, const TileCover* ts_covers,
-                                              int tg, int B, int T, int h_lat, int w_lat, int tile_hw, int rows_per_tile,
-                                              int total_tiles, const float* norm_w, float* x_accum_f32, __half* x_shared,
-                                              std::uint8_t* q_codes, __half* q_scale_gn, int scale_stride,
-                                              cudaStream_t stream);
+struct TileShareBlend {
+  const __half* x_tile = nullptr;
+  const int* offsets = nullptr;
+  const TileCover* covers = nullptr;
+  int tg = 0, B = 0, T = 0, h_lat = 0, w_lat = 0, tile_hw = 0, rows_per_tile = 0, total_tiles = 0;
+  const float* norm_w = nullptr;
+  float* accum_f32 = nullptr;
+  __half* x_shared = nullptr;
+};
+
+void launch_tileshare_blend_norm_quant(const TileShareBlend& blend, std::uint8_t* q_codes, __half* q_scale_gn,
+                                       int scale_stride, cudaStream_t stream);
+void launch_tileshare_blend_norm_quant(const TileShareBlend& blend, std::int8_t* q_codes, float* q_scale,
+                                       cudaStream_t stream);
 void launch_unpatchify_tile_f32(const float* proj, const float* bias, int T, int H, int W, float* out,
                                 cudaStream_t stream);
 void launch_blend_strip_y(const __half* strip, __half* tile, int FC, int th, int tw, int oy, int full_w, int x0,

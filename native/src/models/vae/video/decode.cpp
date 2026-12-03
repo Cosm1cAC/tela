@@ -5,6 +5,7 @@
 #include "core/arena.h"
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/log.h"
 #include "core/math.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
@@ -293,7 +294,7 @@ DecodeScratch carve_decode(Bump& b, const DecodePlan& p, std::size_t static_byte
   else s.dev_ring = b.alloc<std::byte>(std::size_t(k_ring_slots) * slot_bytes);
   s.dev_blas_ws = b.alloc<std::byte>(k_blas_ws_bytes);
   if (!p.single_tile) s.dev_prev_overlap = b.alloc<__half>(std::size_t(k_frame_overlap) * k_rgb_channels * p.H * p.W);
-  const std::size_t rope_rows = is_int4 ? std::size_t(p.rows_per_tile) : std::size_t(p.total_rows);
+  const std::size_t rope_rows = (is_int4 || p.tileshare) ? std::size_t(p.rows_per_tile) : std::size_t(p.total_rows);
   s.buf_rope = b.alloc<float2>(rope_rows * k_dec_rope_pairs);
   s.buf_segs = b.alloc<std::int32_t>(std::size_t(p.B_max + 1));
   if (!p.single_tile) {
@@ -317,24 +318,28 @@ DecodeScratch carve_decode(Bump& b, const DecodePlan& p, std::size_t static_byte
 
     const bool micro_batch = (p.B_max < p.total_tiles);
     const int max_rows = std::max(p.total_rows, p.n_shared);
+    const int ff_cap = std::min(p.ff_rows, max_rows);
     Bump p1 = b.fork();
     s.buf_x = p1.alloc<__half>(std::size_t(p.total_rows) * k_dec_dim);
-    const std::size_t coded_b = linear::int4::coded_bytes(linear::Input::plain, max_rows, k_dec_dim, 0, k_w4_out_group);
+    const std::size_t coded_b = is_int4
+        ? linear::int4::coded_bytes(linear::Input::plain, max_rows, k_dec_dim, 0, k_w4_out_group)
+        : linear::int8::coded_bytes(linear::Input::plain, max_rows, k_dec_dim);
     s.buf_coded_a = p1.alloc<std::byte>(coded_b);
-    s.buf_coded_b = p1.alloc<std::byte>(coded_b);
+    s.buf_coded_b = is_int4 ? p1.alloc<std::byte>(coded_b) : s.buf_coded_a;
     std::size_t qkv_b = std::size_t(max_rows) * k_dec_qkv_dim * sizeof(__nv_bfloat16);
-    const std::size_t qkv_tile_b = round_up(std::size_t(p.total_rows) * k_dec_qkv_dim * sizeof(__nv_bfloat16), std::size_t(256));
-    if (micro_batch) {
-
-      qkv_b = std::max(qkv_b, qkv_tile_b + std::size_t(p.n_shared) * k_dec_dim * sizeof(float));
-    }
+    if (!is_int4) qkv_b = std::max(qkv_b, std::size_t(ff_cap) * k_dec_ff_dim * sizeof(__nv_bfloat16));
+    const std::size_t qkv_tile_b = round_up(
+        std::max(std::size_t(p.total_rows) * k_dec_qkv_dim * sizeof(__nv_bfloat16),
+                 is_int4 ? std::size_t(0) : std::size_t(p.ff_rows) * k_dec_ff_dim * sizeof(__nv_bfloat16)),
+        std::size_t(256));
+    if (micro_batch) qkv_b = std::max(qkv_b, qkv_tile_b + std::size_t(p.n_shared) * k_dec_dim * sizeof(float));
     std::byte* qkv_raw = p1.alloc<std::byte>(qkv_b);
     s.buf_qkv = reinterpret_cast<__nv_bfloat16*>(qkv_raw);
     if (micro_batch) s.buf_x_accum = reinterpret_cast<float*>(qkv_raw + qkv_tile_b);
-    const int ff_cap = std::min(p.ff_rows, max_rows);
     const std::size_t attn_b = std::max(
-        std::size_t(p.total_rows) * k_dec_dim * sizeof(__nv_bfloat16),
-        linear::int4::coded_bytes(linear::Input::plain, ff_cap, k_dec_ff_dim, 0, k_w4_group));
+        std::size_t(is_int4 ? p.total_rows : max_rows) * k_dec_dim * sizeof(__nv_bfloat16),
+        is_int4 ? linear::int4::coded_bytes(linear::Input::plain, ff_cap, k_dec_ff_dim, 0, k_w4_group)
+                : linear::int8::coded_bytes(linear::Input::plain, ff_cap, k_dec_ff_dim));
     s.buf_attn = reinterpret_cast<__nv_bfloat16*>(p1.alloc<std::byte>(attn_b));
     s.buf_attn_ws = p1.alloc<std::byte>(dec_attn_workspace_bytes(p.attn_batch, p.rows_per_tile));
 
@@ -404,8 +409,7 @@ struct DecodeChoice {
 
 DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t static_bytes, std::size_t slot_bytes,
                                   bool is_int4, std::size_t limit, bool need_f32) {
-  const bool want_ts = is_int4;
-  const DecodePlan full = make_decode_plan(t, h_lat, w_lat, false, k_max_tile_batch, k_ff_tile_slice, want_ts, 0);
+  const DecodePlan full = make_decode_plan(t, h_lat, w_lat, false, k_max_tile_batch, k_ff_tile_slice, true, 0);
   const std::size_t full_bytes = measure_decode(full, static_bytes, slot_bytes, true, is_int4, need_f32);
   if (limit == 0 || full_bytes <= limit) return {full, true, full_bytes};
 
@@ -420,7 +424,7 @@ DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t stati
   };
 
   DecodeChoice choice{};
-  if (want_ts && full.tileshare) {
+  if (full.tileshare) {
 
     const std::size_t ts_cap = (limit <= (std::size_t(1024) << 20)) ? std::min(limit, std::size_t(800) << 20) : limit;
     auto try_ts = [&](bool resident, int b_lim, int ff_lim, int proj_t) -> bool {
@@ -561,67 +565,94 @@ void run_layer_int4(int l, const StaticWeights& sw, const LayerWeights& lw, cons
                       std::min(ff_slice, B) * rows_per_tile, next_n1, stream);
 }
 
-void run_layer_int8(int l, const StaticWeights& sw, const LayerWeights& lw, const DecodeScratch& ws,
-                    std::byte* buf_cur, std::byte* buf_alt, int B, int ff_slice, int rows_per_tile, int total_rows,
-                    cudaStream_t stream) {
+void run_layer_int8_tail(int l, const StaticWeights& sw, const LayerWeights& lw, const DecodeScratch& ws,
+                         __half* x_buf, const linear::int8::CodedBuf& cur8, const linear::int8::CodedBuf& alt8,
+                         int rows, int ff_cap, const float* next_n1, cudaStream_t stream) {
   const std::size_t vec_off = std::size_t(l) * k_dec_dim;
-  const float* next_n1 = (l + 1 < k_dec_layers) ? (sw.norm1 + std::size_t(l + 1) * k_dec_dim) : nullptr;
-  const linear::int8::CodedBuf cur8 = linear::int8::coded_at(buf_cur, total_rows, k_dec_dim);
-  const linear::int8::CodedBuf alt8 = linear::int8::coded_at(buf_alt, total_rows, k_dec_dim);
-
-  linear::int8::multiply(cur8.view(), lw.qkv, ws.buf_qkv, stream);
-  flash::attend({.q = ws.buf_qkv, .k = ws.buf_qkv + k_dec_head_dim, .v = ws.buf_qkv + 2 * k_dec_head_dim,
-                 .row_stride = k_dec_qkv_dim, .head_stride = 3 * k_dec_head_dim, .rows = total_rows,
-                 .q_heads = k_dec_heads, .kv_heads = k_dec_heads, .head_dim = k_dec_head_dim,
-                 .norm = flash::Norm::rms, .eps = k_dec_eps, .rope = ws.buf_rope, .rope_pairs = k_dec_rope_pairs,
-                 .mask = flash::Mask::full, .segments = ws.buf_segs, .segment_count = B, .out = ws.buf_attn}, stream);
   const linear::Coded out_in =
-      linear::int8::quantize(linear::Input::plain, ws.buf_attn, total_rows, k_dec_dim, cur8.codes, stream);
+      linear::int8::quantize(linear::Input::plain, ws.buf_attn, rows, k_dec_dim, cur8.codes, stream);
   linear::int8::multiply(out_in, lw.out, ws.buf_qkv, stream);
-  launch_add_scaled_norm_quant(total_rows, ws.buf_x, ws.buf_qkv, sw.scale1 + vec_off, sw.norm2 + vec_off,
+  launch_add_scaled_norm_quant(rows, x_buf, ws.buf_qkv, sw.scale1 + vec_off, sw.norm2 + vec_off,
                                cur8.codes, cur8.scale, stream);
-
-  const int slice_tiles = std::min(ff_slice, B);
-  for (int t0 = 0; t0 < B; t0 += slice_tiles) {
-    const int nt = std::min(slice_tiles, B - t0), r0 = t0 * rows_per_tile, sr = nt * rows_per_tile;
+  for (int r0 = 0; r0 < rows; r0 += ff_cap) {
+    const int sr = std::min(ff_cap, rows - r0);
     linear::int8::multiply_swiglu({cur8.codes + std::size_t(r0) * k_dec_dim, cur8.scale + r0, sr, k_dec_dim},
                                   lw.w1, ws.buf_qkv, stream);
     const linear::Coded w2_in =
         linear::int8::quantize(linear::Input::plain, ws.buf_qkv, sr, k_dec_ff_dim, ws.buf_attn, stream);
     linear::int8::multiply(w2_in, lw.w2, ws.buf_qkv, stream);
-    launch_add_scaled_norm_quant(sr, ws.buf_x + std::size_t(r0) * k_dec_dim, ws.buf_qkv, sw.scale2 + vec_off, next_n1,
+    launch_add_scaled_norm_quant(sr, x_buf + std::size_t(r0) * k_dec_dim, ws.buf_qkv, sw.scale2 + vec_off, next_n1,
                                  next_n1 ? (alt8.codes + std::size_t(r0) * k_dec_dim) : nullptr,
                                  next_n1 ? (alt8.scale + r0) : nullptr, stream);
   }
 }
 
-void run_layer_int4_tileshare(int l, const StaticWeights& sw, const LayerWeights& lw, const DecodeScratch& ws,
-                              std::byte* buf_cur, std::byte* buf_alt, const DecodePlan& p, int ct, int rows_per_tile,
-                              int n_shared, cudaStream_t stream) {
-  const float* next_n1 = (l + 1 < k_dec_layers) ? (sw.norm1 + std::size_t(l + 1) * k_dec_dim) : nullptr;
-  const CodedInt4Buf cur4 = coded_int4_at(buf_cur, n_shared, k_dec_dim, k_w4_group);
-  const CodedInt4Buf out4 = coded_int4_at(buf_cur, n_shared, k_dec_dim, k_w4_out_group);
-  const CodedInt4Buf alt4 = coded_int4_at(buf_alt, n_shared, k_dec_dim, k_w4_group);
+void run_layer_int8(int l, const StaticWeights& sw, const LayerWeights& lw, const DecodeScratch& ws,
+                    std::byte* buf_cur, std::byte* buf_alt, int B, int ff_slice, int rows_per_tile, int total_rows,
+                    cudaStream_t stream, bool quant_attn = false, bool quant_next = true, int attn_batch = 0) {
+  const float* next_n1 = (quant_next && l + 1 < k_dec_layers) ? (sw.norm1 + std::size_t(l + 1) * k_dec_dim) : nullptr;
+  const linear::int8::CodedBuf cur8 = linear::int8::coded_at(buf_cur, total_rows, k_dec_dim);
+  const linear::int8::CodedBuf alt8 = linear::int8::coded_at(buf_alt, total_rows, k_dec_dim);
 
-  linear::int4::multiply(cur4.view(), lw.qkv, ws.buf_qkv, stream);
-
-  const int tile_hw = p.th_lat * p.tw_lat;
-  const int ab = std::max(1, std::min(p.attn_batch, p.B_max));
-  for (int tg = 0; tg < p.total_tiles; tg += ab) {
-    const int B = std::min(ab, p.total_tiles - tg);
-    const TileShareGather gather{
-        ws.dev_tile_yx + tg * 2,
-        ws.dev_ts_owned_counts + tg,
-        ws.dev_ts_owned_lyx + std::size_t(tg) * tile_hw,
-        p.max_owned,
-        tg, ct, p.h_lat, p.w_lat, p.th_lat, p.tw_lat};
-    launch_dec_attend_quant(ws.buf_qkv, ws.buf_rope, B, rows_per_tile, ws.buf_attn_ws,
-                            out4.codes, out4.scale, out4.stride, stream, gather);
+  linear::int8::multiply(cur8.view(), lw.qkv, ws.buf_qkv, stream);
+  if (quant_attn) {
+    const int ab = (attn_batch > 0) ? std::min(attn_batch, B) : B;
+    for (int t0 = 0; t0 < B; t0 += ab) {
+      const int nb = std::min(ab, B - t0), r0 = t0 * rows_per_tile;
+      launch_dec_attend_bf16(ws.buf_qkv + std::size_t(r0) * k_dec_qkv_dim, ws.buf_rope, nb, rows_per_tile,
+                             ws.buf_attn_ws, ws.buf_attn + std::size_t(r0) * k_dec_dim, stream);
+    }
+  } else {
+    flash::attend({.q = ws.buf_qkv, .k = ws.buf_qkv + k_dec_head_dim, .v = ws.buf_qkv + 2 * k_dec_head_dim,
+                   .row_stride = k_dec_qkv_dim, .head_stride = 3 * k_dec_head_dim, .rows = total_rows,
+                   .q_heads = k_dec_heads, .kv_heads = k_dec_heads, .head_dim = k_dec_head_dim,
+                   .norm = flash::Norm::rms, .eps = k_dec_eps, .rope = ws.buf_rope, .rope_pairs = k_dec_rope_pairs,
+                   .mask = flash::Mask::full, .segments = ws.buf_segs, .segment_count = B, .out = ws.buf_attn}, stream);
   }
-  run_layer_int4_tail(l, sw, lw, ws.buf_attn, ws.buf_x_shared, cur4, out4, alt4, n_shared,
-                      std::min(p.ff_rows, std::max(p.total_rows, p.n_shared)), next_n1, stream);
+  run_layer_int8_tail(l, sw, lw, ws, ws.buf_x, cur8, alt8, total_rows, std::min(ff_slice, B) * rows_per_tile,
+                      next_n1, stream);
 }
 
+template <bool IsInt4>
+void run_layer_tileshare(int l, const StaticWeights& sw, const LayerWeights& lw, const DecodeScratch& ws,
+                         std::byte* buf_cur, std::byte* buf_alt, const DecodePlan& p, int ct, int rows_per_tile,
+                         int n_shared, cudaStream_t stream) {
+  const float* next_n1 = (l + 1 < k_dec_layers) ? (sw.norm1 + std::size_t(l + 1) * k_dec_dim) : nullptr;
+  const int tile_hw = p.th_lat * p.tw_lat;
+  const int ab = std::max(1, std::min(p.attn_batch, p.B_max));
+  const int raw_ff = std::min(p.ff_rows, std::max(p.total_rows, p.n_shared));
+  auto attend_all = [&](auto&& launch_attn) {
+    for (int tg = 0; tg < p.total_tiles; tg += ab) {
+      const int B = std::min(ab, p.total_tiles - tg);
+      const TileShareGather gather{
+          ws.dev_tile_yx + tg * 2, ws.dev_ts_owned_counts + tg, ws.dev_ts_owned_lyx + std::size_t(tg) * tile_hw,
+          p.max_owned, tg, ct, p.h_lat, p.w_lat, p.th_lat, p.tw_lat};
+      launch_attn(B, gather);
+    }
+  };
+  if constexpr (IsInt4) {
+    const CodedInt4Buf cur4 = coded_int4_at(buf_cur, n_shared, k_dec_dim, k_w4_group);
+    const CodedInt4Buf out4 = coded_int4_at(buf_cur, n_shared, k_dec_dim, k_w4_out_group);
+    const CodedInt4Buf alt4 = coded_int4_at(buf_alt, n_shared, k_dec_dim, k_w4_group);
+    linear::int4::multiply(cur4.view(), lw.qkv, ws.buf_qkv, stream);
+    attend_all([&](int B, const TileShareGather& g) {
+      launch_dec_attend_quant(ws.buf_qkv, ws.buf_rope, B, rows_per_tile, ws.buf_attn_ws,
+                              out4.codes, out4.scale, out4.stride, stream, g);
+    });
+    run_layer_int4_tail(l, sw, lw, ws.buf_attn, ws.buf_x_shared, cur4, out4, alt4, n_shared, raw_ff, next_n1, stream);
+  } else {
+    const linear::int8::CodedBuf cur8 = linear::int8::coded_at(buf_cur, n_shared, k_dec_dim);
+    const linear::int8::CodedBuf alt8 = linear::int8::coded_at(buf_alt, n_shared, k_dec_dim);
+    linear::int8::multiply(cur8.view(), lw.qkv, ws.buf_qkv, stream);
+    attend_all([&](int B, const TileShareGather& g) {
+      launch_dec_attend_bf16(ws.buf_qkv, ws.buf_rope, B, rows_per_tile, ws.buf_attn_ws, ws.buf_attn, stream, g);
+    });
+    const int ff_cap = (raw_ff >= n_shared) ? n_shared : std::max(8, (raw_ff / 8) * 8);
+    run_layer_int8_tail(l, sw, lw, ws, ws.buf_x_shared, cur8, alt8, n_shared, ff_cap, next_n1, stream);
+  }
+}
+
+template <bool IsInt4>
 void run_chunk_tileshare(Ring* ring, const CudaEvent* layer_ready, int ch, int& piece_idx, const DecodePlan& p,
                          const DecodeScratch& ws, std::size_t static_bytes, std::size_t slot_bytes, int t_slice,
                          int ct, int kept_count, cudaStream_t stream) {
@@ -638,6 +669,17 @@ void run_chunk_tileshare(Ring* ring, const CudaEvent* layer_ready, int ch, int& 
   const StaticWeights sw = carve_static(sb);
   std::byte *buf_cur = ws.buf_coded_a, *buf_alt = ws.buf_coded_b;
 
+  auto with_layer = [&](int l, bool wait_ready, auto&& fn) {
+    if (wait_ready && layer_ready) CUDA_CHECK(cudaStreamWaitEvent(stream, layer_ready[l].ev, 0));
+    const int piece = piece_idx++;
+    std::byte* layer_ptr = ws.dev_layers ? (ws.dev_layers + std::size_t(l) * slot_bytes)
+                                         : const_cast<std::byte*>(ring->acquire(piece));
+    Bump lb = Bump::over(layer_ptr, slot_bytes);
+    fn(carve_layer(lb, IsInt4));
+    if (ring) ring->release(piece);
+    std::swap(buf_cur, buf_alt);
+  };
+
   for (int tg = 0; tg < p.total_tiles; tg += p.B_max) {
     const int B = std::min(p.B_max, p.total_tiles - tg);
     const int total_rows = B * rows_per_tile;
@@ -645,40 +687,42 @@ void run_chunk_tileshare(Ring* ring, const CudaEvent* layer_ready, int ch, int& 
                              p.h_lat, p.w_lat, p.th_lat, p.tw_lat, ws.dev_z, stream);
     buf_cur = ws.buf_coded_a;
     buf_alt = ws.buf_coded_b;
-    const CodedInt4Buf c0 = coded_int4_at(buf_cur, total_rows, k_dec_dim, k_w4_group);
-    launch_embed_norm0_quant_int4(ws.dev_z, B, ct, p.th_lat, p.tw_lat, true, sw, k_w4_group, ws.buf_x,
-                                  c0.codes, c0.scale, c0.stride, stream);
-
-    for (int l = 0; l < k_split; ++l) {
-      if (layer_ready && ch == 0 && tg == 0) CUDA_CHECK(cudaStreamWaitEvent(stream, layer_ready[l].ev, 0));
-      const int piece = piece_idx++;
-      std::byte* layer_ptr = ws.dev_layers ? (ws.dev_layers + std::size_t(l) * slot_bytes)
-                                           : const_cast<std::byte*>(ring->acquire(piece));
-      Bump lb = Bump::over(layer_ptr, slot_bytes);
-      const LayerWeights lw = carve_layer(lb, true);
-      run_layer_int4(l, sw, lw, ws, buf_cur, buf_alt, B, p.ff_slice, rows_per_tile, total_rows, stream,
-                      (l + 1 < k_split), p.attn_batch);
-      if (ring) ring->release(piece);
-      std::swap(buf_cur, buf_alt);
+    if constexpr (IsInt4) {
+      const CodedInt4Buf c0 = coded_int4_at(buf_cur, total_rows, k_dec_dim, k_w4_group);
+      launch_embed_norm0_quant_int4(ws.dev_z, B, ct, p.th_lat, p.tw_lat, true, sw, k_w4_group, ws.buf_x,
+                                    c0.codes, c0.scale, c0.stride, stream);
+    } else {
+      const linear::int8::CodedBuf c0 = linear::int8::coded_at(buf_cur, total_rows, k_dec_dim);
+      launch_embed_norm0_quant(ws.dev_z, B, ct, p.th_lat, p.tw_lat, true, sw, ws.buf_x, c0.codes, c0.scale, stream);
     }
 
-    const CodedInt4Buf cs = coded_int4_at(buf_cur, n_shared, k_dec_dim, k_w4_group);
-    launch_tileshare_blend_x_norm_quant_int4(ws.buf_x, ws.dev_ts_offsets, ws.dev_ts_covers, tg, B, ct, p.h_lat, p.w_lat,
-                                             tile_hw, rows_per_tile, p.total_tiles,
-                                             sw.norm1 + std::size_t(k_split) * k_dec_dim, ws.buf_x_accum,
-                                             ws.buf_x_shared, cs.codes, cs.scale, cs.stride, stream);
+    for (int l = 0; l < k_split; ++l) {
+      with_layer(l, ch == 0 && tg == 0, [&](const LayerWeights& lw) {
+        if constexpr (IsInt4)
+          run_layer_int4(l, sw, lw, ws, buf_cur, buf_alt, B, p.ff_slice, rows_per_tile, total_rows, stream,
+                         l + 1 < k_split, p.attn_batch);
+        else
+          run_layer_int8(l, sw, lw, ws, buf_cur, buf_alt, B, p.ff_slice, rows_per_tile, total_rows, stream,
+                         true, l + 1 < k_split, p.attn_batch);
+      });
+    }
+
+    const TileShareBlend blend{ws.buf_x, ws.dev_ts_offsets, ws.dev_ts_covers, tg, B, ct, p.h_lat, p.w_lat,
+                               tile_hw, rows_per_tile, p.total_tiles,
+                               sw.norm1 + std::size_t(k_split) * k_dec_dim, ws.buf_x_accum, ws.buf_x_shared};
+    if constexpr (IsInt4) {
+      const CodedInt4Buf cs = coded_int4_at(buf_cur, n_shared, k_dec_dim, k_w4_group);
+      launch_tileshare_blend_norm_quant(blend, cs.codes, cs.scale, cs.stride, stream);
+    } else {
+      const linear::int8::CodedBuf cs = linear::int8::coded_at(buf_cur, n_shared, k_dec_dim);
+      launch_tileshare_blend_norm_quant(blend, cs.codes, cs.scale, stream);
+    }
   }
 
   for (int l = k_split; l < k_dec_layers; ++l) {
-    if (layer_ready && ch == 0) CUDA_CHECK(cudaStreamWaitEvent(stream, layer_ready[l].ev, 0));
-    const int piece = piece_idx++;
-    std::byte* layer_ptr = ws.dev_layers ? (ws.dev_layers + std::size_t(l) * slot_bytes)
-                                         : const_cast<std::byte*>(ring->acquire(piece));
-    Bump lb = Bump::over(layer_ptr, slot_bytes);
-    const LayerWeights lw = carve_layer(lb, true);
-    run_layer_int4_tileshare(l, sw, lw, ws, buf_cur, buf_alt, p, ct, rows_per_tile, n_shared, stream);
-    if (ring) ring->release(piece);
-    std::swap(buf_cur, buf_alt);
+    with_layer(l, ch == 0, [&](const LayerWeights& lw) {
+      run_layer_tileshare<IsInt4>(l, sw, lw, ws, buf_cur, buf_alt, p, ct, rows_per_tile, n_shared, stream);
+    });
   }
 
   launch_layernorm_patches(ws.buf_x_shared, n_unique, n_unique, n_unique, sw.norm_out_w, sw.norm_out_b,
@@ -976,7 +1020,12 @@ struct Decoder::Impl {
     st.lat_slot ^= 1;
 
     if (p.tileshare) {
-      run_chunk_tileshare(st.ring, st.layer_ready, ch, st.pass_idx, p, ws, static_bytes, slot_bytes, t_slice, ct, kept_count, stream);
+      if (is_int4)
+        run_chunk_tileshare<true>(st.ring, st.layer_ready, ch, st.pass_idx, p, ws, static_bytes, slot_bytes, t_slice,
+                                  ct, kept_count, stream);
+      else
+        run_chunk_tileshare<false>(st.ring, st.layer_ready, ch, st.pass_idx, p, ws, static_bytes, slot_bytes, t_slice,
+                                   ct, kept_count, stream);
       if (ch == 0) st.ensure_out_u8();
     } else {
       const std::size_t tile_px_elems = std::size_t(kept_count) * k_rgb_channels * p.th * p.tw;
@@ -1141,6 +1190,8 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   DecodeChoice choice =
       select_decode_choice(t, h_lat, w_lat, impl_->static_bytes, impl_->slot_bytes, impl_->is_int4, limit, need_f32);
   DecodePlan& p = choice.plan;
+  if (!p.tileshare && p.total_tiles > 1)
+    log("[tela:perf]", "event=vae_tileshare_fallback reason=vram_budget impact=independent_tiles");
   const bool resident = choice.resident;
   Bump b = Bump::over(scratch, scratch_bytes);
   const DecodeScratch ws = carve_decode(b, p, impl_->static_bytes, impl_->slot_bytes, resident, impl_->is_int4, need_f32);
