@@ -144,12 +144,19 @@ int main() {
       check::require(shifted.pack.knots.empty(), "shift= clears stale preset knots");
       const auto kept = engine::parse(std::vector<std::string_view>{p_arg, "knots=1,0.4,0", "shift=10/2"});
       check::require(kept.pack.knots.size() == 3, "explicit knots= in same batch survives shift=");
+      const auto piflow_custom = engine::parse(
+          std::vector<std::string_view>{"sampler=piflow", "knots=0.99654,0.97188,0.91634,0.74295,0.0"});
+      check::require(piflow_custom.pack.sampler == model::Sampler::piflow &&
+                         piflow_custom.pack.knots.size() == 5 &&
+                         std::fabs(piflow_custom.pack.knots[0] - 0.99654f) < 1e-5f,
+                     "sampler=piflow preserves explicit knots=");
       std::filesystem::remove(preset);
     }
 
     // If a real pi-H3 DWD adapter is present under $H3_MODELS, verify all 544 tensors open cleanly.
     const std::filesystem::path models_dir = check::models_dir();
     for (const std::filesystem::path& real_adapter : {
+             models_dir.empty() ? std::filesystem::path{} : (models_dir / "loras/pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors"),
              models_dir.empty() ? std::filesystem::path{} : (models_dir / "loras/pi_h3_4step_dwd_adapter_int8_convrot.safetensors"),
          }) {
       if (!std::filesystem::exists(real_adapter)) continue;

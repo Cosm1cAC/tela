@@ -173,7 +173,7 @@ class Codecs {
 
 model::Request pack(const Encoded& encoded, const h3_inputs& inputs, const PackSettings& settings);
 
-std::vector<float> piflow_sigmas(int steps, float shift_video, float max_raw_t = 0.f,
-                                 float final_step_size_scale = 0.6f, float min_raw_t = 0.f);
+std::vector<float> piflow_sigmas(int steps, float shift_video, float max_raw_t = 1.f,
+                                 float final_step_size_scale = 0.5f, float min_raw_t = 0.f);
 
 }

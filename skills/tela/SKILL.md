@@ -46,12 +46,12 @@ mv /tmp/h3-nvfp4/dit/minimax-h3-*.safetensors "$TELA_MODELS/diffusion_models/"
 huggingface-cli download ostris/ostris_h3_image_vae ostris_h3_image_vae_fp16.safetensors --local-dir "$TELA_MODELS/vae"
 # Optional official fallback: Comfy-Org/MiniMax-H3-Image vae/minimax_h3_image_vae_fp16.safetensors -> $TELA_MODELS/vae/
 
-# Optional: FL2VA INT8 oracle + 8-step Turbo LoRA + Stanford pi-H3 DWD adapters
+# Optional: FL2VA INT8 oracle + 8-step Turbo LoRA + Stanford pi-H3 1.5 DWD adapters
 huggingface-cli download Comfy-Org/MiniMax-H3 \
   diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   loras/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors --local-dir "$TELA_MODELS"
 huggingface-cli download Lakonik/pi-H3 \
-  pi_h3_4step_dwd_adapter_int8_convrot.safetensors pi_h3_2step_dwd_adapter_int8_convrot.safetensors \
+  pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
   --local-dir "$TELA_MODELS/loras"
 ```
 
@@ -200,15 +200,15 @@ tela render \
   -o /abs/long_talking.mp4
 ```
 
-## Task 7: Decoder-Free Fast Video (`pi-H3` DWD)
+## Task 7: Decoder-Free Fast Video (`pi-H3 1.5` DWD)
 
-`--dwd-adapter` loads all 544 Stanford `pi-H3` tensors + `SolH3DWDHead` on `minimax_h3_fl2va_pruned_int8_convrot.safetensors` (0 Video VAE Decoder, 32 kHz stereo audio). Use `pi_h3_4step_dwd_adapter_int8_convrot.safetensors` with `--steps 4` (recommended) or `--steps 8` (sharpest), or `pi_h3_2step_dwd_adapter_int8_convrot.safetensors` with `--steps 2` (draft):
+`--dwd-adapter` loads all 544 Stanford [`pi-H3 1.5`](https://huggingface.co/Lakonik/pi-H3) tensors + `SolH3DWDHead` on `minimax_h3_fl2va_pruned_int8_convrot.safetensors` (0 Video VAE Decoder, 32 kHz stereo audio). `--sampler piflow` uses the `pi-H3 1.5` schedule (`max_raw_t=1.0`, `final_step_size_scale=0.5`) by default; pass explicit `--knots` for legacy `pi-H3 1.0` adapters. Use `pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors` with `--steps 4` (recommended) or `--steps 8` (sharpest), or `pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors` with `--steps 2` (draft):
 
 ```bash
 tela render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --sampler piflow --steps 4 --shift 12/3 --spark on --lora none \
-  --dwd-adapter pi_h3_4step_dwd_adapter_int8_convrot.safetensors \
+  --dwd-adapter pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors \
   --width 1280 --height 736 --frames 73 --cfg 1.0 --audio generate --seed 3003 \
   --prompt "Golden-hour Amalfi Coast villas above turquoise Mediterranean swells, ocean surf audio." \
   -o /abs/pih3_4step.mp4
@@ -320,11 +320,11 @@ tela quantize --format nvfp4 \
 | `--frames <N>` | `1` (image ext) / guide / `73` | `1` for stills; video rounds up to `17k + 5` |
 | `--seed <N>` | `0` | Deterministic RNG seed; `-1` (or CLI `random`) for random |
 | `--audio <mode\|path>` | `forced` (guide) / `generate` | `forced`, `generate`, `none`, or audio file (`none` on stills/H3-Image) |
-| `--sampler`, `--steps`, `--knots`, `--cfg`, `--shift` | `lcm`, schedule, Pika 6-step, `1.0`, `12/3` | Samplers: `lcm\|euler\|piflow`; `--shift V/A` (`6/3` FL2VA) |
+| `--sampler`, `--steps`, `--knots`, `--cfg`, `--shift` | `lcm`, schedule, Pika 6-step, `1.0`, `12/3` | Samplers: `lcm\|euler\|piflow` (`piflow` defaults to `pi-H3 1.5`; `--knots` overrides); `--shift V/A` (`6/3` FL2VA) |
 | `--quant <part>=<type>` | `dit=int8` (`w4a8` INT4 ckpt, `nvfp4` NVFP4 ckpt), `vae-video-dec=int8`, `vae-video-enc=int8`, `text=int8` | Repeatable: `dit=bf16\|int8\|w4a4\|w4a8\|nvfp4\|nvfp4a8`, `attn=fp8\|int8`, `attn-dense=f16\|fp8\|int8`, `attn-sparse=fp8\|int8`, `vae-video-enc=int8\|fp16`, `vae-video-dec=int8\|int4`, `text=int8\|int4` (`nvfp4`/`nvfp4a8` require `sm_120`/`sm_121`; `w4a4` and `vae-video-dec=int4` rejected on `sm_90+`) |
 | `--act-scales <path>` | bundled `h3-act-scales.safetensors` | Per-channel activation RMS scales for `tela quantize` (INT4/NVFP4) and auto-calibration |
 | `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; `--lora none` clears preset |
-| `--dwd-adapter <path\|off>` | off | LakonLab `pi-H3` 544-tensor adapter (bypasses Video VAE Decoder) |
+| `--dwd-adapter <path\|off>` | off | LakonLab [`pi-H3 1.5`](https://huggingface.co/Lakonik/pi-H3) 544-tensor adapter (bypasses Video VAE Decoder) |
 | `--image-vae <auto\|off\|path>` | `auto` | Stills-only 2D FP16 VAE (`auto`: Ostris -> Official -> 3D Video VAE) |
 | `--spark <on\|off>` | `on` (default preset), `off` (explicit ckpt) | Tuning: `--spark-topk` (`0.2`), `--spark-warmup` (`0.2`), `--spark-min-rows` (`12288`), `--spark-tau` (`1.0`) |
 | `--step-cache <mode>` | `off` | `off\|reuse\|tea\|taylor\|reuse+tea\|reuse+taylor`; `--step-cache-thresh` (`0.22`), `--step-cache-alpha` (`-0.15`); `--reuse`, `--reuse-blocks`, `--reuse-anchor`, `--reuse-schedule <adaptive\|flat>` |

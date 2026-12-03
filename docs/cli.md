@@ -27,7 +27,7 @@ This document covers full model layout, CLI recipes across every modality, multi
 └── loras/
     ├── pika_h3_flex_ref2va_v1_bf16.safetensors                    # 6-step Ref2VA LoRA
     ├── minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors
-    └── pi_h3_{2,4}step_dwd_adapter_int8_convrot.safetensors       # optional Stanford pi-H3 DWD adapters
+    └── pi_h3_1_5_{2,4}step_dwd_adapter_int8_convrot.safetensors   # optional Stanford pi-H3 1.5 DWD adapters
 ```
 
 Download the required base stack, calibrated 11.8 GB checkpoints, 2D Image VAE, and optional adapters with `huggingface-cli`:
@@ -75,10 +75,10 @@ huggingface-cli download Comfy-Org/MiniMax-H3-Image \
   vae/minimax_h3_image_vae_fp16.safetensors \
   --local-dir "$TELA_MODELS"
 
-# 4. Optional decoder-free Stanford pi-H3 DWD adapters (uses FL2VA INT8 from step 2b)
+# 4. Optional decoder-free Stanford pi-H3 1.5 DWD adapters (uses FL2VA INT8 from step 2b)
 huggingface-cli download Lakonik/pi-H3 \
-  pi_h3_4step_dwd_adapter_int8_convrot.safetensors \
-  pi_h3_2step_dwd_adapter_int8_convrot.safetensors \
+  pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors \
+  pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
   --local-dir "$TELA_MODELS/loras"
 
 # 5. Verify GPU, residency plan, models, cache, and ffmpeg
@@ -170,11 +170,11 @@ tela render \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0 \
   --size 1216x1664 --seed -1 --prompt "Candid sunlit Milanese sidewalk cafe portrait, 24mm f/1.8" -o cafe.png
 
-# 7. Stanford pi-H3 Decoding Without a Decoder (2 / 4 / 8 steps + 32 kHz Stereo Audio, 0 Video VAE)
+# 7. Stanford pi-H3 1.5 Decoding Without a Decoder (2 / 4 / 8 steps + 32 kHz Stereo Audio, 0 Video VAE)
 tela render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --sampler piflow --steps 4 --shift 12/3 --spark on --lora none \
-  --dwd-adapter pi_h3_4step_dwd_adapter_int8_convrot.safetensors \
+  --dwd-adapter pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors \
   --width 1280 --height 736 --frames 73 --cfg 1.0 --audio generate --seed 3003 \
   --prompt "Golden-hour Amalfi Coast villas above turquoise Mediterranean swells, ocean surf audio" -o amalfi_dwd_4step.mp4
 
@@ -290,12 +290,12 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--width <px>`, `--height <px>` | from `--size` | Explicit width and height in pixels, multiples of 32 |
 | `--frames <N>` | auto: `1` for image ext, guide length for video | Frame count: `1` for stills, `17k+5` such as `73`, `124`, `209`, `243` for video |
 | `--seed <N>` | `0` | Deterministic RNG seed; `-1` picks a cryptographic random seed |
-| `--sampler <name>` | `lcm` | `lcm`, `euler`, or `piflow` |
+| `--sampler <name>` | `lcm` | `lcm`, `euler`, or `piflow` (`piflow` defaults to the `pi-H3 1.5` schedule: `max_raw_t=1.0`, `final_step_size_scale=0.5`) |
 | `--steps <N>` | schedule length | Step count for `piflow` such as `2`, `4`, or `8` |
-| `--knots <csv>` | Pika 6-step ladder | Comma-separated sigma schedule ending in `0.0` |
+| `--knots <csv>` | Pika 6-step ladder | Comma-separated sigma schedule ending in `0.0`; overrides the default `piflow` schedule for legacy `pi-H3 1.0` adapters |
 | `--cfg <float>` | `1.0` | Classifier-free guidance scale; `>1.0` enables `--prompt-neg` |
 | `--shift <V/A>` | `12/3` | Dual-clock video/audio flow shift; `12/3` for default and `pi-H3`, `6/3` for LightX2V 8-step FL2VA |
-| `--dwd-adapter <path>` | off | Full LakonLab `pi-H3` `.safetensors`; loads all 544 tensors and bypasses the 2.4B Video VAE |
+| `--dwd-adapter <path>` | off | Full LakonLab [`pi-H3 1.5`](https://huggingface.co/Lakonik/pi-H3) `.safetensors`; loads all 544 tensors and bypasses the 2.4B Video VAE |
 | `--image-vae <mode\|path>` | `auto` | 2D FP16 `MiniMaxH3ImageVAE` for `--frames 1` stills only; `auto` prefers `ostris_h3_image_vae_fp16` and falls back to `minimax_h3_image_vae_fp16`; `off` forces 3D Video VAE |
 | `--quant <part>=<type>` | `dit=int8` (`w4a8` for INT4 ckpts, `nvfp4` for NVFP4 ckpts), `vae-video-dec=int8`, `vae-video-enc=int8`, `text=int8` | Repeatable: `dit=bf16\|int8\|w4a4\|w4a8\|nvfp4\|nvfp4a8`, `attn=fp8\|int8`, `attn-dense=f16\|fp8\|int8`, `attn-sparse=fp8\|int8`, `vae-video-enc=int8\|fp16`, `vae-video-dec=int8\|int4`, `text=int8\|int4` (`nvfp4`/`nvfp4a8` require `sm_120`/`sm_121`; `w4a4` and `vae-video-dec=int4` require `sm_86`/`sm_89`) |
 | `--act-scales <path>` | auto: bundled `h3-act-scales.safetensors` / `h3-image-act-scales.safetensors` | Per-channel activation RMS scales `.safetensors` for `tela quantize` (INT4 and NVFP4) and on-the-fly auto-calibration |
