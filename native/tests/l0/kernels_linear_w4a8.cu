@@ -131,10 +131,13 @@ void run_bench(Rng& rng) {
     bool swiglu;
   };
   std::printf("\n=== W4A8 Isolated Benchmark (g=256, r=32) ===\n");
-  for (const auto& s : {Shape{"DiT-QKV  (3072->9216)", 27648, 9216, 3072, false}, {"DiT-Out  (3072->3072)", 27648, 3072, 3072, false},
-                        {"DiT-FC1  (3072->16384)", 27648, 16384, 3072, false}, {"DiT-FC2  (8192->3072)", 27648, 3072, 8192, false},
-                        {"H3-QKV   (5376->16128)", 30310, 16128, 5376, false}, {"H3-Out   (5376->5376)", 30310, 5376, 5376, false},
-                        {"H3-FC1sw (5376->28672)", 6144, 28672, 5376, true}, {"H3-FC2   (14336->5376)", 6144, 5376, 14336, false}}) {
+  const Shape shapes[] = {
+      {"DiT-QKV  (3072->9216)", 27648, 9216, 3072, false}, {"DiT-Out  (3072->3072)", 27648, 3072, 3072, false},
+      {"DiT-FC1  (3072->16384)", 27648, 16384, 3072, false}, {"DiT-FC2  (8192->3072)", 27648, 3072, 8192, false},
+      {"H3-QKV   (5376->16128)", 30310, 16128, 5376, false}, {"H3-Out   (5376->5376)", 30310, 5376, 5376, false},
+      {"H3-FC1sw (5376->28672)", 6144, 28672, 5376, true}, {"H3-FC2   (14336->5376)", 6144, 5376, 14336, false},
+  };
+  for (const auto& s : shapes) {
     const Int4DeviceWeight dw(test_gpu::make_int4_weight(rng, s.n, s.k, 32, 256, false, false, 0.01, 0.04, 0.05, 0.3));
     DeviceBuf<__nv_bfloat16> dx(sz(s.m, s.k)), dy(sz(s.m, s.swiglu ? s.n / 2 : s.n));
     DeviceBuf<std::uint8_t> cm(linear::coded_bytes(linear::Format::int4, linear::Input::plain, s.m, s.k, linear::Path::w4a8));
