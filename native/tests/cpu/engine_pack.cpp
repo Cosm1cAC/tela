@@ -379,23 +379,23 @@ int main() {
       h3_inputs in2 = inputs;
       in2.sheets = pics, in2.sheet_count = 2;
 
-      const model::Request r2 = engine::pack(enc2, in2, settings);
+      const model::Request r_multi = engine::pack(enc2, in2, settings);
       const int text_rows = int(encoded.prompt.tags.size());
       const int s1_rows = (encoded.sheet.h / 2) * (encoded.sheet.w / 2);
       const int s2_rows = (s2_h / 2) * (s2_w / 2);
       const int guide_rows_n = encoded.guide.t * (encoded.guide.h / 2) * (encoded.guide.w / 2);
 
       // Segments: text, ref_img(sheet1), ref_img(sheet2), ref_audio, ref_img(guide), audio, video.
-      check::require(r2.layout.segments.size() == r.layout.segments.size() + 1, "2-sheet adds one ref_img segment");
-      check::require(r2.layout.rows == r.layout.rows + s2_rows, "2-sheet total rows mismatch");
-      check::require(r2.layout.segments[1].kind == Kind::ref_img && r2.layout.segments[1].t == 1 &&
-                         r2.layout.segments[1].end - r2.layout.segments[1].begin == s1_rows,
+      check::require(r_multi.layout.segments.size() == r.layout.segments.size() + 1, "2-sheet adds one ref_img segment");
+      check::require(r_multi.layout.rows == r.layout.rows + s2_rows, "2-sheet total rows mismatch");
+      check::require(r_multi.layout.segments[1].kind == Kind::ref_img && r_multi.layout.segments[1].t == 1 &&
+                         r_multi.layout.segments[1].end - r_multi.layout.segments[1].begin == s1_rows,
                      "segment 1 must be sheet 1");
-      check::require(r2.layout.segments[2].kind == Kind::ref_img && r2.layout.segments[2].t == 1 &&
-                         r2.layout.segments[2].end - r2.layout.segments[2].begin == s2_rows,
+      check::require(r_multi.layout.segments[2].kind == Kind::ref_img && r_multi.layout.segments[2].t == 1 &&
+                         r_multi.layout.segments[2].end - r_multi.layout.segments[2].begin == s2_rows,
                      "segment 2 must be sheet 2");
-      check::require(r2.layout.segments[3].kind == Kind::ref_audio && r2.layout.segments[4].kind == Kind::ref_img &&
-                         r2.layout.segments[4].t == encoded.guide.t,
+      check::require(r_multi.layout.segments[3].kind == Kind::ref_audio && r_multi.layout.segments[4].kind == Kind::ref_img &&
+                         r_multi.layout.segments[4].t == encoded.guide.t,
                      "segments 3-4 must be ref_audio and guide");
 
       auto pos_of = [&](const model::Request& req, int comfy_row) {

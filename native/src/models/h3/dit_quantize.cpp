@@ -93,9 +93,9 @@ struct QuantConfig {
   bool is_nvfp4() const { return format == quant::Format::nvfp4; }
   const char* hadamard_label() const { return hadamard == linear::nvfp4::k_block_elems ? "16" : "none"; }
   std::string nvfp4_schema_tag(std::string_view hess_id) const {
-    std::string tag = quant::nvfp4_cache_tag(hadamard, max_rank, k_nvfp4_cache_schema_version, cal_name);
-    if (use_hess) tag += "hess=" + std::string(hess_id) + "|";
-    return tag;
+    std::string out = quant::nvfp4_cache_tag(hadamard, max_rank, k_nvfp4_cache_schema_version, cal_name);
+    if (use_hess) out += "hess=" + std::string(hess_id) + "|";
+    return out;
   }
 };
 

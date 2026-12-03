@@ -39,13 +39,13 @@ struct CalibHostOut {
 };
 
 CalibHostOut run_calibrator(const std::vector<float>& w_host, const std::vector<__nv_bfloat16>& x_rms_host, int n,
-                            int k, const int4::CalibrateOptions& opts, int layer_idx, cudaStream_t stream) {
+                            int k, const h3::linear::int4::CalibrateOptions& opts, int layer_idx, cudaStream_t stream) {
   const int rank = opts.rank, grp = opts.group_size;
   const DeviceBuf<float> d_w(w_host);
   const DeviceBuf<__nv_bfloat16> d_x(x_rms_host);
-  DeviceBuf<std::byte> d_out(int4::weight_bytes(n, k, rank, grp));
-  int4::Calibrator cal(n, k, rank, opts);
-  const auto raw = cal.calibrate_layer(d_w.ptr, d_x.ptr, n, k, layer_idx, int4::place_weight(d_out.ptr, n, k, rank, grp), stream);
+  DeviceBuf<std::byte> d_out(h3::linear::int4::weight_bytes(n, k, rank, grp));
+  h3::linear::int4::Calibrator cal(n, k, rank, opts);
+  const auto raw = cal.calibrate_layer(d_w.ptr, d_x.ptr, n, k, layer_idx, h3::linear::int4::place_weight(d_out.ptr, n, k, rank, grp), stream);
   return {test_gpu::download_vec<std::uint8_t>(raw.q_weight, sz(n, k / 2), stream),
           test_gpu::download_vec<__half>(raw.w_scale_nk, sz(n, k / grp), stream),
           test_gpu::download_vec<__nv_bfloat16>(raw.lora_up, sz(n, rank), stream),
@@ -124,7 +124,7 @@ void test_blowup_regression(cudaStream_t stream) {
   for (int c = 0; c < k_k; ++c)
     x_rms[sz(c)] = __float2bfloat16_rn(c < 24 ? 54.75f : (c < 64 ? 1.5f : (c < 192 ? 0.08f : 0.003876f)));
 
-  int4::CalibrateOptions base_opts{}, def_opts{};
+  h3::linear::int4::CalibrateOptions base_opts{}, def_opts{};
   base_opts.gamma = 0.f;
   base_opts.iters = 0;
   base_opts.clip_w = 0.90f;
@@ -152,7 +152,7 @@ void test_rank_deficient_quasar(cudaStream_t stream) {
   std::vector<__nv_bfloat16> x_rms(sz(k_k));
   for (int c = 0; c < k_k; ++c) x_rms[sz(c)] = __float2bfloat16_rn(c < k_k - 64 ? 1.0f : 0.0f);
 
-  const auto out = run_calibrator(w, x_rms, k_n, k_k, int4::CalibrateOptions{}, 1, stream);
+  const auto out = run_calibrator(w, x_rms, k_n, k_k, h3::linear::int4::CalibrateOptions{}, 1, stream);
   check_finite_and_bounded(out, 50.f);
   std::printf("  rank_deficient_quasar: ok (best_err=%.6g)\n", out.best_err);
 }
@@ -169,7 +169,7 @@ void test_monotonic_and_l2_ablation(cudaStream_t stream) {
   for (int c = 0; c < k_k; ++c)
     x_rms[sz(c)] = __float2bfloat16_rn((c % 256 < 16) ? 20.0f : ((c % 256 < 64) ? 2.5f : 0.2f));
 
-  int4::CalibrateOptions l1_opts{}, l1_clip_opts{}, full_opts{}, no_iter_opts{};
+  h3::linear::int4::CalibrateOptions l1_opts{}, l1_clip_opts{}, full_opts{}, no_iter_opts{};
   l1_opts.clip_w = 0.90f;
   l1_opts.diag_gptq = false;
   l1_clip_opts.clip_w = 0.0f;
@@ -204,16 +204,16 @@ void test_h3_width_and_guards(cudaStream_t stream) {
   std::vector<__nv_bfloat16> x_rms(sz(k_k));
   for (int c = 0; c < k_k; ++c) x_rms[sz(c)] = __float2bfloat16_rn((c % 256 < 8) ? 18.0f : 0.4f);
 
-  const int4::CalibrateOptions def_opts{};
+  const h3::linear::int4::CalibrateOptions def_opts{};
   const auto out = run_calibrator(w, x_rms, k_n, k_k, def_opts, 3, stream);
   check_finite_and_bounded(out, 50.f);
   require(out.iter_errs.size() == 3 && out.iter_errs[2] <= out.iter_errs[0] * 1.001, "H3-width K=5376 calibration must converge cleanly");
 
   const DeviceBuf<float> d_w(std::vector<float>(sz(256, 512), 0.01f));
   const DeviceBuf<__nv_bfloat16> d_x(std::vector<__nv_bfloat16>(512u, __float2bfloat16_rn(1.0f)));
-  DeviceBuf<std::byte> d_out(int4::weight_bytes(256, 512, 32, 256));
-  int4::Calibrator cal(256, 512, 32, def_opts);
-  const Weight ok_w = int4::place_weight(d_out.ptr, 256, 512, 32, 256);
+  DeviceBuf<std::byte> d_out(h3::linear::int4::weight_bytes(256, 512, 32, 256));
+  h3::linear::int4::Calibrator cal(256, 512, 32, def_opts);
+  const Weight ok_w = h3::linear::int4::place_weight(d_out.ptr, 256, 512, 32, 256);
   Weight bad_rank = ok_w;
   bad_rank.rank = 64;
   require(!check::error_of([&] { cal.calibrate_layer(d_w.ptr, d_x.ptr, 256, 512, 0, bad_rank, stream); }).empty(),
@@ -325,9 +325,9 @@ void run_ablation(const std::filesystem::path& ckpt_path, const std::filesystem:
 
   struct Mode {
     const char* name;
-    int4::CalibrateOptions opts;
+    h3::linear::int4::CalibrateOptions opts;
   };
-  int4::CalibrateOptions m_base{}, m_l1{}, m_l1_clip{}, m_l2{};
+  h3::linear::int4::CalibrateOptions m_base{}, m_l1{}, m_l1_clip{}, m_l2{};
   m_base.gamma = 0.f;
   m_base.iters = 0;
   m_base.clip_w = 0.90f;
