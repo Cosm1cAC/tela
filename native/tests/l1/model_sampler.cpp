@@ -3,7 +3,7 @@
 #include "check.h"
 #include "core/check.h"
 #include "core/safetensors.h"
-#include "models/dit/model.h"
+#include "models/h3/dit.h"
 
 #include <algorithm>
 #include <cmath>

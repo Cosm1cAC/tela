@@ -13,6 +13,10 @@ if(UNIX AND NOT DEFINED CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX} AND EXI
   set(CMAKE_CUDA_COMPILER /usr/local/cuda/bin/nvcc)
 endif()
 
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  set(CMAKE_CUDA_ARCHITECTURES 86 89 120)
+endif()
+
 project(h3 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -22,9 +26,6 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)  # the static targets end up in libh3.so
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES 86 89 120)
-endif()
 option(H3_TESTS "Build the tests" ON)
 
 if(MSVC)
@@ -106,17 +107,74 @@ h3_library(h3_lora src/lora/*.cpp src/lora/*.cu)
 target_link_libraries(h3_lora PUBLIC h3_kernels)
 target_include_directories(h3_lora SYSTEM PRIVATE third_party)  # nlohmann/json, for ref_branch safetensors metadata
 
-h3_library(h3_model src/models/dit/*.cpp src/models/dit/*.cu)
-target_link_libraries(h3_model PUBLIC h3_gpu h3_plan h3_lora)
-target_include_directories(h3_model SYSTEM PRIVATE third_party)  # nlohmann/json, for PDD config metadata
+add_library(h3_nn STATIC
+  src/nn/norm.cpp
+  src/nn/linear.cpp
+  src/nn/mlp.cpp
+)
+target_link_libraries(h3_nn PUBLIC h3_kernels h3_lora)
+
+add_library(h3_common STATIC
+  src/models/common/graph.cpp
+  src/models/common/sampler.cu
+  src/models/common/quantize.cpp
+  src/models/common/hessian.cu
+  src/models/common/tokenizer.cpp
+  src/models/common/fit.cpp
+  src/models/common/tile.cpp
+  src/models/common/resample.cpp
+)
+target_link_libraries(h3_common PUBLIC h3_nn h3_gpu h3_plan)
+target_include_directories(h3_common SYSTEM PRIVATE third_party)
+
+add_library(h3_dit STATIC
+  src/models/h3/dit.cpp
+  src/models/h3/dit_graph.cpp
+  src/models/h3/dit_quantize.cpp
+  src/models/h3/dit_weights.cpp
+  src/models/h3/dit_sampler.cpp
+  src/models/h3/dit_windowed.cpp
+  src/models/h3/dwd_head.cpp
+  src/models/h3/kernels/dwd_kernels.cu
+)
+target_link_libraries(h3_dit PUBLIC h3_common)
+target_include_directories(h3_dit SYSTEM PRIVATE third_party)
+
+add_library(h3_video_vae STATIC
+  src/models/h3/video_vae.cpp
+  src/models/h3/video_vae_encode.cpp
+  src/models/h3/image_vae.cpp
+  src/models/h3/kernels/video_vae_attn.cu
+  src/models/h3/kernels/video_vae_patch.cu
+  src/models/h3/kernels/video_vae_quant.cu
+  src/models/h3/kernels/video_vae_w4a4.cu
+  src/models/h3/kernels/image_vae_kernels.cu
+)
+target_link_libraries(h3_video_vae PUBLIC h3_common)
+
+add_library(h3_audio_vae STATIC
+  src/models/h3/audio_vae.cpp
+  src/models/h3/audio_vae_weights.cpp
+  src/models/h3/kernels/audio_vae_kernels.cu
+)
+target_link_libraries(h3_audio_vae PUBLIC h3_common)
+
+add_library(h3_qwen3vl STATIC
+  src/models/qwen3vl/qwen3vl.cpp
+  src/models/qwen3vl/qwen3vl_weights.cpp
+  src/models/qwen3vl/qwen3vl_tokens.cpp
+  src/models/qwen3vl/kernels/qwen3vl_kernels.cu
+)
+target_link_libraries(h3_qwen3vl PUBLIC h3_common)
 
 h3_library(h3_engine src/engine/*.cpp)
-target_link_libraries(h3_engine PUBLIC h3_model)
+target_link_libraries(h3_engine PUBLIC h3_dit h3_video_vae h3_audio_vae h3_qwen3vl h3_common)
 # PUBLIC on static h3_engine so c_api.cpp exports H3_API for h3.dll while static CLI/test targets resolve
 # h3_* directly without dllimport; external consumers linking shared `h3` do not inherit H3_BUILDING_SHARED.
 target_compile_definitions(h3_engine PUBLIC H3_BUILDING_SHARED)
 target_compile_definitions(h3_kernels PRIVATE H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 target_compile_definitions(h3_engine PRIVATE H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
+target_compile_definitions(h3_common PRIVATE H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 
 # Patched static FFmpeg 5.1 (H.264 decoder + MOV demuxer only, LGPL-2.1) for native C++ CodecOPSD token pruning.
 set(H3_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched static FFmpeg 5.1 (codec_gazer) libs")
@@ -135,34 +193,15 @@ if(_h3_cg_dir)
   endif()
 endif()
 
-# The encoder and decoder models, each one library at the model level that only engine/codecs.cpp calls.
-# Each spec maps target suffix -> folder under src/models/ so test auto-discovery stays unchanged.
-foreach(spec "text_encoder:models/text" "vae:models/vae/video" "audio_vae:models/vae/audio")
-  string(REPLACE ":" ";" pair ${spec})
-  list(GET pair 0 target)
-  list(GET pair 1 folder)
-  if(EXISTS ${PROJECT_SOURCE_DIR}/src/${folder})
-    h3_library(h3_${target} src/${folder}/*.cpp src/${folder}/*.cu)
-    target_link_libraries(h3_${target} PUBLIC h3_gpu)
-    target_include_directories(h3_${target} SYSTEM PRIVATE third_party)  # nlohmann/json (the tokenizer's vocab and merges)
-    target_link_libraries(h3_engine PUBLIC h3_${target})
-  endif()
-endforeach()
-
-add_library(h3 SHARED $<TARGET_OBJECTS:h3_engine>)  # the C API for servers and other languages
+add_library(h3 SHARED $<TARGET_OBJECTS:h3_engine>)
 target_include_directories(h3 PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
-target_link_libraries(h3 PRIVATE h3_model)
+target_link_libraries(h3 PRIVATE h3_dit h3_video_vae h3_audio_vae h3_qwen3vl h3_common)
 if(_h3_cg_dir)
   target_link_libraries(h3 PRIVATE "${_h3_cg_dir}/lib/libavformat.a" "${_h3_cg_dir}/lib/libavcodec.a" "${_h3_cg_dir}/lib/libavutil.a")
   if(UNIX)
     target_link_libraries(h3 PRIVATE m pthread)
   endif()
 endif()
-foreach(target text_encoder vae audio_vae)
-  if(TARGET h3_${target})
-    target_link_libraries(h3 PRIVATE h3_${target})
-  endif()
-endforeach()
 if(UNIX AND NOT APPLE)
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/h3.map" "{\n  global: h3_*;\n  local: *;\n};\n")
   target_link_options(h3 PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_BINARY_DIR}/h3.map")
@@ -198,7 +237,7 @@ if(UNIX AND NOT APPLE)
 endif()
 
 add_executable(h3-cli apps/h3/main.cpp apps/h3/serve.cpp apps/h3/preview.cpp)
-set_target_properties(h3-cli PROPERTIES OUTPUT_NAME h3)
+set_target_properties(h3-cli PROPERTIES OUTPUT_NAME tela)
 target_include_directories(h3-cli PRIVATE apps/h3)
 target_include_directories(h3-cli SYSTEM PRIVATE third_party)
 if(WIN32)
@@ -229,7 +268,6 @@ endforeach()
 file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/vendored.inc CONTENT "${h3_vendored_lines}" @ONLY)
 target_include_directories(h3-bench PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
-# ---- Portable install layout (`cmake --install`) --------------------------------------------------------------------
 install(TARGETS h3-cli RUNTIME DESTINATION bin)
 install(TARGETS h3 tela_w4a4
   RUNTIME DESTINATION bin
@@ -242,12 +280,10 @@ install(DIRECTORY presets/ DESTINATION presets)
 
 if(UNIX)
   install(CODE "
-    file(CREATE_LINK h3 \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/tela\" SYMBOLIC)
     file(CREATE_LINK libh3${CMAKE_SHARED_LIBRARY_SUFFIX} \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/libtela${CMAKE_SHARED_LIBRARY_SUFFIX}\" SYMBOLIC)
   ")
 elseif(WIN32)
   install(CODE "
-    file(COPY_FILE \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/h3.exe\" \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/tela.exe\")
     file(COPY_FILE \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/h3.dll\" \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/tela.dll\")
   ")
 endif()
@@ -262,27 +298,52 @@ if(H3_TESTS)
     get_filename_component(name ${file} NAME_WE)
     get_filename_component(dir ${file} DIRECTORY)
     get_filename_component(label ${dir} NAME)
-    # The target is the folder the name starts with; a two-word folder (audio_vae, text_encoder) wins over its first word.
-    string(REGEX MATCH "^[a-z]+_[a-z]+" target ${name})
-    if(NOT TARGET h3_${target})
+    if(name MATCHES "^text_encoder_")
+      set(target qwen3vl)
+    elseif(name MATCHES "^audio_vae_")
+      set(target audio_vae)
+    elseif(name MATCHES "^vae_")
+      set(target video_vae)
+    elseif(name MATCHES "^model_")
+      set(target dit)
+    else()
       string(REGEX MATCH "^[a-z]+" target ${name})
     endif()
     add_executable(test_${name} ${file})
     if(TARGET h3_${target})
-      target_link_libraries(test_${name} PRIVATE h3_${target} h3_gpu h3_engine)
+      target_link_libraries(test_${name} PRIVATE h3_${target} h3_gpu)
     else()
-      target_link_libraries(test_${name} PRIVATE h3_gpu h3_engine)
+      target_link_libraries(test_${name} PRIVATE h3_gpu)
     endif()
     target_include_directories(test_${name} PRIVATE tests apps/h3)
-    target_include_directories(test_${name} SYSTEM PRIVATE third_party)  # nlohmann/json, to read bar files
+    target_include_directories(test_${name} SYSTEM PRIVATE third_party)
     add_test(NAME ${name} COMMAND test_${name})
     set_tests_properties(${name} PROPERTIES LABELS ${label} SKIP_RETURN_CODE 77)
   endforeach()
-endif()
 
-if(TARGET test_kernels_w4a4_c)
-  target_link_libraries(test_kernels_w4a4_c PRIVATE tela_w4a4)
-endif()
-if(TARGET test_engine_options)
-  add_dependencies(test_engine_options h3-cli)
+  foreach(t
+    test_gpu_pick test_kernels_nvfp4_format test_model_block test_model_modulation
+    test_model_nvfp4_cache test_model_pdd test_model_pih3_adapter test_model_reuse
+    test_plan_make test_vae_image test_vae_image_decode)
+    if(TARGET ${t})
+      target_link_libraries(${t} PRIVATE h3_engine)
+    endif()
+  endforeach()
+  foreach(t test_lora_kohya test_nvfp4_parity test_kernels_embed_golden)
+    if(TARGET ${t})
+      target_link_libraries(${t} PRIVATE h3_dit)
+    endif()
+  endforeach()
+  if(TARGET test_kernels_hessian_gptq)
+    target_link_libraries(test_kernels_hessian_gptq PRIVATE h3_dit)
+  endif()
+  if(TARGET test_model_pdd)
+    target_link_libraries(test_model_pdd PRIVATE h3_qwen3vl)
+  endif()
+  if(TARGET test_kernels_w4a4_c)
+    target_link_libraries(test_kernels_w4a4_c PRIVATE tela_w4a4)
+  endif()
+  if(TARGET test_engine_options)
+    add_dependencies(test_engine_options h3-cli)
+  endif()
 endif()

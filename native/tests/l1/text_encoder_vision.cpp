@@ -6,9 +6,8 @@
 #include "../text_encoder_test.h"
 #include "core/check.h"
 #include "core/ring.h"
-#include "models/text/config.h"
-#include "models/text/vision.h"
-#include "models/text/weights.h"
+#include "kernels/norm/norm.h"
+#include "models/qwen3vl/qwen3vl.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,9 +15,6 @@
 #include <string>
 #include <vector>
 
-namespace h3::text_encoder::vision_ops {
-void gelu_exact(float* x, std::size_t n, cudaStream_t stream);
-}  // namespace h3::text_encoder::vision_ops
 
 namespace {
 
@@ -85,7 +81,7 @@ void check_merger_gelu(cudaStream_t stream) {
   float* d_buf = nullptr;
   CUDA_CHECK(cudaMalloc(&d_buf, n * sizeof(float)));
   CUDA_CHECK(cudaMemcpyAsync(d_buf, in.data(), n * sizeof(float), cudaMemcpyHostToDevice, stream));
-  vision_ops::gelu_exact(d_buf, n, stream);
+  norm::gelu_exact(d_buf, n, stream);
   CUDA_CHECK(cudaMemcpyAsync(got.data(), d_buf, n * sizeof(float), cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
   CUDA_CHECK(cudaFree(d_buf));

@@ -4,7 +4,7 @@
 #include "core/config.h"
 #include "engine/codecopsd.h"
 #include "h3/engine.h"
-#include "models/dit/model.h"
+#include "models/h3/dit.h"
 
 #include <cuda_runtime.h>
 

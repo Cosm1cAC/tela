@@ -2,7 +2,7 @@
 // vae::fit_guide and fit_sheet give the reference's bytes: crush's first 8 guide frames through ImageScale "area" and the
 // H3 node's Lanczos, and the sheet through the Lanczos, made by the reference's own code (native/tools/capture/vae_fit_golden.py, branch
 // r3vae) into $H3_DATA/r3vae/fit.
-#include "models/vae/video/vae.h"
+#include "models/h3/video_vae.h"
 
 #include <cstdio>
 #include <cstdlib>

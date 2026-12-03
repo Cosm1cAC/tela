@@ -5,8 +5,10 @@
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/nvfp4_format.h"
-#include "models/dit/model.h"
+#include "models/common/quantize.h"
+#include "models/h3/dit.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -19,20 +21,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-
-namespace h3::model::detail {
-std::filesystem::path resolve_act_scales(const std::filesystem::path& explicit_path,
-                                         const std::filesystem::path& checkpoint, bool is_image_model,
-                                         bool* used_fallback = nullptr);
-std::string nvfp4_cache_tag(int hadamard, int svd_rank, int schema_version, std::string_view calibration);
-std::string build_nvfp4_cache_key(const std::filesystem::path& checkpoint, const lora::Stack& stack,
-                                  const std::filesystem::path& act_scales_path,
-                                  const std::filesystem::path& adapter_overlay, int hadamard, int svd_rank,
-                                  int schema_version, std::string_view calibration);
-std::optional<Safetensors> try_open_nvfp4_cache(const std::filesystem::path& cache_path, int expected_hadamard,
-                                                std::string_view expected_cache_tag, std::size_t expected_tensors);
-std::size_t sweep_stale_nvfp4_temps(const std::filesystem::path& cache_dir) noexcept;
-}
 
 namespace h3::engine::detail {
 const char* quant_label(const gpu::Precision& p);
@@ -182,29 +170,36 @@ void test_act_scales_resolution(const fs::path& dir) {
   write_bytes(img_scales, {5, 6, 7, 8});
   write_bytes(explicit_scales, {9, 10, 11, 12});
 
+  const quant::ActScalesSpec img_spec{.primary_filename = "h3-image-act-scales.safetensors",
+                                      .fallback_filename = "h3-act-scales.safetensors",
+                                      .model_label = "H3-Image"};
+  const quant::ActScalesSpec vid_spec{.primary_filename = "h3-act-scales.safetensors",
+                                      .fallback_filename = {},
+                                      .model_label = "H3"};
+
   const std::string miss_err = error_of([&] {
-    model::detail::resolve_act_scales(dir / "does_not_exist.safetensors", ckpt_with_img, false);
+    quant::resolve_act_scales(dir / "does_not_exist.safetensors", ckpt_with_img, vid_spec);
   });
   require(miss_err.find("--act-scales") != std::string::npos,
           "missing explicit --act-scales must throw actionable error, got: " + miss_err);
 
   bool fallback = true;
-  const fs::path got_explicit = model::detail::resolve_act_scales(explicit_scales, ckpt_no_img, true, &fallback);
+  const fs::path got_explicit = quant::resolve_act_scales(explicit_scales, ckpt_no_img, img_spec, &fallback);
   require(got_explicit == explicit_scales && !fallback, "explicit --act-scales must resolve directly without fallback");
 
   fallback = true;
-  const fs::path got_img = model::detail::resolve_act_scales({}, ckpt_with_img, true, &fallback);
+  const fs::path got_img = quant::resolve_act_scales({}, ckpt_with_img, img_spec, &fallback);
   require(got_img == img_scales && !fallback, "H3-Image must pick adjacent h3-image-act-scales.safetensors");
 
   {
     EnvGuard g1("TELA_MODELS", empty_models.string());
     fallback = true;
-    const fs::path got_img_bundled = model::detail::resolve_act_scales({}, ckpt_no_img, true, &fallback);
+    const fs::path got_img_bundled = quant::resolve_act_scales({}, ckpt_no_img, img_spec, &fallback);
     require(got_img_bundled.filename() == "h3-image-act-scales.safetensors" && !fallback,
             "H3-Image missing adjacent scales must auto-resolve bundled h3-image-act-scales.safetensors");
 
     fallback = true;
-    const fs::path got_vid = model::detail::resolve_act_scales({}, ckpt_with_img, false, &fallback);
+    const fs::path got_vid = quant::resolve_act_scales({}, ckpt_with_img, vid_spec, &fallback);
     require(got_vid.filename() == "h3-act-scales.safetensors" && !fallback,
             "Ref2VA video model must use h3-act-scales.safetensors without image probe");
   }
@@ -228,27 +223,27 @@ void test_cache_key_sensitivity(const fs::path& dir) {
 
   lora::Stack empty_stack;
   const std::string k_base =
-      model::detail::build_nvfp4_cache_key(ckpt, empty_stack, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
+      quant::build_nvfp4_cache_key(ckpt, empty_stack, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
   const std::string k_same =
-      model::detail::build_nvfp4_cache_key(ckpt, empty_stack, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
+      quant::build_nvfp4_cache_key(ckpt, empty_stack, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
   require(k_base.size() == 16 && k_base == k_same, "nvfp4 cache key must be deterministic 16-hex");
 
   ckpt_bytes[98304] ^= 0xFFu;
   write_bytes(ckpt, ckpt_bytes);
   const std::string k_interior =
-      model::detail::build_nvfp4_cache_key(ckpt, empty_stack, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
+      quant::build_nvfp4_cache_key(ckpt, empty_stack, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
   require(k_interior != k_base, "in-place interior checkpoint edit must invalidate nvfp4 cache key");
   ckpt_bytes[98304] ^= 0xFFu;
   write_bytes(ckpt, ckpt_bytes);
 
   const std::string k_scales =
-      model::detail::build_nvfp4_cache_key(ckpt, empty_stack, scales_b, {}, 0, 0, 3, "smoothquant_awq_4over6");
+      quant::build_nvfp4_cache_key(ckpt, empty_stack, scales_b, {}, 0, 0, 3, "smoothquant_awq_4over6");
   const std::string k_had =
-      model::detail::build_nvfp4_cache_key(ckpt, empty_stack, scales_a, {}, 16, 0, 3, "smoothquant_awq_4over6");
+      quant::build_nvfp4_cache_key(ckpt, empty_stack, scales_a, {}, 16, 0, 3, "smoothquant_awq_4over6");
   const std::string k_rank =
-      model::detail::build_nvfp4_cache_key(ckpt, empty_stack, scales_a, {}, 0, 32, 3, "smoothquant_awq_4over6");
+      quant::build_nvfp4_cache_key(ckpt, empty_stack, scales_a, {}, 0, 32, 3, "smoothquant_awq_4over6");
   const std::string k_ver =
-      model::detail::build_nvfp4_cache_key(ckpt, empty_stack, scales_a, {}, 0, 0, 4, "smoothquant_awq_4over6");
+      quant::build_nvfp4_cache_key(ckpt, empty_stack, scales_a, {}, 0, 0, 4, "smoothquant_awq_4over6");
   require(k_scales != k_base, "act_scales content change must change nvfp4 cache key");
   require(k_had != k_base, "hadamard change must change nvfp4 cache key");
   require(k_rank != k_base, "svd_rank change must change nvfp4 cache key");
@@ -261,13 +256,13 @@ void test_cache_key_sensitivity(const fs::path& dir) {
   stack_branch.files = {{lora_branch, 1.0f, lora::Apply::branch}};
 
   const std::string k_ab =
-      model::detail::build_nvfp4_cache_key(ckpt, stack_ab, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
+      quant::build_nvfp4_cache_key(ckpt, stack_ab, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
   const std::string k_ba =
-      model::detail::build_nvfp4_cache_key(ckpt, stack_ba, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
+      quant::build_nvfp4_cache_key(ckpt, stack_ba, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
   const std::string k_half =
-      model::detail::build_nvfp4_cache_key(ckpt, stack_half, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
+      quant::build_nvfp4_cache_key(ckpt, stack_half, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
   const std::string k_br =
-      model::detail::build_nvfp4_cache_key(ckpt, stack_branch, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
+      quant::build_nvfp4_cache_key(ckpt, stack_branch, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
   require(k_ab != k_base, ":fold LoRA must change nvfp4 cache key");
   require(k_ab != k_ba, ":fold LoRA order must change nvfp4 cache key");
   require(k_ab != k_half, ":fold LoRA strength must change nvfp4 cache key");
@@ -275,41 +270,45 @@ void test_cache_key_sensitivity(const fs::path& dir) {
 }
 
 void test_corrupt_cache_auto_heal(const fs::path& dir) {
-  const std::string good_tag = model::detail::nvfp4_cache_tag(0, 0, 3, "smoothquant_awq_4over6");
+  constexpr std::string_view k_probe = "blocks.0.attn.qkv_proj";
+  constexpr std::array<std::string_view, 2> k_roots = {"model.diffusion_model.", ""};
+  const std::string good_tag = quant::nvfp4_cache_tag(0, 0, 3, "smoothquant_awq_4over6");
   const fs::path p = dir / "cache_entry.safetensors";
 
   write_nvfp4_probe_file(p, "model.diffusion_model.", false,
                          {{"format", "nvfp4"}, {"hadamard", "none"}, {"cache_tag", good_tag}});
   {
-    auto ok = model::detail::try_open_nvfp4_cache(p, 0, good_tag, 4);
+    auto ok = quant::try_open_nvfp4_cache(p, 0, good_tag, 4, k_probe, k_roots);
     require(ok.has_value(), "valid cache entry must open cleanly");
     require(fs::exists(p), "valid cache entry must remain on disk");
   }
 
   write_bytes(p, {0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, '{', 'b', 'a', 'd'});
-  require(!model::detail::try_open_nvfp4_cache(p, 0, good_tag, 4).has_value(),
+  require(!quant::try_open_nvfp4_cache(p, 0, good_tag, 4, k_probe, k_roots).has_value(),
           "corrupt/truncated cache must return nullopt");
   require(!fs::exists(p), "corrupt/truncated cache must be unlinked automatically");
 
   write_nvfp4_probe_file(p, "model.diffusion_model.", false,
                          {{"format", "w4a4"}, {"hadamard", "none"}, {"cache_tag", good_tag}});
-  require(!model::detail::try_open_nvfp4_cache(p, 0, good_tag, 4).has_value(), "wrong format must fail validation");
+  require(!quant::try_open_nvfp4_cache(p, 0, good_tag, 4, k_probe, k_roots).has_value(),
+          "wrong format must fail validation");
   require(!fs::exists(p), "wrong format cache must be unlinked");
 
   write_nvfp4_probe_file(p, "model.diffusion_model.", false,
                          {{"format", "nvfp4"}, {"hadamard", "none"}, {"cache_tag", "h3_nvfp4_v2|stale|"}});
-  require(!model::detail::try_open_nvfp4_cache(p, 0, good_tag, 4).has_value(), "stale cache_tag must fail validation");
+  require(!quant::try_open_nvfp4_cache(p, 0, good_tag, 4, k_probe, k_roots).has_value(),
+          "stale cache_tag must fail validation");
   require(!fs::exists(p), "stale cache_tag file must be unlinked");
 
   write_nvfp4_probe_file(p, "model.diffusion_model.", false,
                          {{"format", "nvfp4"}, {"hadamard", "16"}, {"cache_tag", good_tag}});
-  require(!model::detail::try_open_nvfp4_cache(p, 0, good_tag, 4).has_value(),
+  require(!quant::try_open_nvfp4_cache(p, 0, good_tag, 4, k_probe, k_roots).has_value(),
           "mismatched hadamard must fail validation");
   require(!fs::exists(p), "mismatched hadamard cache must be unlinked");
 
   write_nvfp4_probe_file(p, "model.diffusion_model.", false,
                          {{"format", "nvfp4"}, {"hadamard", "none"}, {"cache_tag", good_tag}});
-  require(!model::detail::try_open_nvfp4_cache(p, 0, good_tag, 8).has_value(),
+  require(!quant::try_open_nvfp4_cache(p, 0, good_tag, 8, k_probe, k_roots).has_value(),
           "wrong tensor count must fail validation");
   require(!fs::exists(p), "incomplete tensor count cache must be unlinked");
 }
@@ -329,7 +328,7 @@ void test_dead_pid_tmp_sweep(const fs::path& dir) {
   write_bytes(good_file, {4});
   write_bytes(non_pid, {5});
 
-  const std::size_t swept = model::detail::sweep_stale_nvfp4_temps(cache_dir);
+  const std::size_t swept = quant::sweep_stale_temps(cache_dir);
   require(swept == 2, "must sweep exactly 2 dead-PID .tmp files, got " + std::to_string(swept));
   require(!fs::exists(dead_seq) && !fs::exists(dead_legacy), "dead-PID .tmp orphans must be deleted");
   require(fs::exists(alive_tmp), "alive-PID .tmp file must NOT be deleted");

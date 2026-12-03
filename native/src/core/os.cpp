@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -525,6 +526,12 @@ std::size_t host_mem_available_bytes() noexcept {
   return avail;
 }
 
+void trim_working_set() noexcept {
+#ifdef _WIN32
+  (void)::SetProcessWorkingSetSize(::GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+#endif
+}
+
 bool is_tty(int fd) noexcept {
   if (fd < 0) return false;
 #ifdef _WIN32
@@ -626,6 +633,22 @@ std::uint64_t process_id() noexcept {
   return static_cast<std::uint64_t>(GetCurrentProcessId());
 #else
   return static_cast<std::uint64_t>(::getpid());
+#endif
+}
+
+bool is_process_alive(std::uint64_t pid) noexcept {
+  if (pid == 0 || pid == process_id()) return true;
+#ifdef _WIN32
+  if (pid > std::numeric_limits<DWORD>::max()) return false;
+  HANDLE h = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+  if (!h) return ::GetLastError() == ERROR_ACCESS_DENIED;
+  DWORD code = 0;
+  const bool alive = ::GetExitCodeProcess(h, &code) != 0 && code == STILL_ACTIVE;
+  ::CloseHandle(h);
+  return alive;
+#else
+  if (pid > static_cast<std::uint64_t>(std::numeric_limits<pid_t>::max())) return false;
+  return ::kill(static_cast<pid_t>(pid), 0) == 0 || errno != ESRCH;
 #endif
 }
 

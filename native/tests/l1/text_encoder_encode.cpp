@@ -6,8 +6,7 @@
 //   second in a batch, and with the prefix from the cache; then times 1-clip, 2-clip, and 4-clip encodes.
 #include "../text_encoder_test.h"
 #include "core/check.h"
-#include "models/text/config.h"
-#include "models/text/encoder.h"
+#include "models/qwen3vl/qwen3vl.h"
 
 #include <algorithm>
 #include <chrono>

@@ -67,7 +67,7 @@ void run_out(const RefPair& out, const __nv_bfloat16* attn, int ref_begin, int r
     const __nv_bfloat16* in = attn + std::size_t(r0) * inner_dim;
     if (gate) {
       run_pair(out, in, m, inner_dim, sv.act, hidden, 0.f, sv.mid, sv.blas_ws, stream);
-      detail::gate_slice(*gate, sv.act, gate->begin + r0, m, hidden, stream);
+      gate_slice(*gate, sv.act, gate->begin + r0, m, hidden, stream);
     } else {
       run_pair(out, in, m, inner_dim, y + std::size_t(r0) * hidden, hidden, 1.f, sv.mid, sv.blas_ws, stream);
     }
@@ -88,7 +88,7 @@ void run_fc2(const RefPair& fc2, const __nv_bfloat16* fc1_chunk, int chunk_begin
     if (gate) {
       __nv_bfloat16* delta = is_swiglu ? (sv.act + std::size_t(m) * ffn) : sv.act;
       run_pair(fc2, in, m, ffn, delta, hidden, 0.f, sv.mid, sv.blas_ws, stream);
-      detail::gate_slice(*gate, delta, gate->begin + (r0 - chunk_begin), m, hidden, stream);
+      gate_slice(*gate, delta, gate->begin + (r0 - chunk_begin), m, hidden, stream);
     } else {
       run_pair(fc2, in, m, ffn, y_chunk + std::size_t(r0 - chunk_begin) * hidden, hidden, 1.f, sv.mid, sv.blas_ws, stream);
     }
@@ -185,22 +185,20 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, fl
   return rb;
 }
 
-RefBranch::~RefBranch() {
-  gpu::drain_teardown(copy_stream_);
-  if (start_ev_) cudaEventDestroy(start_ev_);
-  for (cudaEvent_t e : copied_) if (e) cudaEventDestroy(e);
-  for (cudaEvent_t e : freed_) if (e) cudaEventDestroy(e);
-  if (copy_stream_) cudaStreamDestroy(copy_stream_);
-}
+RefBranch::~RefBranch() = default;
 
 void RefBranch::ensure_stream() {
   if (copy_stream_) return;
-  CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
-  CUDA_CHECK(cudaEventCreateWithFlags(&start_ev_, cudaEventDisableTiming));
-  for (int i = 0; i < 2; ++i) {
-    CUDA_CHECK(cudaEventCreateWithFlags(&copied_[i], cudaEventDisableTiming));
-    CUDA_CHECK(cudaEventCreateWithFlags(&freed_[i], cudaEventDisableTiming));
-  }
+  auto cs = gpu::Stream::create(true, true);
+  auto se = gpu::Event::create(cudaEventDisableTiming);
+  std::array<gpu::Event, 2> cp{gpu::Event::create(cudaEventDisableTiming),
+                               gpu::Event::create(cudaEventDisableTiming)};
+  std::array<gpu::Event, 2> fr{gpu::Event::create(cudaEventDisableTiming),
+                               gpu::Event::create(cudaEventDisableTiming)};
+  start_ev_ = std::move(se);
+  copied_ = std::move(cp);
+  freed_ = std::move(fr);
+  copy_stream_ = std::move(cs);
 }
 
 void RefBranch::issue_copies() {

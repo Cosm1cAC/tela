@@ -1,11 +1,37 @@
 # Tela C++20 / CUDA Coding Style
 
-Tela is a pure C++20/CUDA inference engine (`core/`, `gpu/`, `layout/`, `kernels/`, `models/`, `plan/`, `engine/`, `lora/`).
+Tela is a pure C++20/CUDA inference engine (`core/`, `layout/`, `kernels/`, `gpu/`, `plan/`, `lora/`, `nn/`, `models/`, `engine/`).
 This guide distills proven systems discipline from **TigerBeetle `TIGER_STYLE`** (explicit bounds, assertions, units), **Go / Rust / Abseil** (zero-stutter naming), and **FlashInfer / llama.cpp / vLLM** (RAII GPU resources, zero hot-loop stalls).
 
 ---
 
-## 1. Architecture, Headers & Control Flow
+## 1. Architecture & File Layout
+
+**Acyclic five-layer dependency graph (`native/src/`):**
+
+```text
+core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/
+  |         |                  ^
+  +-> layout/ -> plan/ --------+ (via models/common)
+  +-> gpu/ --------------------+
+```
+
+- **Strict layer boundaries:**
+  1. `core/` — OS, GPU RAII (`cuda_raii.h`, `PinnedUploader`), `Arena`, `Bump`, `Heap`, `Ring`, `Safetensors`, `Perf`. Zero ML or tensor concepts.
+  2. `kernels/` — Hand-tuned CUDA/PTX primitives (`linear/`, `flash/`, `attn/`, `norm/`, `conv/`, `embed/`). Never includes `nn/` or `models/`.
+  3. `lora/` — LoRA factor math and `:branch` fusion kernels. Never hardcodes model dimensions.
+  4. `nn/` — Model-agnostic PyTorch-style building blocks. **One primitive per file pair** (`tensor.h`, `ctx.h`, `norm.{h,cpp}`, `linear.{h,cpp}`, `mlp.{h,cpp}`, `flash.h`) — never dump primitives into a kitchen-sink `nn.cpp`. Keep headers NVCC-free and zero-`virtual`.
+  5. `models/` —
+     - `models/common/` — Shared, 100% model-agnostic runtime orchestration (`graph`, `sampler`, `quantize`, `hessian`, `tokenizer`, `fit`, `tile`, `resample`). **Never** includes `models/<family>/`.
+     - `models/<family>/` — **One self-contained folder per model family, one file per model** (`models/h3/{dit,video_vae,image_vae,audio_vae,dwd_head}.cpp`, `models/qwen3vl/qwen3vl.cpp`, future `models/<family>/`). Family-specific `.cu`/`.cuh` kernels live inside `models/<family>/kernels/`.
+  6. `engine/` — Top-level pipeline, CLI/C API, media codecs, and caching.
+- **Explicit per-model CMake targets:** List sources explicitly for `h3_nn`, `h3_common`, and each model target (`h3_dit`, `h3_video_vae`, `h3_audio_vae`, `h3_qwen3vl`) — zero `GLOB_RECURSE` on `models/`. Keep standalone `tela_w4a4` isolated.
+- **Move-only RAII, `nn::Ctx`, and convergent state mutators:**
+  - Every GPU/host resource (`gpu::Stream`, `gpu::Event`, `Ring::Guard`, `Heap`, `Arena`, `Pinned`) is move-only (`= delete` copy) with `noexcept` teardown.
+  - Size every scratch arena through `nn::Ctx::measure()` and execute through `nn::Ctx::over(ptr, bytes, stream)` with scoped `c.scope()` lifetimes. Never pass a fake 0-byte `Ctx::over(ptr, 0, stream)` or leave legacy raw scratch structs behind.
+  - Memory and residency mutators must be **bidirectional and convergent** (`Heap::pin_host_tail(from_bytes)`, `set_vram_budget(bytes)`), handling grow, shrink, and reset cleanly — never one-way `shrink_X()` hacks.
+
+## 2. Structs, Headers & Control Flow
 
 - **Flat, data-oriented structs.** Prefer plain value structs (`gpu::Facts`, `Slot`, `DenseGemm`, `Bump`) over class hierarchies. Zero virtual dispatch or RTTI on inference paths.
 - **No wrapper classes, no `utils/` dumps.** Put shared helpers in the owning module (`core/`, `kernels/attn/common/ptx.cuh`, `kernels/linear/int4_common.cuh`, `kernels/linear/blas.h`). Deduplicate before adding a second copy.
@@ -14,7 +40,7 @@ This guide distills proven systems discipline from **TigerBeetle `TIGER_STYLE`**
 - **Short functions (~60 lines max).** Split by execution phase (validate → plan → launch), not arbitrary one-line wrappers.
 - **Runtime hardware dispatch, device-only ISA guards.** Select kernels, tiles, and precision at runtime from `gpu::Facts` (`cc`, `sms`, `l2`, `smem`, `vram`, `has_fp8`) — never `#ifdef` per GPU model in host code. `#if __CUDA_ARCH__ >= 890` is allowed **only** inside low-level `.cu`/`.cuh` PTX/intrinsic leaves to gate instructions an older SM cannot assemble.
 
-## 2. Naming, Types & Units (Zero Stutter)
+## 3. Naming, Types & Units (Zero Stutter)
 
 - **Namespace = noun, function = 1–2 word verb.** Never repeat the module or type name, never use vague verbs (`put`, `place`, `do_work`), and never write opaque booleans (`fast_lagged`).
 - **Avoid `std::` / C collisions.** Keep 1-word verbs as methods (`heap.trim()`, `ring.acquire()`) or sub-namespace-qualified calls (`lora::fold()`, `geometry::fit_mp()`). Never put bare `move`, `swap`, `copy`, `open`, `close`, or `free` in root namespace. `extern "C"` ABI symbols always keep the flat prefix (`tela_*` / `h3_*`).
@@ -34,7 +60,7 @@ Placement arena::pack_slots(std::span<const Slot> slots, std::size_t align_bytes
 void residency::ensure_vram(std::size_t need_bytes, cudaStream_t stream);
 ```
 
-## 3. CUDA & Hot-Loop Discipline
+## 4. CUDA & Hot-Loop Discipline
 
 - **RAII owns every GPU resource.** Use `Heap`, `Arena`, `Bump`, `Pinned`, `Ring`, or local RAII descriptor guards (`linear::Descs`) with deleted copy and explicit move. No paired raw `cudaMalloc` / `cudaFree` in engine or kernel code.
 - **Zero stalls or allocations in hot loops.** Never call `cudaDeviceSynchronize`, `cudaMalloc`, `cudaFree`, `std::vector` reallocations, or uncached `cublasLtMatmulAlgoGetHeuristic` per block or per step. Pass non-owning views (`std::span<const T>`, raw pointers + counts).
@@ -90,7 +116,7 @@ void residency::ensure_vram(std::size_t need_bytes, cudaStream_t stream);
   ```
 - **Device kernel hygiene.** Mark non-aliasing pointers `__restrict__`, pass tile/head dims as `template <int ...>` constants, use vectorized loads (`float4`, `uint4`), and never use STL containers on device.
 
-## 4. Safety, Assertions & Error Contract
+## 5. Safety, Assertions & Error Contract
 
 - **Three-tier assertions (strict on host, zero overhead in release kernels):**
   1. **Compile-time (`static_assert`):** Struct sizes, alignments, tile divisibility, and warp counts — host and device.
@@ -102,7 +128,7 @@ void residency::ensure_vram(std::size_t need_bytes, cudaStream_t stream);
   - Corrupted internal engine invariants fail fast immediately — never proceed with dangling or overlapping device memory.
 - **Test oracle discipline:** Derive numeric tolerances from measured FP64/FP32 oracles (never loosen bars to pass), and prove every new test once by breaking the code it guards.
 
-## 5. Comments & Pre-Merge Unslop
+## 6. Comments & Pre-Merge Unslop
 
 - **Zero explanatory prose comments.** Code must be self-documenting via crisp names (`namespace::verb`) and types. Delete every comment that narrates C++ or drifts from code.
 - **Keep ONLY rare, verified non-obvious invariants (1–2 lines, verified against the code below):**

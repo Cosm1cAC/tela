@@ -1,8 +1,8 @@
 // H3 presentation (present for sheet + clip, and rope) against ComfyUI's reference goldens on crush 0.5 MP and 0.92 MP.
 #include "check.h"
-#include "models/text/config.h"
-#include "models/text/tokenizer.h"
-#include "models/text/tokens.h"
+#include "models/qwen3vl/qwen3vl.h"
+#include "models/common/tokenizer.h"
+#include "models/qwen3vl/qwen3vl_tokens.h"
 
 #include <nlohmann/json.hpp>
 

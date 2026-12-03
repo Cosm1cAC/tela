@@ -372,5 +372,45 @@ void read_into(const Safetensors& file, std::string_view name, std::int8_t* dst,
   std::memcpy(dst, v.data, v.bytes);
 }
 
+
+namespace {
+std::string format_shape(std::span<const std::int64_t> shape) {
+  std::string out = "[";
+  for (std::size_t i = 0; i < shape.size(); ++i) {
+    if (i > 0) out += ", ";
+    out += std::to_string(shape[i]);
+  }
+  out += ']';
+  return out;
 }
 
+bool same_shape(const std::vector<std::int64_t>& a, std::span<const std::int64_t> b) {
+  return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
+}
+}
+
+const TensorView& expect_tensor(const Safetensors& file, std::string_view name, Dtype dtype,
+                                std::span<const std::int64_t> shape) {
+  const TensorView& view = file.at(name);
+  if (view.dtype != dtype)
+    throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has dtype " +
+                             dtype_name(view.dtype) + ", expected " + dtype_name(dtype));
+  if (!same_shape(view.shape, shape))
+    throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has shape " +
+                             format_shape(view.shape) + ", expected " + format_shape(shape));
+  return view;
+}
+
+const TensorView& expect_float(const Safetensors& file, std::string_view name,
+                               std::span<const std::int64_t> shape) {
+  const TensorView& view = file.at(name);
+  if (view.dtype != Dtype::f32 && view.dtype != Dtype::bf16 && view.dtype != Dtype::f16)
+    throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has non-float dtype " +
+                             dtype_name(view.dtype));
+  if (!same_shape(view.shape, shape))
+    throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has shape " +
+                             format_shape(view.shape) + ", expected " + format_shape(shape));
+  return view;
+}
+
+}

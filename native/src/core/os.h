@@ -68,6 +68,7 @@ void free_hugepage(void* ptr, std::size_t bytes) noexcept;
 
 std::size_t host_mem_available_bytes() noexcept;
 std::size_t host_mem_total_bytes() noexcept;
+void trim_working_set() noexcept;
 bool is_tty(int fd) noexcept;
 int terminal_cols(int fd) noexcept;
 std::filesystem::path executable_dir();
@@ -76,6 +77,7 @@ std::string env_var(const char* name);
 void set_env(const char* name, const char* value);
 void unset_env(const char* name);
 std::uint64_t process_id() noexcept;
+bool is_process_alive(std::uint64_t pid) noexcept;
 bool is_executable(const std::filesystem::path& path) noexcept;
 
 std::FILE* popen_cmd(const char* cmd, const char* mode) noexcept;

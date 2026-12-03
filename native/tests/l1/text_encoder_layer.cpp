@@ -5,12 +5,12 @@
 // clip's rows reading it, so the test also proves the split changes nothing the bar can see. The bar is the reference's
 // own distance to the oracle (te-4) + the measured BF16 GEMM-output floor (docs/text_encoder.md §5).
 #include "../text_encoder_test.h"
+#include "core/arena.h"
 #include "core/check.h"
 #include "core/ring.h"
-#include "models/text/config.h"
-#include "models/text/layer.h"
-#include "models/text/tokens.h"
-#include "models/text/weights.h"
+#include "models/qwen3vl/qwen3vl.h"
+#include "models/qwen3vl/qwen3vl_tokens.h"
+#include "nn/ctx.h"
 
 #include <cstdio>
 
@@ -49,26 +49,32 @@ void run_case(const char* name, const Host& host, cudaStream_t stream) {
   const std::vector<std::int32_t> segments{0, rows - prefix};
   const Rows r{.rows = rows, .prefix_rows = prefix, .cached_rows = prefix, .segments = put(segments), .clips = 1,
                .rope = put(rope(tokens))};
-  const int chunk = std::min(rows, mlp_chunk);
-  const Scratch s{device<float>(std::size_t(rows) * hidden), device<__nv_bfloat16>(std::size_t(rows) * hidden),
-                  device<__nv_bfloat16>(std::size_t(rows) * qkv_rows), device<__nv_bfloat16>(std::size_t(rows) * q_heads * head_dim),
-                  device<__nv_bfloat16>(std::size_t(rows) * hidden), device<__nv_bfloat16>(std::size_t(chunk) * 2 * ffn),
-                  device<std::byte>(std::max(linear::coded_bytes(linear::Format::int8, linear::Input::plain, rows, q_heads * head_dim),
-                                             linear::coded_bytes(linear::Format::int8, linear::Input::swiglu, chunk, ffn))),
-                  device<__nv_bfloat16>(std::size_t(2) * kv_heads * prefix * head_dim)};
+  float* d_h = device<float>(std::size_t(rows) * hidden);
+  __nv_bfloat16* d_prefix_kv = device<__nv_bfloat16>(std::size_t(2) * kv_heads * prefix * head_dim);
   std::byte* slot = device<std::byte>(host.pieces.slot_bytes);
+
+  nn::Ctx mc = nn::Ctx::measure();
+  Layer dummy_w{};
+  dummy_w.qkv = {.rows = qkv_rows, .cols = hidden};
+  dummy_w.o = {.rows = hidden, .cols = q_heads * head_dim};
+  dummy_w.gate_up = {.rows = 2 * ffn, .cols = hidden};
+  dummy_w.down = {.rows = hidden, .cols = ffn};
+  forward_lm_layer(mc, 0, dummy_w, r, nullptr, nullptr);
+  Arena work_arena;
+  work_arena.resize(mc.total_bytes());
 
   bool is_pass = true;
   for (int layer : {0, 1, 48, 49}) {
     const std::string key = "lm.layer" + std::to_string(layer);
     const auto in_fp32 = check::read<float>(dump, key + ".in");
-    CUDA_CHECK(cudaMemcpy(s.h, in_fp32.data(), in_fp32.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_h, in_fp32.data(), in_fp32.size() * sizeof(float), cudaMemcpyHostToDevice));
     const Pieces one{{host.pieces.copies[vision_pieces + layer]}, host.pieces.slot_bytes};
     Ring ring(one, 1, slot, stream);
-    run_layer(0, layer_at(ring.acquire(0)), r, s, stream);
+    nn::Ctx ctx = nn::Ctx::over(work_arena.at(0), work_arena.capacity(), stream);
+    forward_lm_layer(ctx, 0, layer_at(ring.acquire(0)), r, d_h, d_prefix_kv);
     ring.release(0);
     std::vector<float> got(std::size_t(rows) * hidden);
-    CUDA_CHECK(cudaMemcpyAsync(got.data(), s.h, got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(got.data(), d_h, got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto want = check::read<float>(oracle, "layer" + std::to_string(layer) + ".oracle");
     const auto ours = te_test::rel_l2(got, want, is_vision, hidden);

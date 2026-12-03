@@ -11,7 +11,7 @@
 
 #include "check.h"
 #include "core/check.h"
-#include "models/text/weights.h"
+#include "models/qwen3vl/qwen3vl.h"
 
 namespace {
 

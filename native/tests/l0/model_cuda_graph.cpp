@@ -11,8 +11,8 @@
 #include "kernels/linear/linear.h"
 #include "layout/layout.h"
 #include "lora/ref_branch.h"
-#include "models/dit/graph.h"
-#include "models/dit/model.h"
+#include "models/h3/dit_graph.h"
+#include "models/h3/dit.h"
 #include "plan/plan.h"
 
 #include <cuda_bf16.h>

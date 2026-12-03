@@ -5,7 +5,7 @@
 #include "core/safetensors.h"
 #include "doctor.h"
 #include "engine/options.h"
-#include "models/vae/video/image_vae.h"
+#include "models/h3/image_vae.h"
 #include "serve.h"
 
 #include <cuda_fp16.h>

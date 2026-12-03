@@ -1,0 +1,91 @@
+#pragma once
+
+#include "models/common/graph.h"
+#include "models/h3/dit.h"
+
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace h3::model {
+
+struct WarmShapeKey {
+  int rows = 0;
+  int qkv_chunk = 0;
+  int swiglu_chunk = 0;
+  linear::Format weights = linear::Format::int8;
+  linear::Path linear = linear::Path::base;
+  attn::Path dense = attn::Path::mma_int8;
+  attn::Path sparse = attn::Path::mma_int8;
+  bool operator==(const WarmShapeKey&) const = default;
+};
+
+struct GraphKey {
+  int rows = 0;
+  int qkv_chunk = 0;
+  int swiglu_chunk = 0;
+  int timesteps = 0;
+  int range_count = 0;
+  int cfg_branch = 0;
+  bool has_lagged = false;
+  bool is_dense = true;
+  linear::Format weights = linear::Format::int8;
+  linear::Path linear = linear::Path::base;
+  attn::Path dense = attn::Path::mma_int8;
+  attn::Path sparse = attn::Path::mma_int8;
+  std::uintptr_t stream = 0;
+  std::uintptr_t h_ptr = 0;
+  std::uintptr_t attn_ptr = 0;
+  std::uintptr_t y_ptr = 0;
+  std::uintptr_t adaln_ptr = 0;
+  std::uintptr_t attn_scratch_ptr = 0;
+  std::uintptr_t out_scratch_ptr = 0;
+  std::uintptr_t mlp_scratch_ptr = 0;
+  std::size_t attn_scratch_bytes = 0;
+  std::size_t out_scratch_bytes = 0;
+  std::size_t mlp_scratch_bytes = 0;
+  std::size_t attn_ws_bytes = 0;
+  std::uintptr_t rope_ptr = 0;
+  std::uintptr_t plan_state_ptr = 0;
+  std::uintptr_t step_curve_ptr = 0;
+  std::uintptr_t step_ranges_ptr = 0;
+  std::uintptr_t qkv_stats_ptr = 0;
+  std::uintptr_t qkv_v_peak_next_ptr = 0;
+  std::uint64_t weights_hash = 0;
+  bool operator==(const GraphKey&) const = default;
+};
+
+struct GraphPerfSnapshot {
+  perf::Fusion qkv_chunk;
+  perf::Fusion quant_norm;
+  perf::Fusion attn_gate;
+  perf::Fusion swiglu_quant;
+  perf::Fusion mlp_gate;
+};
+
+using GraphEntry = GraphCacheEntry<GraphKey, GraphPerfSnapshot>;
+
+struct DitGraphCache : GraphCache<GraphKey, GraphPerfSnapshot, k_max_graph_entries> {
+  std::vector<WarmShapeKey> warmed_shapes;
+
+  bool is_warmed(const WarmShapeKey& shape) const;
+  void mark_warmed(const WarmShapeKey& shape);
+  void evict_branch(int cfg_branch) noexcept;
+};
+
+struct GraphGate {
+  bool eligible = false;
+  const char* reason = nullptr;
+};
+
+GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps,
+                           const plan::Settings& attention, cudaStream_t stream);
+
+using EagerBlocksFn = void (*)(void* ctx, bool allow_block_progress);
+
+void dispatch_dit_blocks(Model& model, const Request& request, int step, int steps, const plan::Settings& attention,
+                         cudaStream_t stream, EagerBlocksFn run_eager, void* ctx);
+
+}

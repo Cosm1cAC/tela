@@ -63,7 +63,11 @@ void swiglu_strip(const __nv_bfloat16* fc1, int row_begin, int row_count, int co
 
 inline bool active(std::span<const Factors> factors) noexcept { return !factors.empty(); }
 
-std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows);
+void gate_slice(const linear::Gate& gate, const __nv_bfloat16* delta, int row_begin, int row_count, int width,
+                cudaStream_t stream);
+
+std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int cols,
+                                 linear::Input input = linear::Input::plain, bool gated = true);
 void branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
             __nv_bfloat16* y, void* scratch, cudaStream_t stream);
 void branch_gate(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,

@@ -16,8 +16,21 @@ from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 SCAN_ROOTS = (ROOT / "native" / "src", ROOT / "native" / "apps")
-HOT_DIRS = ("native/src/models/", "native/src/kernels/", "native/src/lora/", "native/src/plan/")
-PIN_DIRS = ("native/src/models/", "native/src/plan/", "native/src/lora/")
+HOT_DIRS = (
+    "native/src/models/",
+    "native/src/kernels/",
+    "native/src/lora/",
+    "native/src/plan/",
+    "native/src/nn/",
+)
+PIN_DIRS = (
+    "native/src/models/",
+    "native/src/plan/",
+    "native/src/lora/",
+    "native/src/nn/",
+    "native/src/core/pinned_uploader.",
+)
+DIT_PREFIXES = ("native/src/models/h3/dit", "native/src/models/common/", "native/src/nn/")
 
 ALLOW_RE = re.compile(r"//\s*(?:perf-lint-ok:\s*(.+)|perf-lint:\s*allow\s*\(([^)]+)\))")
 STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"')
@@ -27,9 +40,11 @@ LT_HEURISTIC_RE = re.compile(r"\bcublasLtMatmulAlgoGetHeuristic\s*\(")
 HOT_GETENV_RE = re.compile(r"\bstd::getenv\s*\(")
 UNBOUNDED_PIN_RE = re.compile(r"(?:\bPinned(?:\s+\w+)?\s*\(|\bmake_unique\s*<\s*Pinned\s*>\s*\(|\bcudaHostRegister\s*\()")
 FUSION_GATE_RE = re.compile(
-    r"(?:\b(?:block|blk)\.branch\[\d+\]\.empty\s*\(|\b\w+_branch\.empty\s*\(|\bcan_swiglu\s*\(|\bcan_fuse_\w+\s*=|\bcan_chunk_qkv\s*=\s*false)"
+    r"(?:\b(?:block|blk)\.branch\[\d+\]\.empty\s*\(|\b\w+_branch\.empty\s*\(|\b(?:fc1|fc2|target|w)\.branch\.empty\s*\(|\bcan_swiglu\s*\(|\bcan_fuse_\w+\s*=|\bcan_chunk_qkv\s*=\s*false)"
 )
-BRANCH_GATE_RE = re.compile(r"(?:\b(?:block|blk)\.branch\[\d+\]\.empty\s*\(|\b\w+_branch\.empty\s*\()")
+BRANCH_GATE_RE = re.compile(
+    r"(?:\b(?:block|blk)\.branch\[\d+\]\.empty\s*\(|\b\w+_branch\.empty\s*\(|\b(?:fc1|fc2|target|w)\.branch\.empty\s*\()"
+)
 MAGIC_FRAME_RE = re.compile(r"\bguide_frames\s*>\s*([1-9]\d+)\b")
 CODEC_EVICT_RE = re.compile(r"\b(?:impl_->(?:text|audio|video_enc)\.reset\s*\(\)|impl_->evict_video_enc\s*\(\))")
 OPT_VEC_DATA_RE = re.compile(
@@ -71,7 +86,7 @@ def scan_file(path: Path) -> list[Finding]:
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     out: list[Finding] = []
     in_block = in_encode = False
-    is_hot, is_dit, is_pin = rel.startswith(HOT_DIRS), rel.startswith("native/src/models/dit/"), rel.startswith(PIN_DIRS)
+    is_hot, is_dit, is_pin = rel.startswith(HOT_DIRS), rel.startswith(DIT_PREFIXES), rel.startswith(PIN_DIRS)
     is_codecs = rel == "native/src/engine/codecs.cpp"
 
     for idx, raw in enumerate(lines):
@@ -113,7 +128,16 @@ def scan_file(path: Path) -> list[Finding]:
                 out.append(Finding(rel, ln, "unbounded-pin", "Pinned host alloc without host_mem_available_bytes() check"))
         if is_dit and FUSION_GATE_RE.search(code):
             nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
-            if not (code.lstrip().startswith("bool can_swiglu(") or "lora::branch(" in raw or "lora::branch(" in nxt or "needs_full_" in raw or is_telemetry_reason(lines, idx)):
+            if not (
+                code.lstrip().startswith("bool can_swiglu(")
+                or "bool has_branch(" in code
+                or "lora::branch(" in raw
+                or "lora::branch(" in nxt
+                or "lora::branch_gate(" in raw
+                or "lora::branch_gate(" in nxt
+                or "needs_full_" in raw
+                or is_telemetry_reason(lines, idx)
+            ):
                 if not has_nearby(lines, idx, ("perf::state()", "used_fused"), 12):
                     out.append(Finding(rel, ln, "silent-fusion-bypass", "fusion bypass without nearby perf::state() telemetry"))
                 elif BRANCH_GATE_RE.search(code):
@@ -130,14 +154,37 @@ def scan_file(path: Path) -> list[Finding]:
     return out
 
 
-def scan_tree() -> list[Finding]:
-    return [
-        f
-        for root in SCAN_ROOTS if root.is_dir()
-        for path in sorted(root.rglob("*"))
-        if path.suffix in {".cpp", ".cu", ".h", ".cuh"} and path.is_file()
-        for f in scan_file(path)
-    ]
+def scan_tree() -> tuple[list[Finding], dict[str, int]]:
+    counts = {
+        "h3_dit_files": 0,
+        "nn_files": 0,
+        "common_files": 0,
+        "hot_files": 0,
+        "pin_files": 0,
+        "codecs_files": 0,
+    }
+    findings: list[Finding] = []
+    for root in SCAN_ROOTS:
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*")):
+            if path.suffix not in {".cpp", ".cu", ".h", ".cuh"} or not path.is_file():
+                continue
+            rel = path.relative_to(ROOT).as_posix()
+            if rel.startswith("native/src/models/h3/dit"):
+                counts["h3_dit_files"] += 1
+            if rel.startswith("native/src/nn/"):
+                counts["nn_files"] += 1
+            if rel.startswith("native/src/models/common/"):
+                counts["common_files"] += 1
+            if rel.startswith(HOT_DIRS):
+                counts["hot_files"] += 1
+            if rel.startswith(PIN_DIRS):
+                counts["pin_files"] += 1
+            if rel == "native/src/engine/codecs.cpp":
+                counts["codecs_files"] += 1
+            findings.extend(scan_file(path))
+    return findings, counts
 
 
 def print_findings(findings: list[Finding], header: str) -> None:
@@ -157,7 +204,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--report", action="store_true", help="Print full breakdown by rule & file and exit 0")
     parser.add_argument("--strict", action="store_true", help="Fail (exit 1) on any violation (default)")
     args = parser.parse_args(argv)
-    findings = scan_tree()
+    findings, counts = scan_tree()
+    missing = [k for k, v in counts.items() if v == 0]
+    if missing:
+        print(f"perf-lint SELF-CHECK FAILED: empty category counts: {missing} (counts={counts})", file=sys.stderr)
+        return 1
     if args.report and not args.strict:
         print_findings(findings, "perf-lint report")
         return 0
@@ -165,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
         print_findings(findings, "perf-lint FAILED")
         print("\nFix the violation or justify cold-path usage with `// perf-lint-ok: <reason>`.")
         return 1
-    print("perf-lint OK (0 violations)")
+    print(f"perf-lint OK (0 violations; {counts})")
     return 0
 
 

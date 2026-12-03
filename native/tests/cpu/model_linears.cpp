@@ -2,7 +2,7 @@
 // seed_of against Python's comfy.utils.string_to_seed.
 #include "check.h"
 #include "lora/lora.h"
-#include "models/dit/model.h"
+#include "models/h3/dit.h"
 
 #include <filesystem>
 #include <set>

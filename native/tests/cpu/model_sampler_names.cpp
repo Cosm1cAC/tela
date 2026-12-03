@@ -1,7 +1,7 @@
 // h3::parse::named with sampler_names names the samplers there are when it refuses one; noise_count is the step noises a sampler consumes.
 #include "check.h"
 #include "core/parse.h"
-#include "models/dit/model.h"
+#include "models/h3/dit.h"
 
 using namespace h3::model;
 

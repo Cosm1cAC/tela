@@ -4,7 +4,7 @@
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "lora/lora.h"
-#include "models/dit/model.h"
+#include "models/h3/dit.h"
 
 #include <cstddef>
 #include <cstdint>

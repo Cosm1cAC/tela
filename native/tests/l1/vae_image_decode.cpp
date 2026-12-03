@@ -5,7 +5,7 @@
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
-#include "models/vae/video/image_vae.h"
+#include "models/h3/image_vae.h"
 
 #include <cuda_runtime.h>
 

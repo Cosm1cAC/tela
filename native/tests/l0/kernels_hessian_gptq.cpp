@@ -8,7 +8,8 @@
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/hessian_gptq.h"
 #include "kernels/linear/linear.h"
-#include "models/dit/hessian_capture.h"
+#include "models/common/hessian.h"
+#include "models/h3/dit.h"
 
 #include <nlohmann/json.hpp>
 
@@ -240,7 +241,7 @@ void test_capture_and_av_scales(cudaStream_t stream) {
   }
 
   {
-    const auto dit_layers = hess::default_dit_layers(50);
+    const auto dit_layers = model::default_dit_layers(50);
     hess::CaptureConfig full_cfg{.out_dir = out_dir / "vram_probe", .layers = dit_layers, .reservoir_tokens = 256};
     hess::Capture full_cap(full_cfg);
     std::printf("[capture] 200-layer VRAM=%.2f MiB, diag_rms_rel_err(v)=%.2e, (a)=%.2e\n",

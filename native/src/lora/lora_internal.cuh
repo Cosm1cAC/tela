@@ -20,9 +20,6 @@ __device__ __forceinline__ uint4 pack8_bf16(const float (&v)[8]) {
   return raw;
 }
 
-void gate_slice(const linear::Gate& gate, const __nv_bfloat16* delta, int row_begin, int row_count, int width,
-                cudaStream_t stream);
-
 void bf16_gemm(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y, int m, int n, int k,
                std::int64_t ldx, std::int64_t ldy, float alpha, float beta, void* ws, std::size_t ws_bytes,
                cudaStream_t stream);

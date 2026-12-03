@@ -1,0 +1,395 @@
+#include "models/qwen3vl/kernels/qwen3vl_kernels.h"
+
+#include "core/check.h"
+#include "core/math.h"
+#include "models/qwen3vl/qwen3vl.h"
+
+namespace h3::text_encoder {
+namespace {
+
+constexpr int k_block_threads = 256;
+constexpr int k_vision_half_dim = vision_head_dim / 2;
+
+template <Scatter Op>
+__global__ void scatter_rows(float* h, const __nv_bfloat16* features, const std::int32_t* rows) {
+  const int i = blockIdx.x;
+  const int row = rows[i];
+  if (row < 0) return;
+  auto* dst = reinterpret_cast<float2*>(h + std::size_t(row) * hidden);
+  const auto* src = reinterpret_cast<const __nv_bfloat162*>(features + std::size_t(i) * hidden);
+  for (int c = threadIdx.x; c < hidden / 2; c += blockDim.x) {
+    const float2 b = __bfloat1622float2(src[c]);
+    if constexpr (Op == Scatter::copy) {
+      dst[c] = b;
+    } else {
+      const float2 a = dst[c];
+      dst[c] = make_float2(a.x + b.x, a.y + b.y);
+    }
+  }
+}
+
+__global__ void __launch_bounds__(k_block_threads)
+rms_norm_kernel(const float* x, const __nv_bfloat16* weight, float eps, __nv_bfloat16* out) {
+  constexpr int vecs = hidden / 4;
+  constexpr int per_thread = vecs / k_block_threads;
+  __shared__ float smem[k_block_threads / 32];
+
+  const auto* row_in = reinterpret_cast<const float4*>(x + std::size_t(blockIdx.x) * hidden);
+  auto* row_out = reinterpret_cast<uint2*>(out + std::size_t(blockIdx.x) * hidden);
+  const auto* w4 = reinterpret_cast<const uint2*>(weight);
+
+  float4 vals[per_thread];
+  float ss = 0.0f;
+#pragma unroll
+  for (int i = 0; i < per_thread; ++i) {
+    const int idx = threadIdx.x + i * k_block_threads;
+    const float4 v = row_in[idx];
+    vals[i] = v;
+    ss = fmaf(v.x, v.x, ss);
+    ss = fmaf(v.y, v.y, ss);
+    ss = fmaf(v.z, v.z, ss);
+    ss = fmaf(v.w, v.w, ss);
+  }
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+  if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ss;
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    float s = (threadIdx.x < (k_block_threads >> 5)) ? smem[threadIdx.x] : 0.0f;
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+    if (threadIdx.x == 0) smem[0] = rsqrtf(s * (1.0f / float(hidden)) + eps);
+  }
+  __syncthreads();
+  const float inv = smem[0];
+
+#pragma unroll
+  for (int i = 0; i < per_thread; ++i) {
+    const int idx = threadIdx.x + i * k_block_threads;
+    const uint2 wu = w4[idx];
+    const auto* wp = reinterpret_cast<const __nv_bfloat162*>(&wu);
+    const float2 w0 = __bfloat1622float2(wp[0]), w1 = __bfloat1622float2(wp[1]);
+    uint2 packed;
+    auto* op = reinterpret_cast<__nv_bfloat162*>(&packed);
+    op[0] = __floats2bfloat162_rn(vals[i].x * inv * w0.x, vals[i].y * inv * w0.y);
+    op[1] = __floats2bfloat162_rn(vals[i].z * inv * w1.x, vals[i].w * inv * w1.y);
+    row_out[idx] = packed;
+  }
+}
+
+__global__ void add_residual_bf16_kernel(float* h, const __nv_bfloat16* delta, std::size_t vecs) {
+  const std::size_t i = std::size_t(blockIdx.x) * k_block_threads + threadIdx.x;
+  if (i >= vecs) return;
+  auto* hp = reinterpret_cast<float4*>(h);
+  const auto* dp = reinterpret_cast<const uint2*>(delta);
+  float4 a = hp[i];
+  const uint2 du = dp[i];
+  const auto* b = reinterpret_cast<const __nv_bfloat162*>(&du);
+  const float2 d0 = __bfloat1622float2(b[0]), d1 = __bfloat1622float2(b[1]);
+  a.x += d0.x;
+  a.y += d0.y;
+  a.z += d1.x;
+  a.w += d1.y;
+  hp[i] = a;
+}
+
+__global__ void to_bf16_kernel(const float* h, __nv_bfloat16* out, std::size_t vecs) {
+  const std::size_t i = std::size_t(blockIdx.x) * k_block_threads + threadIdx.x;
+  if (i >= vecs) return;
+  const float4 a = reinterpret_cast<const float4*>(h)[i];
+  uint2 packed;
+  auto* op = reinterpret_cast<__nv_bfloat162*>(&packed);
+  op[0] = __floats2bfloat162_rn(a.x, a.y);
+  op[1] = __floats2bfloat162_rn(a.z, a.w);
+  reinterpret_cast<uint2*>(out)[i] = packed;
+}
+
+__global__ void __launch_bounds__(k_block_threads)
+unpack_w4g32_kernel(const std::uint32_t* __restrict__ codes, const std::uint16_t* __restrict__ params,
+                    std::size_t chunks, uint2* __restrict__ out) {
+  const std::size_t tid = std::size_t(blockIdx.x) * k_block_threads + threadIdx.x;
+  if (tid >= chunks) return;
+  const std::uint32_t packed = codes[tid];
+  const std::uint16_t prm = params[tid >> 2];
+  const float lo = float(static_cast<std::int8_t>(prm & 0xFFu));
+  const float step = float(prm >> 8) * (1.0f / 15.0f);
+
+  auto deq = [&](int shift) -> std::uint32_t {
+    const float q = float((packed >> shift) & 0xFu);
+    int v = __float2int_rn(fmaf(q, step, lo));
+    v = max(-127, min(127, v));
+    return static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(v)));
+  };
+  const std::uint32_t w0 = deq(0) | (deq(4) << 8) | (deq(8) << 16) | (deq(12) << 24);
+  const std::uint32_t w1 = deq(16) | (deq(20) << 8) | (deq(24) << 16) | (deq(28) << 24);
+  out[tid] = make_uint2(w0, w1);
+}
+
+__global__ void __launch_bounds__(head_dim)
+reduce_prompt_attn_kernel(const __nv_bfloat16* __restrict__ clip_qkv, const __nv_bfloat16* __restrict__ prefix_k,
+                          int cached_rows, int prompt_begin, int q_stride, int q_samples,
+                          float* __restrict__ out_attn) {
+  const int q_idx = blockIdx.x;
+  const int h = blockIdx.y;
+  const int d = threadIdx.x;
+  const int q_row = prompt_begin + q_idx * q_stride;
+  const int kv_h = h / (q_heads / kv_heads);
+  const int max_k = cached_rows + q_row;
+
+  const float scale = rsqrtf(float(head_dim));
+  const float qv = __bfloat162float(clip_qkv[std::size_t(q_row) * qkv_rows + h * head_dim + d]) * scale;
+  const __nv_bfloat16* pk_head = prefix_k + std::size_t(kv_h) * cached_rows * head_dim;
+  const __nv_bfloat16* ck_base = clip_qkv + (q_heads + kv_h) * head_dim;
+
+  __shared__ float warp_sum[4];
+  auto dot_key = [&](int k) -> float {
+    const float kv = (k < cached_rows)
+                         ? __bfloat162float(pk_head[std::size_t(k) * head_dim + d])
+                         : __bfloat162float(ck_base[std::size_t(k - cached_rows) * qkv_rows + d]);
+    float s = qv * kv;
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+    if ((d & 31) == 0) warp_sum[d >> 5] = s;
+    __syncthreads();
+    float tot = 0.0f;
+    if (d < 4) tot = warp_sum[d];
+    if (d < 32) {
+      tot += __shfl_xor_sync(0xffffffffu, tot, 2);
+      tot += __shfl_xor_sync(0xffffffffu, tot, 1);
+      if (d == 0) warp_sum[0] = tot;
+    }
+    __syncthreads();
+    return warp_sum[0];
+  };
+
+  float m = -1e30f, l = 0.0f;
+  for (int k = 0; k <= max_k; ++k) {
+    const float s = dot_key(k);
+    const float m_new = fmaxf(m, s);
+    l = l * expf(m - m_new) + expf(s - m_new);
+    m = m_new;
+  }
+  const float inv_norm = (l > 0.0f) ? (1.0f / (l * float(q_samples * q_heads))) : 0.0f;
+  for (int k = 0; k <= max_k; ++k) {
+    const float s = dot_key(k);
+    if (d == 0) atomicAdd(&out_attn[k], expf(s - m) * inv_norm);
+  }
+}
+
+__device__ int find_span(const std::int32_t* segs, int span_count, int r) {
+  int lo = 0, hi = span_count - 1;
+  while (lo < hi) {
+    const int mid = (lo + hi + 1) >> 1;
+    if (segs[mid] <= r) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+__device__ void patch_yx(int local_r, int grid_w, int& py, int& px) {
+  const int mw_blocks = grid_w >> 1;
+  const int b = local_r >> 2;
+  const int bh = b / mw_blocks;
+  const int bw = b % mw_blocks;
+  py = (bh << 1) + ((local_r >> 1) & 1);
+  px = (bw << 1) + (local_r & 1);
+}
+
+__device__ float sample_rgb(const std::uint8_t* rgb, int sh, int sw, int dh, int dw, int y, int x, int c) {
+  if (sh == dh && sw == dw) return float(rgb[(std::size_t(y) * sw + x) * 3 + c]) * (1.0f / 255.0f);
+  float sy = (float(y) + 0.5f) * float(sh) / float(dh) - 0.5f;
+  float sx = (float(x) + 0.5f) * float(sw) / float(dw) - 0.5f;
+  sy = fminf(fmaxf(sy, 0.0f), float(sh - 1));
+  sx = fminf(fmaxf(sx, 0.0f), float(sw - 1));
+  const int y0 = int(floorf(sy)), y1 = min(y0 + 1, sh - 1);
+  const int x0 = int(floorf(sx)), x1 = min(x0 + 1, sw - 1);
+  const float wy = sy - float(y0), wx = sx - float(x0);
+  const float v00 = float(rgb[(std::size_t(y0) * sw + x0) * 3 + c]);
+  const float v01 = float(rgb[(std::size_t(y0) * sw + x1) * 3 + c]);
+  const float v10 = float(rgb[(std::size_t(y1) * sw + x0) * 3 + c]);
+  const float v11 = float(rgb[(std::size_t(y1) * sw + x1) * 3 + c]);
+  const float top = v00 + (v01 - v00) * wx;
+  const float bot = v10 + (v11 - v10) * wx;
+  return (top + (bot - top) * wy) * (1.0f / 255.0f);
+}
+
+__global__ void patchify_span_kernel(const std::uint8_t* rgb0, int h0, int w0, const std::uint8_t* rgb1, int h1, int w1,
+                                     int grid_h, int grid_w, float* out) {
+  const int r = blockIdx.x;
+  int py = 0, px = 0;
+  patch_yx(r, grid_w, py, px);
+  const int y0 = py * patch;
+  const int x0 = px * patch;
+  const int dh = grid_h * patch;
+  const int dw = grid_w * patch;
+  float* row = out + std::size_t(r) * patch_cols;
+
+  for (int k = threadIdx.x; k < patch_cols; k += k_block_threads) {
+    const int c = k >> 9;
+    const int t = (k >> 8) & 1;
+    const int dy = (k >> 4) & 15;
+    const int dx = k & 15;
+    const float v = (t == 0) ? sample_rgb(rgb0, h0, w0, dh, dw, y0 + dy, x0 + dx, c)
+                             : sample_rgb(rgb1, h1, w1, dh, dw, y0 + dy, x0 + dx, c);
+    row[k] = (v - 0.5f) * 2.0f;
+  }
+}
+
+__global__ void build_rope_kernel(const std::int32_t* segs, const int2* grids, int span_count, float2* rope) {
+  const int r = blockIdx.x;
+  const int j = threadIdx.x;
+  if (j >= k_vision_half_dim) return;
+  const int s = find_span(segs, span_count, r);
+  int py = 0, px = 0;
+  patch_yx(r - segs[s], grids[s].y, py, px);
+  const int k = (j < k_vision_half_dim / 2) ? j : (j - k_vision_half_dim / 2);
+  const double inv = 1.0 / pow(double(vision_rope_theta), double(2 * k) / double(k_vision_half_dim));
+  const double angle = double(j < k_vision_half_dim / 2 ? py : px) * inv;
+  rope[std::size_t(r) * k_vision_half_dim + j] = make_float2(float(cos(angle)), float(sin(angle)));
+}
+
+__global__ void add_pos_embed_kernel(const float* patch_out, const __nv_bfloat16* pos_table, const std::int32_t* segs,
+                                     const int2* grids, int span_count, float* x) {
+  const int r = blockIdx.x;
+  const int s = find_span(segs, span_count, r);
+  const int grid_h = grids[s].x, grid_w = grids[s].y;
+  int py = 0, px = 0;
+  patch_yx(r - segs[s], grid_w, py, px);
+
+  const double fy = (py == grid_h - 1) ? double(pos_grid - 1) : double(py) * double(pos_grid - 1) / double(grid_h - 1);
+  const double fx = (px == grid_w - 1) ? double(pos_grid - 1) : double(px) * double(pos_grid - 1) / double(grid_w - 1);
+  const int h0 = min(int(floor(fy)), pos_grid - 1), h1 = min(h0 + 1, pos_grid - 1);
+  const int w0 = min(int(floor(fx)), pos_grid - 1), w1 = min(w0 + 1, pos_grid - 1);
+  const double dh = fy - double(h0), dw = fx - double(w0);
+  const float wt00 = float((1.0 - dh) * (1.0 - dw));
+  const float wt01 = float((1.0 - dh) * dw);
+  const float wt10 = float(dh * (1.0 - dw));
+  const float wt11 = float(dh * dw);
+
+  const auto* p00 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h0 * pos_grid + w0) * vision_hidden);
+  const auto* p01 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h0 * pos_grid + w1) * vision_hidden);
+  const auto* p10 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h1 * pos_grid + w0) * vision_hidden);
+  const auto* p11 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h1 * pos_grid + w1) * vision_hidden);
+  const auto* src = reinterpret_cast<const float2*>(patch_out + std::size_t(r) * vision_hidden);
+  auto* dst = reinterpret_cast<float2*>(x + std::size_t(r) * vision_hidden);
+
+  for (int c = threadIdx.x; c < vision_hidden / 2; c += k_block_threads) {
+    const float2 a = src[c];
+    const float2 c00 = __bfloat1622float2(p00[c]);
+    const float2 c01 = __bfloat1622float2(p01[c]);
+    const float2 c10 = __bfloat1622float2(p10[c]);
+    const float2 c11 = __bfloat1622float2(p11[c]);
+    const float px0 = wt00 * c00.x + wt01 * c01.x + wt10 * c10.x + wt11 * c11.x;
+    const float px1 = wt00 * c00.y + wt01 * c01.y + wt10 * c10.y + wt11 * c11.y;
+    dst[c] = make_float2(a.x + px0, a.y + px1);
+  }
+}
+
+__global__ void add_residual_f32_kernel(float* x, const float* y, std::size_t vecs) {
+  const std::size_t i = std::size_t(blockIdx.x) * k_block_threads + threadIdx.x;
+  if (i >= vecs) return;
+  auto* xp = reinterpret_cast<float4*>(x);
+  const auto* yp = reinterpret_cast<const float4*>(y);
+  const float4 a = xp[i], b = yp[i];
+  xp[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+}
+
+__global__ void widen_kernel(const __nv_bfloat16* src, float* dst, std::size_t vecs) {
+  const std::size_t i = std::size_t(blockIdx.x) * k_block_threads + threadIdx.x;
+  if (i >= vecs) return;
+  const uint2 u = reinterpret_cast<const uint2*>(src)[i];
+  const auto* p = reinterpret_cast<const __nv_bfloat162*>(&u);
+  const float2 a = __bfloat1622float2(p[0]), b = __bfloat1622float2(p[1]);
+  reinterpret_cast<float4*>(dst)[i] = make_float4(a.x, a.y, b.x, b.y);
+}
+
+}
+
+void scatter(Scatter op, float* h, const __nv_bfloat16* features, const std::int32_t* rows, int count,
+             cudaStream_t stream) {
+  if (count == 0) return;
+  if (op == Scatter::copy) scatter_rows<Scatter::copy><<<count, k_block_threads, 0, stream>>>(h, features, rows);
+  else scatter_rows<Scatter::add><<<count, k_block_threads, 0, stream>>>(h, features, rows);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void rms_norm_bf16(const float* h, const __nv_bfloat16* weight, int rows, float eps, __nv_bfloat16* out,
+                   cudaStream_t stream) {
+  if (rows == 0) return;
+  rms_norm_kernel<<<rows, k_block_threads, 0, stream>>>(h, weight, eps, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void add_residual(float* h, const __nv_bfloat16* delta, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  const std::size_t vecs = count / 4;
+  add_residual_bf16_kernel<<<blocks_for(vecs, k_block_threads), k_block_threads, 0, stream>>>(h, delta, vecs);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void to_bf16(const float* h, __nv_bfloat16* out, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  const std::size_t vecs = count / 4;
+  to_bf16_kernel<<<blocks_for(vecs, k_block_threads), k_block_threads, 0, stream>>>(h, out, vecs);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void unpack_w4_to_i8(const std::uint8_t* codes, const std::uint16_t* params, int rows, int cols, std::int8_t* out,
+                     cudaStream_t stream) {
+  const std::size_t chunks = std::size_t(rows) * cols / 8;
+  if (chunks == 0) return;
+  unpack_w4g32_kernel<<<blocks_for(chunks, k_block_threads), k_block_threads, 0, stream>>>(
+      reinterpret_cast<const std::uint32_t*>(codes), params, chunks, reinterpret_cast<uint2*>(out));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void reduce_prompt_attn(const __nv_bfloat16* clip_qkv, const __nv_bfloat16* prefix_k, int cached_rows, int clip_rows,
+                        int prompt_begin, float* out_attn, cudaStream_t stream) {
+  const int prompt_len = clip_rows - prompt_begin;
+  if (prompt_len <= 0 || !out_attn) return;
+  const int q_stride = div_up(prompt_len, 64);
+  const int q_samples = (prompt_len + q_stride - 1) / q_stride;
+  dim3 grid(q_samples, q_heads);
+  reduce_prompt_attn_kernel<<<grid, head_dim, 0, stream>>>(clip_qkv, prefix_k, cached_rows, prompt_begin,
+                                                           q_stride, q_samples, out_attn);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+namespace vision_ops {
+
+void patchify_span(const std::uint8_t* rgb0, int h0, int w0, const std::uint8_t* rgb1, int h1, int w1, int grid_h,
+                   int grid_w, float* out, cudaStream_t stream) {
+  const int patches = grid_h * grid_w;
+  if (patches == 0) return;
+  patchify_span_kernel<<<patches, k_block_threads, 0, stream>>>(rgb0, h0, w0, rgb1, h1, w1, grid_h, grid_w, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void build_rope(const std::int32_t* segs, const int2* grids, int span_count, int patches, float2* rope,
+                cudaStream_t stream) {
+  if (patches == 0) return;
+  build_rope_kernel<<<patches, 64, 0, stream>>>(segs, grids, span_count, rope);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void add_pos_embed(const float* patch_out, const __nv_bfloat16* pos_table, const std::int32_t* segs,
+                   const int2* grids, int span_count, int patches, float* x, cudaStream_t stream) {
+  if (patches == 0) return;
+  add_pos_embed_kernel<<<patches, k_block_threads, 0, stream>>>(patch_out, pos_table, segs, grids, span_count, x);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void add_residual(float* x, const float* y, std::size_t n, cudaStream_t stream) {
+  if (n == 0) return;
+  const std::size_t vecs = n / 4;
+  add_residual_f32_kernel<<<blocks_for(vecs, k_block_threads), k_block_threads, 0, stream>>>(x, y, vecs);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void widen_bf16(const __nv_bfloat16* src, float* dst, std::size_t n, cudaStream_t stream) {
+  if (n == 0) return;
+  const std::size_t vecs = n / 4;
+  widen_kernel<<<blocks_for(vecs, k_block_threads), k_block_threads, 0, stream>>>(src, dst, vecs);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+}
+
+}

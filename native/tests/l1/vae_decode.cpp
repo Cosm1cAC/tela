@@ -3,7 +3,7 @@
 #include "check.h"
 #include "core/check.h"
 #include "core/safetensors.h"
-#include "models/vae/video/vae.h"
+#include "models/h3/video_vae.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

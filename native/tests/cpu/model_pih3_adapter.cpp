@@ -5,7 +5,7 @@
 #include "engine/options.h"
 #include "engine/stages.h"
 #include "lora/lora.h"
-#include "models/dit/model.h"
+#include "models/h3/dit.h"
 
 #include <cuda_fp16.h>
 

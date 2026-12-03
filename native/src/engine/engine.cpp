@@ -11,10 +11,10 @@
 #include "engine/request.h"
 #include "engine/stages.h"
 #include "kernels/linear/calibrate_int4.h"
-#include "models/dit/graph.h"
-#include "models/dit/hessian_capture.h"
-#include "models/dit/sampler.h"
-#include "models/vae/video/vae.h"
+#include "models/h3/dit_graph.h"
+#include "models/common/hessian.h"
+#include "models/h3/dit_sampler.h"
+#include "models/h3/video_vae.h"
 
 #include <algorithm>
 #include <chrono>
@@ -758,7 +758,8 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
   if (!e.options.capture_hessians.empty()) {
     model::hessian::CaptureConfig hcfg{
         .out_dir = e.options.capture_hessians,
-        .layers = model::hessian::default_dit_layers(model::block_count),
+        .layers = model::default_dit_layers(model::block_count),
+        .scales_filename = "h3-act-scales.safetensors",
     };
     hessian_cap = std::make_unique<model::hessian::Capture>(hcfg);
     e.model.hessian_capture = hessian_cap.get();

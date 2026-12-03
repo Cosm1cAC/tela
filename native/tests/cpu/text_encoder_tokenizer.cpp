@@ -1,7 +1,7 @@
 // Qwen2 + H3 tokenizer against ComfyUI's reference goldens: eval prompts, H3 labels, >= 300 stress strings, error
 // handling, and single-core construction + crush prompt encode timing.
 #include "check.h"
-#include "models/text/tokenizer.h"
+#include "models/common/tokenizer.h"
 
 #include <nlohmann/json.hpp>
 

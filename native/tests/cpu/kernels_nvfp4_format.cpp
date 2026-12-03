@@ -3,7 +3,7 @@
 #include "engine/options.h"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/nvfp4_format.h"
-#include "models/dit/model.h"
+#include "models/h3/dit.h"
 #include "nvfp4_oracle.h"
 
 #include <algorithm>

@@ -4,7 +4,7 @@
 #include "core/safetensors.h"
 #include "engine/request.h"
 #include "engine/stages.h"
-#include "models/dit/model.h"
+#include "models/h3/dit.h"
 
 #include <algorithm>
 #include <array>

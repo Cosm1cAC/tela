@@ -5,12 +5,15 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <cstring>
 #include <random>
 #include <vector>
 
 #include "check.h"
+#include "core/arena.h"
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/ring.h"
 
 namespace {
@@ -48,29 +51,27 @@ void check_bytes(int spin_ms) {
     }
     pieces.copies.push_back(copies);
   }
-  std::byte* device;
-  CUDA_CHECK(cudaMalloc(&device, slots * slot_bytes));
-  cudaStream_t stream;
-  CUDA_CHECK(cudaStreamCreate(&stream));
-  std::vector<std::byte*> got(count);
-  for (std::byte*& g : got) CUDA_CHECK(cudaMallocHost(&g, slot_bytes));  // pinned: the host runs ahead of the compute
+  h3::Arena device_arena;
+  device_arena.resize(slots * slot_bytes);
+  auto* device = static_cast<std::byte*>(device_arena.at(0));
+  auto stream = h3::gpu::Stream::create(false, true);
+  std::vector<std::unique_ptr<h3::Pinned>> got;
+  got.reserve(count);
+  for (int p = 0; p < count; ++p) got.push_back(std::make_unique<h3::Pinned>(slot_bytes));
   {
     Ring ring(pieces, slots, device, stream);
     for (int p = 0; p < count; ++p) {
       const std::byte* slot = ring.acquire(p);
       if (spin_ms) spin<<<1, 1, 0, stream>>>(spin_ms * 1000000ull);
       for (const Copy& c : pieces.copies[p])
-        CUDA_CHECK(cudaMemcpyAsync(got[p] + c.offset, slot + c.offset, c.bytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(got[p]->data() + c.offset, slot + c.offset, c.bytes, cudaMemcpyDeviceToHost, stream));
       ring.release(p);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
   }
   int wrong = 0;
   for (int p = 0; p < count; ++p)
-    for (const Copy& c : pieces.copies[p]) wrong += std::memcmp(got[p] + c.offset, c.host, c.bytes) != 0;
-  for (std::byte* g : got) CUDA_CHECK(cudaFreeHost(g));
-  CUDA_CHECK(cudaFree(device));
-  CUDA_CHECK(cudaStreamDestroy(stream));
+    for (const Copy& c : pieces.copies[p]) wrong += std::memcmp(got[p]->data() + c.offset, c.host, c.bytes) != 0;
   std::printf("bytes: compute %d ms per piece, %d copies wrong\n", spin_ms, wrong);
   require(wrong == 0, "a piece's bytes in its slot differ from the host copy");
 }
@@ -97,11 +98,11 @@ void check_overlap() {
   Pieces pieces;
   pieces.slot_bytes = slot_bytes;
   for (int p = 0; p < count; ++p) pieces.copies.push_back({{host.data() + p % distinct * slot_bytes, 0, slot_bytes}});
-  std::byte* device;
-  CUDA_CHECK(cudaMalloc(&device, 3 * slot_bytes));
-  cudaStream_t stream;
-  CUDA_CHECK(cudaStreamCreate(&stream));
-  stream_seconds(pieces, device, 0, stream);  // warm-up
+  h3::Arena device_arena;
+  device_arena.resize(3 * slot_bytes);
+  auto* device = static_cast<std::byte*>(device_arena.at(0));
+  auto stream = h3::gpu::Stream::create(false, true);
+  stream_seconds(pieces, device, 0, stream);
   const double copy = stream_seconds(pieces, device, 0, stream) / count;
   std::printf("rate: %.2f GB/s (%.2f ms per %zu MiB piece)\n", slot_bytes / copy / 1e9, copy * 1e3, slot_bytes / MiB);
   for (int ms : {10, 30}) {
@@ -109,8 +110,6 @@ void check_overlap() {
     std::printf("overlap: compute %d ms: %.3f s, max(copy, compute) x pieces %.3f s, ratio %.3f\n", ms, total, expected, total / expected);
     require(std::abs(total / expected - 1) <= 0.05, "stream time is not within 5 % of max(copy, compute) x pieces");
   }
-  CUDA_CHECK(cudaFree(device));
-  CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
 }  // namespace

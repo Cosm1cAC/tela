@@ -2,7 +2,7 @@
 #include "core/check.h"
 #include "int8_oracle.h"
 #include "kernels/flash/flash.h"
-#include "models/vae/video/decode_kernels.h"
+#include "models/h3/kernels/video_vae_kernels.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

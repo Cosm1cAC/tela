@@ -6,9 +6,9 @@
 #include "engine/options.h"
 #include "engine/stages.h"
 #include "kernels/linear/calibrate_int4.h"
-#include "models/dit/model.h"
-#include "models/text/tokenizer.h"
-#include "models/text/tokens.h"
+#include "models/h3/dit.h"
+#include "models/common/tokenizer.h"
+#include "models/qwen3vl/qwen3vl_tokens.h"
 
 #include <cmath>
 #include <cstdio>

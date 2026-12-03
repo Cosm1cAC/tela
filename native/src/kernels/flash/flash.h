@@ -20,7 +20,6 @@ enum class Norm : std::uint8_t {
 };
 
 struct Args {
-
   __nv_bfloat16* q = nullptr;
   __nv_bfloat16* k = nullptr;
   const __nv_bfloat16* v = nullptr;
@@ -41,6 +40,43 @@ struct Args {
   __nv_bfloat16* kv_out = nullptr;
 
   __nv_bfloat16* out = nullptr;
+
+  Args& causal() noexcept {
+    mask = Mask::causal;
+    return *this;
+  }
+  Args& full() noexcept {
+    mask = Mask::full;
+    return *this;
+  }
+  Args& qk_norm(const __nv_bfloat16* qw, const __nv_bfloat16* kw, float e) noexcept {
+    norm = Norm::rms_weight;
+    q_norm = qw;
+    k_norm = kw;
+    eps = e;
+    return *this;
+  }
+  Args& qk_rms(float e) noexcept {
+    norm = Norm::rms;
+    q_norm = nullptr;
+    k_norm = nullptr;
+    eps = e;
+    return *this;
+  }
+  Args& with_segments(const std::int32_t* segs, int count) noexcept {
+    segments = segs;
+    segment_count = count;
+    return *this;
+  }
+  Args& prefix_kv(const __nv_bfloat16* p, int r) noexcept {
+    prefix = p;
+    prefix_rows = r;
+    return *this;
+  }
+  Args& write_kv(__nv_bfloat16* dst) noexcept {
+    kv_out = dst;
+    return *this;
+  }
 };
 
 void attend(const Args& args, cudaStream_t stream);

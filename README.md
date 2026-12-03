@@ -326,6 +326,7 @@ curl -s -X POST http://127.0.0.1:8765/render -H "Content-Type: application/json"
 - [Attention Kernels, Spark-H3 & SageAttention](docs/attention.md)
 - [88 C++20 & CUDA Engineering Tricks](docs/tricks.md)
 - [Performance Profiling (`nsys`, `[tela:perf]`, `perf_lint`)](docs/PERF_ENGINEERING.md)
+- [Development Guide](docs/DEVELOPMENT.md)
 - [Coding Style](docs/CODING_STYLE.md)
 
 ---

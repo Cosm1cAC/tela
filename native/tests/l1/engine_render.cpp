@@ -9,7 +9,7 @@
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/stages.h"
-#include "models/text/config.h"
+#include "models/qwen3vl/qwen3vl.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

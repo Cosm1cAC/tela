@@ -3,7 +3,7 @@
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/safetensors.h"
-#include "models/vae/audio/audio_vae.h"
+#include "models/h3/audio_vae.h"
 
 #include <cuda_runtime.h>
 

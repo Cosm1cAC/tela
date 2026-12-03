@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/config.h"
+#include "core/cuda_raii.h"
 #include "core/ring.h"
 #include "kernels/linear/linear.h"
 
@@ -38,10 +39,13 @@ class RefBranch {
 
   std::size_t scratch_bytes(int ref_rows) const;
   bool has_block(int block) const { return block >= 0 && block < model::block_count && blocks_[block].bytes > 0; }
-  bool has_mlp(int block) const {
-    return block >= 0 && block < model::block_count &&
-           (blocks_[block].slots[4].rank > 0 || blocks_[block].slots[5].rank > 0);
+  bool has_fc1(int block) const {
+    return block >= 0 && block < model::block_count && blocks_[block].slots[4].rank > 0;
   }
+  bool has_fc2(int block) const {
+    return block >= 0 && block < model::block_count && blocks_[block].slots[5].rank > 0;
+  }
+  bool has_mlp(int block) const { return has_fc1(block) || has_fc2(block); }
   const std::filesystem::path& path() const { return path_; }
   float strength() const { return strength_; }
   std::size_t host_bytes() const { return pinned_ ? pinned_->size() : 0; }
@@ -89,10 +93,10 @@ class RefBranch {
   std::size_t slot_bytes_ = 0, slot_stride_ = 0;
   int max_rank_ = 0;
 
-  cudaStream_t copy_stream_ = nullptr;
   cudaStream_t compute_ = nullptr;
-  std::array<cudaEvent_t, 2> copied_{}, freed_{};
-  cudaEvent_t start_ev_ = nullptr;
+  gpu::Event start_ev_;
+  std::array<gpu::Event, 2> copied_{}, freed_{};
+  gpu::Stream copy_stream_;
   std::byte* ring_base_ = nullptr;
   int ring_start_ = 0;
   mutable int ring_next_ = -1, issued_ = 0, released_ = 0;

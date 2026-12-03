@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <initializer_list>
 #include <span>
 #include <string>
 #include <string_view>
@@ -37,6 +38,7 @@ class Safetensors {
 
   bool has(std::string_view name) const;
   const TensorView& at(std::string_view name) const;
+  const std::filesystem::path& path() const noexcept { return file_; }
   const std::vector<std::string>& names() const { return names_; }
   const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }
   void advise_dontneed(const std::byte* data = nullptr, std::size_t bytes = 0) const noexcept;
@@ -49,6 +51,19 @@ class Safetensors {
   std::unordered_map<std::string, TensorView> tensors_;
   std::unordered_map<std::string, std::string> metadata_;
 };
+
+const TensorView& expect_tensor(const Safetensors& file, std::string_view name, Dtype dtype,
+                                std::span<const std::int64_t> shape);
+inline const TensorView& expect_tensor(const Safetensors& file, std::string_view name, Dtype dtype,
+                                       std::initializer_list<std::int64_t> shape) {
+  return expect_tensor(file, name, dtype, std::span<const std::int64_t>(shape.begin(), shape.size()));
+}
+const TensorView& expect_float(const Safetensors& file, std::string_view name,
+                               std::span<const std::int64_t> shape);
+inline const TensorView& expect_float(const Safetensors& file, std::string_view name,
+                                      std::initializer_list<std::int64_t> shape) {
+  return expect_float(file, name, std::span<const std::int64_t>(shape.begin(), shape.size()));
+}
 
 void read_into(const Safetensors& file, std::string_view name, float* dst, std::size_t count);
 void read_into(const Safetensors& file, std::string_view name, __half* dst, std::size_t count);

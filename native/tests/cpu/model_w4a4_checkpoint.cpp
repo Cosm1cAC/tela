@@ -2,7 +2,7 @@
 #include "check.h"
 #include "core/safetensors.h"
 #include "kernels/linear/calibrate_int4.h"
-#include "models/dit/model.h"
+#include "models/h3/dit.h"
 
 #include <nlohmann/json.hpp>
 

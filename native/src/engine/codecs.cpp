@@ -6,10 +6,10 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
-#include "models/text/encoder.h"
-#include "models/vae/audio/audio_vae.h"
-#include "models/vae/video/image_vae.h"
-#include "models/vae/video/vae.h"
+#include "models/qwen3vl/qwen3vl.h"
+#include "models/h3/audio_vae.h"
+#include "models/h3/image_vae.h"
+#include "models/h3/video_vae.h"
 
 #include <algorithm>
 #include <atomic>

@@ -19,7 +19,7 @@
 #include "embed_test.h"
 #include "kernels/embed/embed.h"
 #include "layout/layout.h"
-#include "models/dit/model.h"
+#include "models/h3/dit.h"
 #include "nlohmann/json.hpp"
 
 namespace {

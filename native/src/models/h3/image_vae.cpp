@@ -1,0 +1,447 @@
+#include "models/h3/image_vae.h"
+
+#include "core/bump.h"
+#include "core/check.h"
+#include "core/cuda_raii.h"
+#include "core/pinned_uploader.h"
+#include "core/ring.h"
+#include "core/safetensors.h"
+#include "models/h3/video_vae_config.h"
+#include "models/h3/kernels/video_vae_kernels.h"
+#include "models/h3/kernels/image_vae_kernels.h"
+#include "models/h3/video_vae.h"
+#include "nn/ctx.h"
+#include "nn/flash.h"
+#include "nn/linear.h"
+#include "nn/norm.h"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <library_types.h>
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <initializer_list>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace h3::vae {
+
+namespace {
+
+constexpr int k_img_tile_overlap = 64;
+constexpr int k_max_tile_batch = 32;
+constexpr int k_ring_slots = 2;
+constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
+constexpr std::size_t k_upload_slot_bytes = std::size_t(8) << 20;
+
+constexpr std::array<float, k_latent_channels> k_default_latents_mean = {
+    0.858090341091156f,   -0.9606591463088989f, 1.0661640167236328f,  -0.5090325474739075f,
+    -0.2727581858634949f, -1.3675414323806763f, -0.2553254961967468f, -0.26907554268836975f,
+    -0.5376840829849243f, -0.0464097298681736f, 0.6657370328903198f,  0.19690127670764923f,
+    -0.5460608005523682f, -0.4035342037677765f, -0.23683024942874908f, 0.25928452610969543f,
+    -0.30133944749832153f, 0.211341992020607f,  -1.1206848621368408f, 0.3581933379173279f,
+    -0.04225143790245056f, 0.2604829967021942f, 0.22864092886447906f, 0.7056031823158264f,
+};
+
+constexpr std::array<float, k_latent_channels> k_default_latents_std = {
+    1.2223774194717407f,  1.2767263650894165f,  1.68317747116088865f, 1.7549455165863037f,
+    1.5636216402053833f,  2.194143533706665f,   0.96531379222869875f, 1.05698859691619875f,
+    0.841948926448822f,   0.7729952931404114f,  1.8955937623977661f,  0.946841835975647f,
+    0.7996809482574463f,  0.44988900423049925f, 0.7197399735450745f,  0.69362932443618775f,
+    2.961095094680786f,   2.7694199085235595f,  3.0496184825897215f,  2.1088054180145265f,
+    3.276226282119751f,   3.1627357006073f,     2.28168129920959475f, 2.6127843856811525f,
+};
+
+struct ImageStatic {
+  float *latents_mean = nullptr, *latents_std = nullptr;
+  float *post_q_w = nullptr, *post_q_b = nullptr;
+  float *x_emb_w = nullptr, *x_emb_b = nullptr, *reg_tokens = nullptr;
+  float *norm1 = nullptr, *scale1 = nullptr, *norm2 = nullptr, *scale2 = nullptr;
+  float *norm_out_w = nullptr, *norm_out_b = nullptr;
+  __half *proj_out_w = nullptr, *proj_out_b = nullptr;
+};
+
+struct ImageLayer {
+  __half *qkv_w = nullptr, *qkv_b = nullptr, *out_w = nullptr, *out_b = nullptr;
+  __half *w1_w = nullptr, *w1_b = nullptr, *w2_w = nullptr, *w2_b = nullptr;
+};
+
+ImageStatic carve_static(Bump& b, int layers) {
+  const std::size_t vec_l = std::size_t(layers) * k_img_dim;
+  return {
+      .latents_mean = b.alloc<float>(k_latent_channels, 64),
+      .latents_std = b.alloc<float>(k_latent_channels, 64),
+      .post_q_w = b.alloc<float>(std::size_t(k_latent_channels) * k_latent_channels, 64),
+      .post_q_b = b.alloc<float>(k_latent_channels, 64),
+      .x_emb_w = b.alloc<float>(std::size_t(k_img_dim) * k_latent_channels, 64),
+      .x_emb_b = b.alloc<float>(k_img_dim, 64),
+      .reg_tokens = b.alloc<float>(std::size_t(k_img_reg_tokens) * k_img_dim, 64),
+      .norm1 = b.alloc<float>(vec_l, 64),
+      .scale1 = b.alloc<float>(vec_l, 64),
+      .norm2 = b.alloc<float>(vec_l, 64),
+      .scale2 = b.alloc<float>(vec_l, 64),
+      .norm_out_w = b.alloc<float>(k_img_dim, 64),
+      .norm_out_b = b.alloc<float>(k_img_dim, 64),
+      .proj_out_w = b.alloc<__half>(std::size_t(k_img_proj_dim) * k_img_dim, 128),
+      .proj_out_b = b.alloc<__half>(k_img_proj_dim, 128),
+  };
+}
+
+ImageLayer carve_layer(Bump& b) {
+  return {
+      .qkv_w = b.alloc<__half>(std::size_t(k_img_qkv_dim) * k_img_dim, 128),
+      .qkv_b = b.alloc<__half>(k_img_qkv_dim, 128),
+      .out_w = b.alloc<__half>(std::size_t(k_img_dim) * k_img_dim, 128),
+      .out_b = b.alloc<__half>(k_img_dim, 128),
+      .w1_w = b.alloc<__half>(std::size_t(k_img_ff_w1_dim) * k_img_dim, 128),
+      .w1_b = b.alloc<__half>(k_img_ff_w1_dim, 128),
+      .w2_w = b.alloc<__half>(std::size_t(k_img_dim) * k_img_ff_dim, 128),
+      .w2_b = b.alloc<__half>(k_img_dim, 128),
+  };
+}
+
+template <class T>
+void load_tensor(const Safetensors& st, std::string_view name, std::initializer_list<std::int64_t> shape, T* dst) {
+  const TensorView& v = expect_float(st, name, shape);
+  std::size_t count = 1;
+  for (std::int64_t d : v.shape) count *= std::size_t(d);
+  read_into(st, name, dst, count);
+}
+
+struct ImagePlan {
+  int h_lat = 0, w_lat = 0, H = 0, W = 0;
+  Tiles y_tiles, x_tiles;
+  int th = 0, tw = 0, th_lat = 0, tw_lat = 0;
+  int ny = 0, nx = 0, total_tiles = 0, num_patches = 0, seq_len = 0, batch_max = 1;
+  bool resident = true;
+  std::size_t scratch_bytes = 0;
+};
+
+void gemm_f16(nn::Ctx& c, const __half* w, const __half* x, __half* y, const __half* bias, int m, int n, int k,
+              const nn::Workspace& ws) {
+  nn::dense_gemm(c, {.w = w, .x = x, .y = y, .bias = bias, .m = m, .n = n, .k = k,
+                     .ab_type = CUDA_R_16F, .cd_type = CUDA_R_16F, .compute = CUBLAS_COMPUTE_32F,
+                     .workspace = ws.data, .workspace_bytes = ws.bytes});
+}
+
+void run_image_layer(nn::Ctx& c, int layer, const ImageLayer& lw, const ImageStatic& sw, nn::Tensor<__half> x,
+                     const float2* rope, const std::int32_t* segs, const nn::Workspace& blas_ws, int batch_tiles) {
+  const int rows = x.rows;
+  const std::size_t v_off = std::size_t(layer) * k_img_dim;
+  auto vec = [&](const float* p) { return p ? p + v_off : nullptr; };
+
+  {
+    auto s = c.scope();
+    auto norm = nn::RmsNorm<__half, float>{vec(sw.norm1), k_img_eps}(c, x);
+    auto qkv = c.alloc<__half>(rows, k_img_qkv_dim);
+    gemm_f16(c, lw.qkv_w, norm.data, qkv.data, lw.qkv_b, rows, k_img_qkv_dim, k_img_dim, blas_ws);
+    if (!c.is_measuring()) launch_cast_fp16_bf16_inplace(qkv.data, std::size_t(rows) * (k_img_qkv_dim / 2), true, c.stream);
+
+    auto attn = c.alloc<__nv_bfloat16>(rows, k_img_dim);
+    auto qkv_bf16 = qkv.view_as<__nv_bfloat16>(rows, k_img_qkv_dim);
+    nn::attend(c, nn::interleaved_qkv(qkv_bf16, attn, k_img_heads, k_img_head_dim, rope, k_img_rope_pairs)
+                      .qk_rms(k_img_eps)
+                      .with_segments(segs, batch_tiles));
+    if (!c.is_measuring()) launch_cast_fp16_bf16_inplace(attn.data, std::size_t(rows) * (k_img_dim / 2), false, c.stream);
+
+    gemm_f16(c, lw.out_w, reinterpret_cast<const __half*>(attn.data), norm.data, lw.out_b, rows, k_img_dim, k_img_dim,
+             blas_ws);
+    if (!c.is_measuring()) launch_add_scaled_f16(x.data, norm.data, vec(sw.scale1), rows, c.stream);
+  }
+
+  {
+    auto s = c.scope();
+    auto norm = nn::RmsNorm<__half, float>{vec(sw.norm2), k_img_eps}(c, x);
+    auto w1 = c.alloc<__half>(rows, k_img_ff_w1_dim);
+    gemm_f16(c, lw.w1_w, norm.data, w1.data, lw.w1_b, rows, k_img_ff_w1_dim, k_img_dim, blas_ws);
+    auto mid = c.alloc<__half>(rows, k_img_ff_dim);
+    if (!c.is_measuring()) launch_swiglu_f16(w1.data, rows, mid.data, c.stream);
+    gemm_f16(c, lw.w2_w, mid.data, norm.data, lw.w2_b, rows, k_img_dim, k_img_ff_dim, blas_ws);
+    if (!c.is_measuring()) launch_add_scaled_f16(x.data, norm.data, vec(sw.scale2), rows, c.stream);
+  }
+}
+
+void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::size_t layer_bytes, int layers,
+                const std::byte* host_weights, const Pieces* ring_pieces, PinnedUploader* uploader, const float* latent,
+                std::vector<int>* tile_yx_host, std::vector<std::uint8_t>* out_host) {
+  const std::size_t weights_bytes = static_bytes + std::size_t(p.resident ? layers : k_ring_slots) * layer_bytes;
+  const int max_oy = p.y_tiles.overlap.empty() ? 0 : *std::max_element(p.y_tiles.overlap.begin(), p.y_tiles.overlap.end());
+  const int max_ox = p.x_tiles.overlap.empty() ? 0 : *std::max_element(p.x_tiles.overlap.begin(), p.x_tiles.overlap.end());
+
+  const nn::Workspace weights = c.alloc_ws(weights_bytes);
+  auto dev_latent = c.alloc<float>(k_latent_channels * p.h_lat, p.w_lat);
+  auto dev_tile_yx = c.alloc<int>(p.total_tiles, 2);
+  auto dev_rope = c.alloc<float2>(p.batch_max * p.seq_len, k_img_rope_pairs);
+  auto dev_segs = c.alloc<std::int32_t>(p.batch_max + 1, 1);
+  auto dev_canvas = c.alloc<__half>(k_rgb_channels * p.H, p.W);
+  auto dev_strip = max_oy > 0 ? c.alloc<__half>(k_rgb_channels * max_oy, p.W) : nn::Tensor<__half>{};
+  auto dev_new_strip = max_oy > 0 ? c.alloc<__half>(k_rgb_channels * max_oy, p.W) : nn::Tensor<__half>{};
+  auto dev_left_tail = max_ox > 0 ? c.alloc<__half>(k_rgb_channels * p.th, max_ox) : nn::Tensor<__half>{};
+  const nn::Workspace blas_ws = c.alloc_ws(k_blas_ws_bytes);
+
+  auto* weights_base = static_cast<std::byte*>(weights.data);
+  ImageStatic sw{};
+  if (!c.is_measuring()) {
+    Bump sb = Bump::over(weights_base, static_bytes);
+    sw = carve_static(sb, layers);
+    const std::size_t up_bytes = p.resident ? (static_bytes + std::size_t(layers) * layer_bytes) : static_bytes;
+    CUDA_CHECK(cudaMemcpyAsync(weights_base, host_weights, up_bytes, cudaMemcpyHostToDevice, c.stream));
+    uploader->upload(dev_latent.data, latent, dev_latent.bytes(), c.stream);
+    for (int i = 0; i < p.ny; ++i) {
+      for (int j = 0; j < p.nx; ++j) {
+        const std::size_t idx = std::size_t(i * p.nx + j) * 2;
+        (*tile_yx_host)[idx] = p.y_tiles.start[std::size_t(i)] / k_vae_ratio;
+        (*tile_yx_host)[idx + 1] = p.x_tiles.start[std::size_t(j)] / k_vae_ratio;
+      }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(dev_tile_yx.data, tile_yx_host->data(), dev_tile_yx.bytes(), cudaMemcpyHostToDevice,
+                               c.stream));
+    launch_build_rope_2d(p.batch_max, p.th_lat, p.tw_lat, dev_rope.data, dev_segs.data, c.stream);
+  }
+
+  int out_y = 0, out_x = 0;
+  __half *strip = dev_strip.data, *new_strip = dev_new_strip.data;
+  const int tile_end = c.is_measuring() ? std::min(p.batch_max, p.total_tiles) : p.total_tiles;
+
+  for (int tg = 0; tg < tile_end; tg += p.batch_max) {
+    auto batch_scope = c.scope();
+    const int batch_tiles = std::min(p.batch_max, p.total_tiles - tg);
+    auto x = c.alloc<__half>(batch_tiles * p.seq_len, k_img_dim);
+
+    {
+      auto s = c.scope();
+      auto dev_z = c.alloc<float>(batch_tiles * k_latent_channels, p.num_patches);
+      if (!c.is_measuring()) {
+        launch_denorm_pack_tiles(dev_latent.data, sw.latents_mean, sw.latents_std, dev_tile_yx.data + tg * 2,
+                                 batch_tiles, 1, 0, 1, p.h_lat, p.w_lat, p.th_lat, p.tw_lat, dev_z.data, c.stream);
+        launch_embed_image_tiles(dev_z.data, batch_tiles, p.th_lat, p.tw_lat, sw.post_q_w, sw.post_q_b, sw.x_emb_w,
+                                 sw.x_emb_b, sw.reg_tokens, x.data, c.stream);
+      }
+    }
+
+    std::unique_ptr<Ring> ring;
+    if (!c.is_measuring() && !p.resident) {
+      ring = std::make_unique<Ring>(*ring_pieces, k_ring_slots, weights_base + static_bytes, c.stream);
+      ring->prefetch();
+    }
+    for (int l = 0; l < (c.is_measuring() ? 1 : layers); ++l) {
+      Ring::Guard lease;
+      ImageLayer lw{};
+      if (!c.is_measuring()) {
+        const std::byte* l_ptr = p.resident ? (weights_base + static_bytes + std::size_t(l) * layer_bytes)
+                                            : (lease = ring->lease(l)).ptr;
+        Bump lb = Bump::over(const_cast<std::byte*>(l_ptr), layer_bytes);
+        lw = carve_layer(lb);
+      }
+      run_image_layer(c, l, lw, sw, x, dev_rope.data, dev_segs.data, blas_ws, batch_tiles);
+    }
+
+    {
+      auto s = c.scope();
+      const int total_patches = batch_tiles * p.num_patches;
+      auto norm = c.alloc<__half>(total_patches, k_img_dim);
+      const nn::LayerNorm<__half, float> ln_out{sw.norm_out_w, sw.norm_out_b, k_img_eps};
+      for (int b = 0; b < batch_tiles; ++b)
+        ln_out.forward(c, x.slice(b * p.seq_len, p.num_patches), norm.slice(b * p.num_patches, p.num_patches));
+      auto proj = c.alloc<__half>(total_patches, k_img_proj_dim);
+      gemm_f16(c, sw.proj_out_w, norm.data, proj.data, sw.proj_out_b, total_patches, k_img_proj_dim, k_img_dim,
+               blas_ws);
+      auto tiles_px = c.alloc<__half>(batch_tiles * k_rgb_channels * p.th, p.tw);
+      if (!c.is_measuring()) {
+        launch_unpatchify_image_tiles(proj.data, batch_tiles, p.th_lat, p.tw_lat, tiles_px.data, c.stream);
+        blend_tiles_2d(p.y_tiles, p.x_tiles, p.th, p.tw, p.H, p.W, k_rgb_channels, dev_canvas.data, dev_left_tail.data,
+                       strip, new_strip, out_y, out_x, tiles_px.data, tg, batch_tiles, c.stream);
+      }
+    }
+  }
+
+  auto s = c.scope();
+  auto dev_out_u8 = c.alloc<std::uint8_t>(p.H, p.W * k_rgb_channels);
+  if (!c.is_measuring()) {
+    launch_finalize_frames(dev_canvas.data, 1, p.H, p.W, dev_out_u8.data, nullptr, c.stream);
+    CUDA_CHECK(cudaMemcpyAsync(out_host->data(), dev_out_u8.data, out_host->size(), cudaMemcpyDeviceToHost, c.stream));
+  }
+}
+
+ImagePlan make_plan(int h_lat, int w_lat, std::size_t static_bytes, std::size_t layer_bytes, int layers,
+                    std::size_t vram_budget_bytes, std::size_t capacity_bytes = 0) {
+  ImagePlan p;
+  p.h_lat = h_lat;
+  p.w_lat = w_lat;
+  p.H = h_lat * k_vae_ratio;
+  p.W = w_lat * k_vae_ratio;
+  p.y_tiles = split_tiles(p.H, k_img_tile_overlap, k_tile_size, k_vae_ratio);
+  p.x_tiles = split_tiles(p.W, k_img_tile_overlap, k_tile_size, k_vae_ratio);
+  p.th = p.y_tiles.length.front();
+  p.tw = p.x_tiles.length.front();
+  p.th_lat = p.th / k_vae_ratio;
+  p.tw_lat = p.tw / k_vae_ratio;
+  p.ny = int(p.y_tiles.start.size());
+  p.nx = int(p.x_tiles.start.size());
+  p.total_tiles = p.ny * p.nx;
+  p.num_patches = p.th_lat * p.tw_lat;
+  p.seq_len = p.num_patches + k_img_suffix_tokens;
+
+  std::size_t limit_bytes = capacity_bytes;
+  if (vram_budget_bytes > 0) {
+    const std::size_t budget_cap_bytes = std::max<std::size_t>((vram_budget_bytes * 3) / 4, std::size_t(256) << 20);
+    limit_bytes = limit_bytes > 0 ? std::min(limit_bytes, budget_cap_bytes) : budget_cap_bytes;
+  }
+
+  auto need_for = [&](int batch_max, bool resident) {
+    ImagePlan cand = p;
+    cand.batch_max = batch_max;
+    cand.resident = resident;
+    nn::Ctx m = nn::Ctx::measure();
+    run_decode(m, cand, static_bytes, layer_bytes, layers, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    return m.total_bytes();
+  };
+
+  const int max_b = std::min(k_max_tile_batch, p.total_tiles);
+  if (limit_bytes == 0) {
+    p.batch_max = max_b;
+    p.resident = true;
+    p.scratch_bytes = need_for(p.batch_max, p.resident);
+    return p;
+  }
+
+  for (bool res : {true, false}) {
+    for (int b_cand : {32, 16, 8, 4, 2, 1}) {
+      const int b = std::min(b_cand, max_b);
+      if (const std::size_t need = need_for(b, res); need <= limit_bytes) {
+        p.batch_max = b;
+        p.resident = res;
+        p.scratch_bytes = need;
+        return p;
+      }
+      if (b == 1) break;
+    }
+  }
+  p.batch_max = 1;
+  p.resident = false;
+  p.scratch_bytes = need_for(1, false);
+  return p;
+}
+
+}
+
+struct ImageDecoder::Impl {
+  int layers = 0;
+  std::size_t static_bytes = 0, layer_bytes = 0, vram_budget_bytes = 0;
+  std::unique_ptr<Pinned> pinned;
+  Pieces ring_pieces;
+  mutable PinnedUploader uploader{"image_vae_upload", k_upload_slot_bytes, 1};
+
+  explicit Impl(const std::filesystem::path& path) {
+    const Safetensors st(path);
+    if (!st.has("decoder.proj_out.weight") || !st.has("decoder.x_embedder.weight") || !st.has("post_quant_conv.weight"))
+      throw std::runtime_error(path.string() + ": not a MiniMaxH3ImageVAE checkpoint");
+    (void)expect_float(st, "decoder.proj_out.weight", {k_img_proj_dim, k_img_dim});
+    while (st.has("decoder.transformer_blocks." + std::to_string(layers) + ".norm1.weight")) ++layers;
+    if (layers <= 0) throw std::runtime_error(path.string() + ": no decoder.transformer_blocks found");
+
+    Bump ms = Bump::measure();
+    (void)carve_static(ms, layers);
+    static_bytes = ms.bytes(256);
+
+    Bump ml = Bump::measure();
+    (void)carve_layer(ml);
+    layer_bytes = ml.bytes(256);
+
+    pinned = pin_checked(static_bytes + std::size_t(layers) * layer_bytes, "ImageDecoder");
+
+    Bump sb = Bump::over(pinned->data(), static_bytes);
+    ImageStatic sw = carve_static(sb, layers);
+    if (st.has("latents_mean")) load_tensor(st, "latents_mean", {k_latent_channels}, sw.latents_mean);
+    else std::memcpy(sw.latents_mean, k_default_latents_mean.data(), sizeof(k_default_latents_mean));
+    if (st.has("latents_std")) load_tensor(st, "latents_std", {k_latent_channels}, sw.latents_std);
+    else std::memcpy(sw.latents_std, k_default_latents_std.data(), sizeof(k_default_latents_std));
+
+    load_tensor(st, "post_quant_conv.weight", {k_latent_channels, k_latent_channels, 1, 1}, sw.post_q_w);
+    load_tensor(st, "post_quant_conv.bias", {k_latent_channels}, sw.post_q_b);
+    load_tensor(st, "decoder.x_embedder.weight", {k_img_dim, k_latent_channels}, sw.x_emb_w);
+    load_tensor(st, "decoder.x_embedder.bias", {k_img_dim}, sw.x_emb_b);
+    load_tensor(st, "decoder.register_tokens", {1, k_img_reg_tokens, k_img_dim}, sw.reg_tokens);
+    load_tensor(st, "decoder.norm_out.weight", {k_img_dim}, sw.norm_out_w);
+    load_tensor(st, "decoder.norm_out.bias", {k_img_dim}, sw.norm_out_b);
+    load_tensor(st, "decoder.proj_out.weight", {k_img_proj_dim, k_img_dim}, sw.proj_out_w);
+    load_tensor(st, "decoder.proj_out.bias", {k_img_proj_dim}, sw.proj_out_b);
+
+    for (int l = 0; l < layers; ++l) {
+      const std::string p = "decoder.transformer_blocks." + std::to_string(l) + ".";
+      const std::size_t off = std::size_t(l) * k_img_dim;
+      load_tensor(st, p + "norm1.weight", {k_img_dim}, sw.norm1 + off);
+      load_tensor(st, p + "scale1", {k_img_dim}, sw.scale1 + off);
+      load_tensor(st, p + "norm2.weight", {k_img_dim}, sw.norm2 + off);
+      load_tensor(st, p + "scale2", {k_img_dim}, sw.scale2 + off);
+
+      Bump lb = Bump::over(pinned->data() + static_bytes + std::size_t(l) * layer_bytes, layer_bytes);
+      ImageLayer lw = carve_layer(lb);
+      load_tensor(st, p + "attn.to_qkv.weight", {k_img_qkv_dim, k_img_dim}, lw.qkv_w);
+      load_tensor(st, p + "attn.to_qkv.bias", {k_img_qkv_dim}, lw.qkv_b);
+      load_tensor(st, p + "attn.to_out.weight", {k_img_dim, k_img_dim}, lw.out_w);
+      load_tensor(st, p + "attn.to_out.bias", {k_img_dim}, lw.out_b);
+      load_tensor(st, p + "ff.w1.weight", {k_img_ff_w1_dim, k_img_dim}, lw.w1_w);
+      load_tensor(st, p + "ff.w1.bias", {k_img_ff_w1_dim}, lw.w1_b);
+      load_tensor(st, p + "ff.w2.weight", {k_img_dim, k_img_ff_dim}, lw.w2_w);
+      load_tensor(st, p + "ff.w2.bias", {k_img_dim}, lw.w2_b);
+    }
+    ring_pieces = Pieces::uniform(pinned->data() + static_bytes, layer_bytes, layers);
+  }
+};
+
+bool ImageDecoder::is_image_vae_file(const std::filesystem::path& path) {
+  std::error_code ec;
+  if (path.empty() || !std::filesystem::is_regular_file(path, ec)) return false;
+  try {
+    const Safetensors st(path);
+    if (!st.has("decoder.proj_out.weight") || !st.has("decoder.transformer_blocks.0.attn.to_qkv.weight")) return false;
+    (void)expect_float(st, "decoder.proj_out.weight", {k_img_proj_dim, k_img_dim});
+    (void)expect_float(st, "decoder.transformer_blocks.0.attn.to_qkv.weight", {k_img_qkv_dim, k_img_dim});
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+ImageDecoder::ImageDecoder(const std::filesystem::path& checkpoint) : impl_(std::make_unique<Impl>(checkpoint)) {}
+ImageDecoder::~ImageDecoder() = default;
+int ImageDecoder::num_layers() const { return impl_->layers; }
+int ImageDecoder::dim() const { return k_img_dim; }
+void ImageDecoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget_bytes = bytes; }
+
+std::size_t ImageDecoder::scratch_bytes(int h_lat, int w_lat) const {
+  if (h_lat <= 0 || w_lat <= 0) throw std::invalid_argument("ImageDecoder::scratch_bytes: non-positive dimensions");
+  return make_plan(h_lat, w_lat, impl_->static_bytes, impl_->layer_bytes, impl_->layers, impl_->vram_budget_bytes)
+      .scratch_bytes;
+}
+
+std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, int w_lat, void* scratch,
+                                               std::size_t scratch_bytes, cudaStream_t stream) const {
+  if (!latent || h_lat <= 0 || w_lat <= 0) throw std::invalid_argument("ImageDecoder::decode: invalid input");
+  if (!scratch || scratch_bytes == 0) throw std::invalid_argument("ImageDecoder::decode: missing scratch");
+
+  const ImagePlan p = make_plan(h_lat, w_lat, impl_->static_bytes, impl_->layer_bytes, impl_->layers,
+                                impl_->vram_budget_bytes, scratch_bytes);
+  if (p.scratch_bytes > scratch_bytes) {
+    throw std::runtime_error("ImageDecoder::decode: scratch " + std::to_string(scratch_bytes) + " < required " +
+                             std::to_string(p.scratch_bytes));
+  }
+
+  std::vector<std::uint8_t> out_u8(std::size_t(p.H) * p.W * k_rgb_channels);
+  std::vector<int> tile_yx(std::size_t(p.total_tiles) * 2);
+  gpu::StreamSyncGuard sync_guard(stream);
+  nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
+  run_decode(c, p, impl_->static_bytes, impl_->layer_bytes, impl_->layers, impl_->pinned->data(), &impl_->ring_pieces,
+             &impl_->uploader, latent, &tile_yx, &out_u8);
+  gpu::sync_download(stream);
+  impl_->uploader.drain();
+  sync_guard.dismiss();
+  return out_u8;
+}
+
+}

@@ -5,8 +5,8 @@
 #include "engine/media.h"
 #include "engine/pack.h"
 #include "engine/stages.h"
-#include "models/dit/dwd_head.h"
-#include "models/dit/sampler.h"
+#include "models/h3/dwd_head.h"
+#include "models/h3/dit_sampler.h"
 
 #include <cmath>
 #include <cstdio>
