@@ -114,8 +114,11 @@ std::string logged(const std::function<void()>& call) {
     throw;
   }
   fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
-  std::ifstream in(file);
-  std::string text((std::istreambuf_iterator<char>(in)), {});
+  std::string text;
+  {
+    std::ifstream in(file);
+    text.assign((std::istreambuf_iterator<char>(in)), {});
+  }
   fs::remove(file);
   return text;
 }
