@@ -277,6 +277,8 @@ bool apply_model_option(Options& options, std::string_view key, std::string_view
   else if (key == "tokenizer") set_path(options.tokenizer, key, value);
   else if (key == "w4a4_weights" || key == "w4a4-weights") set_path(options.w4a4_weights, key, value);
   else if (key == "act_scales" || key == "act-scales") set_path(options.act_scales, key, value);
+  else if (key == "hessians" || key == "hessians_dir" || key == "hessians-dir") set_path(options.hessians, key, value);
+  else if (key == "capture_hessians" || key == "capture-hessians") set_path(options.capture_hessians, key, value);
   else if (key == "lora") apply_lora(options, key, value, state);
   else if (key == "dwd_adapter" || key == "dwd-adapter") {
     if (value == "off" || value == "none") options.dwd_adapter.clear();
@@ -396,6 +398,11 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
     else fail(key, value, "on");
     return;
   }
+  if (key == "cuda_graph" || key == "cuda-graph") {
+    plan::set(options.attention, key, value);
+    options.has_explicit_cuda_graph = true;
+    return;
+  }
   if (apply_model_option(options, key, value, state) ||
       apply_memory_option(options, key, value) ||
       apply_sampling_option(options, key, value, state) ||
@@ -478,6 +485,12 @@ void apply_env_defaults(Options& options) {
   options.models = parse::resolve_models_dir(options.models);
   if (!options.has_explicit_vram_budget) options.vram_budget = parse::default_vram_budget_bytes();
   if (!options.has_explicit_preload_codecs) options.is_preload_codecs = parse::default_preload_codecs();
+  if (!options.has_explicit_cuda_graph) {
+    if (const std::string env = parse::default_cuda_graph(); !env.empty()) {
+      if (env == "on" || env == "1" || env == "true" || env == "off" || env == "0" || env == "false" || env == "auto")
+        plan::set(options.attention, "cuda-graph", env);
+    }
+  }
 }
 
 Options parse(std::span<const std::string_view> pairs, Options options) {

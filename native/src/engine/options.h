@@ -33,6 +33,8 @@ struct Options {
   std::filesystem::path tokenizer;
   std::filesystem::path w4a4_weights;
   std::filesystem::path act_scales;
+  std::filesystem::path hessians;
+  std::filesystem::path capture_hessians;
   std::vector<lora::File> loras;
   int device = 0;
   bool is_cache = true;
@@ -61,6 +63,7 @@ struct Options {
   bool has_explicit_megapixels = false;
   bool has_explicit_vram_budget = false;
   bool has_explicit_preload_codecs = false;
+  bool has_explicit_cuda_graph = false;
   gpu::Overrides overrides;
   plan::Settings attention;
   PackSettings pack;

@@ -29,6 +29,9 @@
 
 namespace h3::model {
 
+struct DitGraphCache;
+namespace hessian { class Capture; }
+
 enum class Sampler : std::uint8_t {
   lcm,
   euler,
@@ -154,6 +157,10 @@ struct Buffers {
   float* qkv_stats = nullptr;
   float* qkv_v_peak_next = nullptr;
   std::array<bool, block_count * 2> qkv_stats_valid{};
+  float* step_curve = nullptr;
+  norm::Range* step_ranges = nullptr;
+  int step_ranges_cap = 0;
+  bool use_step_staging = false;
 };
 
 struct Progress {
@@ -176,9 +183,16 @@ struct Model {
   std::size_t vram_budget = 0;
   int resident_blocks = block_count;
   Progress* progress = nullptr;
+  hessian::Capture* hessian_capture = nullptr;
   Pieces stream_pieces;
   std::unique_ptr<Pinned> refiner_pinned;
   std::unique_ptr<lora::RefBranch> ref_lora;
+  std::unique_ptr<DitGraphCache> graph_cache;
+
+  Model();
+  ~Model();
+  Model(const Model&) = delete;
+  Model& operator=(const Model&) = delete;
 };
 
 std::vector<lora::Linear> linears();
@@ -188,6 +202,7 @@ using CalibrateProgress = std::function<void(int done, int total, double elapsed
 struct W4A4LoadOptions {
   std::filesystem::path w4a4_weights;
   std::filesystem::path act_scales;
+  std::filesystem::path hessians_dir;
   std::vector<lora::File> fold_loras;
   std::filesystem::path adapter_overlay;
   std::size_t vram_budget = 0;

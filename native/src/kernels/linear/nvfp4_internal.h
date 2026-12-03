@@ -5,9 +5,28 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 
-namespace h3::linear::nvfp4::detail {
+namespace h3::linear::nvfp4 {
+
+std::size_t weight_bytes(int rows, int cols, bool has_smooth, int rank);
+Weight place_weight(void* memory, int rows, int cols, int hadamard, bool has_smooth, int rank);
+std::size_t coded_bytes(Input input, int rows, int cols, Path path, int rank);
+
+Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, const Weight& w, void* memory,
+               cudaStream_t stream, Path path = Path::base);
+Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, const Weight& w, void* memory,
+                    __nv_bfloat16* norm_out, cudaStream_t stream, Path path = Path::base);
+
+void project_lora_down(const __nv_bfloat16* x_bf16, const Weight& w, int rows, __nv_bfloat16* lora_t,
+                       cudaStream_t stream);
+void fold_smooth_lora_down(const __nv_bfloat16* lora_down_raw, const __nv_bfloat16* smooth_scale,
+                           __nv_bfloat16* lora_down_eff, int rank, int cols, cudaStream_t stream);
+void calibrate_weight(const float* w, const __nv_bfloat16* x_rms, const Weight& out, cudaStream_t stream,
+                      __nv_bfloat16* lora_down_raw_out);
+
+namespace detail {
 
 enum class EpilogueKind : std::uint8_t { plain, gate, dual_swiglu };
 
@@ -15,5 +34,7 @@ inline bool is_aligned_16(const void* p) { return (reinterpret_cast<std::uintptr
 
 void launch_gemm_120a(EpilogueKind epilogue, const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
                       cudaStream_t stream, Path path = Path::base);
+
+}
 
 }
