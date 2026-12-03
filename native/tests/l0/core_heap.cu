@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include <random>
 #include <stdexcept>
@@ -188,6 +189,54 @@ void test_partial_residency(std::mt19937& random) {
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
+void set_env_var(const char* name, const char* value) {
+#ifdef _WIN32
+  _putenv_s(name, value ? value : "");
+#else
+  if (value) ::setenv(name, value, 1);
+  else ::unsetenv(name);
+#endif
+}
+
+void test_pageable_host_fallback(std::mt19937& random) {
+  const std::string prev = h3::os::env_var("H3_HOST_PIN_LIMIT_MB");
+  set_env_var("H3_HOST_PIN_LIMIT_MB", "0");
+  try {
+    h3::Pinned buf(4 * MiB, true);
+    require(!buf.is_pinned(), "H3_HOST_PIN_LIMIT_MB=0 must fall back to pageable host memory");
+
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+    h3::Heap heap;
+    constexpr std::size_t words = 2 * MiB / 4;
+    Buffer resident{static_cast<std::uint32_t*>(heap.alloc(words * 4)), words, std::uint32_t(random())};
+    fill(stream, resident);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    heap.align_granularity();
+    const std::size_t tail_off = heap.used();
+    (void)heap.alloc_unmapped(words * 4);
+    auto* tail_words = reinterpret_cast<std::uint32_t*>(heap.host_mut_at(tail_off));
+    const std::uint32_t tail_seed = std::uint32_t(random());
+    for (std::size_t i = 0; i < words; ++i) tail_words[i] = std::uint32_t(i) * 2654435761u + tail_seed;
+
+    heap.park(stream);
+    require(heap.is_parked(), "pageable heap park failed");
+    dirty_free_pages();
+    heap.restore(stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    require(!heap.is_parked(), "pageable heap restore failed");
+    require_pattern(resident, "after pageable park/restore resident");
+    require_pattern(Buffer{reinterpret_cast<std::uint32_t*>(heap.base_address() + tail_off), words, tail_seed},
+                    "after pageable park/restore unmapped tail");
+    CUDA_CHECK(cudaStreamDestroy(stream));
+  } catch (...) {
+    set_env_var("H3_HOST_PIN_LIMIT_MB", prev.empty() ? nullptr : prev.c_str());
+    throw;
+  }
+  set_env_var("H3_HOST_PIN_LIMIT_MB", prev.empty() ? nullptr : prev.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -198,5 +247,6 @@ int main() {
     test_random_allocations(random);
     test_park_restore_reset(random);
     test_partial_residency(random);
+    test_pageable_host_fallback(random);
   });
 }

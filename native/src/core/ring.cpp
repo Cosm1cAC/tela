@@ -5,29 +5,46 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
 namespace h3 {
 namespace {
 constexpr std::size_t huge_page = std::size_t(2) << 20;
+
+bool within_pin_limit(std::size_t bytes) {
+  const std::string env = os::env_var("H3_HOST_PIN_LIMIT_MB");
+  if (env.empty()) return true;
+  char* end = nullptr;
+  const long long mb = std::strtoll(env.c_str(), &end, 10);
+  if (end == env.c_str()) return true;
+  return mb > 0 && bytes <= (std::size_t(mb) << 20);
+}
 }
 
-Pinned::Pinned(std::size_t bytes) {
+Pinned::Pinned(std::size_t bytes, bool allow_pageable) {
   if (bytes == 0) throw std::invalid_argument("Pinned: size must be nonzero");
   size_ = (bytes + huge_page - 1) / huge_page * huge_page;
   data_ = static_cast<std::byte*>(os::alloc_hugepage(size_));
-  const cudaError_t error = cudaHostRegister(data_, size_, cudaHostRegisterPortable);
-  if (error != cudaSuccess) {
-    os::free_hugepage(data_, size_);
-    data_ = nullptr;
-    throw std::runtime_error(std::string("Pinned: cudaHostRegister of ") + std::to_string(size_) + " bytes: " + cudaGetErrorString(error));
+  if (!allow_pageable || within_pin_limit(size_)) {
+    const cudaError_t error = cudaHostRegister(data_, size_, cudaHostRegisterPortable);
+    if (error == cudaSuccess) {
+      is_pinned_ = true;
+      return;
+    }
+    if (!allow_pageable) {
+      os::free_hugepage(data_, size_);
+      data_ = nullptr;
+      throw std::runtime_error(std::string("Pinned: cudaHostRegister of ") + std::to_string(size_) + " bytes: " + cudaGetErrorString(error));
+    }
+    (void)cudaGetLastError();
   }
 }
 
 Pinned::~Pinned() {
   if (data_) {
-    cudaHostUnregister(data_);
+    if (is_pinned_) cudaHostUnregister(data_);
     os::free_hugepage(data_, size_);
   }
 }

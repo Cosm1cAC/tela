@@ -19,16 +19,18 @@ struct Copy {
 
 class Pinned {
  public:
-  explicit Pinned(std::size_t bytes);
+  explicit Pinned(std::size_t bytes, bool allow_pageable = false);
   ~Pinned();
   Pinned(const Pinned&) = delete;
   Pinned& operator=(const Pinned&) = delete;
   std::byte* data() const { return data_; }
   std::size_t size() const { return size_; }
+  bool is_pinned() const { return is_pinned_; }
 
  private:
   std::byte* data_ = nullptr;
   std::size_t size_ = 0;
+  bool is_pinned_ = false;
 };
 
 inline std::unique_ptr<Pinned> try_pin(std::size_t bytes) {
