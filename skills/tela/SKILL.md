@@ -62,9 +62,9 @@ Put `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_MODELS/loras/` for 6-ste
 
 - **Precision & checkpoint auto-selection:** `dit=int8` for INT8 checkpoints, **`dit=w4a8` automatically** for self-contained INT4 checkpoints (`minimax-h3-*-int4.safetensors`), and **`dit=nvfp4` automatically** on Blackwell (`sm_120` RTX 5090 / RTX PRO 6000, `sm_121` DGX Spark) for NVFP4 checkpoints (`minimax-h3-*-nvfp4.safetensors`, `12.83 GB`). Pass **`--quant dit=nvfp4a8`** on the same `12.83 GB` NVFP4 checkpoint for 8-bit MXFP8 activations (`W4A8-FP`, higher fidelity). On Blackwell you can also pass `--quant dit=nvfp4` or `dit=nvfp4a8` with an INT8/BF16 checkpoint to fold `:fold` LoRAs and quantize on the fly at load time. Loading an NVFP4 checkpoint or passing `dit=nvfp4`/`dit=nvfp4a8` outside `sm_120`/`sm_121` fails fast with an actionable error. `vae-video-dec=int8`, `vae-video-enc=int8`, `text=int8`; `attn-dense`/`attn-sparse`=`fp8` on `sm_89+` (`int8` on `sm_86`, or set both via `attn=fp8|int8`). Do not use or recommend `dit=w4a4`: `dit=w4a4` and `vae-video-dec=int4` (`s4x4` MMA) are rejected on `sm_90+`.
 - **Spark (`--spark on`):** Enabled in `presets/default.txt` only when `--checkpoint` and `--preset` are omitted. Passing `--checkpoint` skips `presets/default.txt` and leaves attention **dense**; always pass `--spark on` for video and `>= 8 MP` stills.
-- **Stills VAE (`--image-vae auto`):** On `--frames 1` stills, prefers `ostris_h3_image_vae_fp16.safetensors` (cuts 16 px ViT seams at 0 ms extra decode cost), falling back to `minimax_h3_image_vae_fp16.safetensors`, then 3D Video VAE. Video always uses 3D Video VAE.
+- **Stills VAE (`--image-vae auto`):** On `--frames 1` stills, prefers `ostris_h3_image_vae_fp16.safetensors` (cuts 16 px ViT seams at 0 ms extra decode cost), falling back to `minimax_h3_image_vae_fp16.safetensors`, then 3D Video VAE. Video always uses 3D Video VAE with seam-free 2D pixel-feathered tile blending.
 - **Frame grid & size:** Valid `--frames` are `1` (stills) or `17k + 5` (`5`, `22`, `39`, `56`, `73`, `90`, `124`, `141`, `243`, `362`, `481`, `597`; values `> 1` round up). Explicit `WxH` must be positive multiples of 32.
-- **Other defaults:** `--step-cache off`, `--window-blend auto`, `--qkv-chunk auto`, `--vram-budget auto`, `--seed 0` (`-1` random). Image `--ref` maps to `<Picture 1..N>`, guide video `--ref` to `<Video 1>`.
+- **MP4 encoding & other defaults:** `.mp4` encodes with `libx264` at `--crf 16` (`$TELA_CRF`, `0..51`, `0` = lossless) and `--pix-fmt yuv420p` (`yuv420p|yuv444p`), settable on both `tela render` and `tela serve` (and per request via JSON `crf` / `pix_fmt`). `--step-cache off`, `--window-blend auto`, `--qkv-chunk auto`, `--vram-budget auto`, `--seed 0` (`-1` random). Image `--ref` maps to `<Picture 1..N>`, guide video `--ref` to `<Video 1>`.
 - **Agent hygiene:** Omit `-o` to auto-save in `$TELA_OUTPUT_DIR` (`~/tela-output/`) using `--name` / `TELA_OUTPUT_NAME` (default `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%`, never overwrites unless `TELA_OVERWRITE=1`). Logs write to `stderr` (only `doctor`, `--version`, `--help` use `stdout`). `@/abs/file.txt` works on CLI only. Clean exit on `SIGINT` (130) / `SIGTERM` (143).
 
 ## Task 1: Ref2VA Character Swap (Video + Face Sheet)
@@ -274,7 +274,7 @@ curl -fsS -X POST http://127.0.0.1:8765/free   # reclaim VRAM without stopping (
 **HTTP contract:**
 - **Required:** `"prompt"` (literal text only; never `@file`) and `"out"`. Explicit `Content-Length` required (no chunked transfer).
 - **Types:** `"seed"` must be integer (`-1` for random). Image `"out"` extensions auto-set `frames=1` and `audio=none`. Put `.wav`/`.mp3`/`.flac` in `"refs"`; `"audio"` only accepts `"forced"`, `"generate"`, or `"none"`.
-- **Optional top-level JSON fields:** `refs`, `first_frame`, `last_frame`, `prompt_neg`, `cfg`, `sampler`, `steps`, `size`, `width`, `height`, `frames`, `seed`, `audio`, `vram_budget`, `image_vae`, `dwd_adapter`, `ref_mask`, `window_frames`, `window_overlap`, `window_rope`, `window_blend`, `options` (`checkpoint`, `quant`, `spark`, `lora`, `knots`, `shift`, `step_cache`, etc.; `reset` and `device` rejected).
+- **Optional top-level JSON fields:** `refs`, `first_frame`, `last_frame`, `prompt_neg`, `cfg`, `sampler`, `steps`, `size`, `width`, `height`, `frames`, `seed`, `audio`, `crf`, `pix_fmt`, `vram_budget`, `image_vae`, `dwd_adapter`, `ref_mask`, `window_frames`, `window_overlap`, `window_rope`, `window_blend`, `options` (`checkpoint`, `quant`, `spark`, `lora`, `knots`, `shift`, `step_cache`, etc.; `reset` and `device` rejected).
 - **Responses:** `200` returns `{"ok": true, "out", "wall_ms", "dit_ms", "encode_ms", "pack_ms", "restore_ms", "sample_ms", "decode_ms", "io_ms", "cache_hit", "frames", "width", "height", "audio_samples", "audio_rate"}`; errors (`400`/`404`/`500`/`503`) return `{"ok": false, "error": "..."}`.
 
 ## Task 9b: Blackwell Native `NVFP4` & `NVFP4A8` (`sm_120` / `sm_121`)
@@ -330,6 +330,7 @@ tela quantize --format nvfp4 \
 | `--first-frame <path>`, `--last-frame <path>` | off | FL2VA opening (`0`) and/or closing (`frames - 1`) keyframe images; requires `--frames >= 5`, mutually exclusive with `--ref` images/video; infers canvas when `--size` omitted |
 | `--prompt <text\|@file>`, `--prompt-neg <text\|@file>` | required, empty | `@file` CLI-only; `--prompt-neg` active when `--cfg > 1.0` |
 | `-o <path>` | `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |
+| `--crf <0..51>`, `--pix-fmt <fmt>` | `16` (`$TELA_CRF`), `yuv420p` | `.mp4` `libx264` CRF (`0` = lossless) and pixel format (`yuv420p\|yuv444p`) |
 | `--size <WxH\|Xmp>`, `--width`, `--height` | `0.92mp` (`16mp` H3-Image) | Explicit `W`/`H` must be positive multiples of 32 |
 | `--frames <N>` | `1` (image ext) / guide / `73` | `1` for stills; video rounds up to `17k + 5` |
 | `--seed <N>` | `0` | Deterministic RNG seed; `-1` (or CLI `random`) for random |
@@ -349,4 +350,4 @@ tela quantize --format nvfp4 \
 | `--text-encoder`, `--video-vae`, `--video-vae-decode`, `--audio-vae`, `--tokenizer` | standard names | Explicit file overrides; `--megapixels`, `--guide-megapixels`, `--sheet-megapixels` |
 
 **Environment variables** (CLI flags override env):
-`TELA_MODELS` (`~/.tela/models` -> `~/ComfyUI/models`), `TELA_CACHE` (`~/.cache/h3`), `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME`, `TELA_OVERWRITE`, `TELA_VRAM_BUDGET` (`auto`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto|kitty|ansi`), `NO_COLOR`.
+`TELA_MODELS` (`~/.tela/models` -> `~/ComfyUI/models`), `TELA_CACHE` (`~/.cache/h3`), `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME`, `TELA_OVERWRITE`, `TELA_CRF` (`16`), `TELA_VRAM_BUDGET` (`auto`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto|kitty|ansi`), `NO_COLOR`.

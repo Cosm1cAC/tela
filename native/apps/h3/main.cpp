@@ -36,6 +36,7 @@ struct Cli {
   float cfg = 0.0f;
   std::uint64_t seed = 0;
   int width = 0, height = 0, frames = 0;
+  engine::VideoEncodeOptions video_encode{};
   std::vector<std::string> options;
 };
 
@@ -51,9 +52,10 @@ std::string usage_text() {
       "                   [--sampler <lcm|euler|piflow>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
       "                   [--audio forced|generate|none|<path>] [--lora none|file[:s[:fold|branch|ref]]]\n"
       "                   [--quant <part>=<type> ...] [--dwd-adapter <path>] [--image-vae auto|off|<path>]\n"
-      "                   [--cuda-graph off|on|auto] [--capture-hessians <dir>] [-o out.mp4|out.png|folder/] [--name <template>]\n"
+      "                   [--cuda-graph off|on|auto] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p]\n"
+      "                   [-o out.mp4|out.png|folder/] [--name <template>]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
-      "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--key value ...]\n"
+      "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--key value ...]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
       "       tela quantize --in <checkpoint> -o <out.safetensors> [--format int4|nvfp4] [--act-scales <file>] [--hessians <dir>] [--hadamard none|16] [--lora ...] [--models <dir>] [--device <n>]\n"
       "       tela --version\n"
@@ -66,7 +68,7 @@ std::string usage_text() {
       "       [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin]\n"
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/) using --name / $TELA_OUTPUT_NAME; never overwrites unless TELA_OVERWRITE=1\n"
       "hud:   --preview <auto|on|off> (default auto: live monochrome Sfumato preview HUD on TTY stderr)\n"
-      "env:   TELA_MODELS (default ~/.tela/models, fallback ~/ComfyUI/models), TELA_CACHE (default ~/.cache/h3), TELA_OUTPUT_DIR (default ~/tela-output), TELA_OUTPUT_NAME, TELA_OVERWRITE, TELA_VRAM_BUDGET, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO";
+      "env:   TELA_MODELS (default ~/.tela/models, fallback ~/ComfyUI/models), TELA_CACHE (default ~/.cache/h3), TELA_OUTPUT_DIR (default ~/tela-output), TELA_OUTPUT_NAME, TELA_OVERWRITE, TELA_CRF (default 16), TELA_VRAM_BUDGET, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO";
 }
 
 [[noreturn]] void usage(const std::string& problem) { throw std::runtime_error(problem + "\n" + usage_text()); }
@@ -124,8 +126,23 @@ void push_engine_opt(std::vector<std::string>& opts, std::string key, const std:
   opts.push_back(key + "=" + value);
 }
 
+bool parse_video_encode_flag(std::string_view key, const std::optional<std::string>& eq, FlagCursor& cur,
+                             engine::VideoEncodeOptions& opt, bool& has_crf) {
+  if (key == "crf") { opt.crf = parse_flag_int<int>(key, cur.need(key, eq)); has_crf = true; return true; }
+  if (key == "pix-fmt") { opt.pix_fmt = cli::ascii_lower(cur.need(key, eq)); return true; }
+  return false;
+}
+
+void resolve_video_encode(engine::VideoEncodeOptions& opt, bool has_crf) {
+  try {
+    if (!has_crf) opt.crf = engine::default_video_crf();
+    engine::validate_video_encode(opt);
+  } catch (const std::exception& e) { usage(e.what()); }
+}
+
 Cli parse_render(const std::vector<std::string>& args) {
   Cli cli;
+  bool has_crf = false;
   std::vector<fs::path> list;
   for (FlagCursor cur{args, 0, true}; !cur.done();) {
     auto [key, eq] = cur.next();
@@ -172,7 +189,8 @@ Cli parse_render(const std::vector<std::string>& args) {
     } else if (key == "frames") {
       cli.frames = parse_flag_int<int>(key, cur.need(key, eq));
       if (cli.frames < 0) usage("--frames must be 0 or more");
-    } else push_engine_opt(cli.options, key, cur.opt(eq));
+    } else if (!parse_video_encode_flag(key, eq, cur, cli.video_encode, has_crf))
+      push_engine_opt(cli.options, key, cur.opt(eq));
   }
   if ((cli.width == 0) != (cli.height == 0)) usage("--width and --height must both be set");
   for (const fs::path& file : list) {
@@ -190,12 +208,14 @@ Cli parse_render(const std::vector<std::string>& args) {
   if (cli.request.empty()) {
     const std::string eff_name = cli.has_name ? cli.name : cli::output_name::default_template();
     cli::output_name::validate_output_spec(cli.output, eff_name);
+    resolve_video_encode(cli.video_encode, has_crf);
   }
   return cli;
 }
 
 cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
   cli::ServeConfig cfg;
+  bool has_crf = false;
   for (FlagCursor cur{args, 0, false}; !cur.done();) {
     auto [key, eq] = cur.next();
     if (key == "port") {
@@ -206,8 +226,10 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
       const std::string val = cur.need(key, eq);
       cfg.device = parse_flag_int<int>(key, val);
       cfg.engine_options.push_back("device=" + val);
-    } else push_engine_opt(cfg.engine_options, key, cur.opt(eq));
+    } else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, has_crf))
+      push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
+  resolve_video_encode(cfg.video_encode, has_crf);
   return cfg;
 }
 
@@ -457,12 +479,13 @@ void render_clips(const Cli& cli) {
       const fs::path dst = reserved->path();
       if (i + 1 < run_count) {
         auto owned = std::make_shared<cli::OwnedOutput>(cli::copy_output(out));
-        pending_write = std::async(std::launch::async, [owned, reserved] {
-          cli::write_output_media(owned->view(), reserved->path());
+        const engine::VideoEncodeOptions encode = cli.video_encode;
+        pending_write = std::async(std::launch::async, [owned, reserved, encode] {
+          cli::write_output_media(owned->view(), reserved->path(), encode);
           reserved->commit();
         });
       } else {
-        cli::write_output_media(out, dst);
+        cli::write_output_media(out, dst, cli.video_encode);
         reserved->commit();
       }
       if (!had_preview) {
