@@ -331,7 +331,7 @@ void SafetensorsStreamWriter::finish() {
     fail(tmp_path_, "fclose failed");
   }
   fp_ = nullptr;
-  os::atomic_replace(tmp_path_, final_path_);
+  os::atomic_replace(tmp_path_, final_path_, true);
   finished_ = true;
 }
 
