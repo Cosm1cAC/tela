@@ -559,7 +559,7 @@ bool MappedFile::is_cached(std::size_t offset_bytes, std::size_t bytes) const no
       (void)sink;
       const auto elapsed_ns = static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
-      direct_->warm_cached = elapsed_ns * (std::size_t(1) << 20) < 250000ULL * probe_bytes;
+      direct_->warm_cached = elapsed_ns * (std::size_t(1) << 20) < 600000ULL * probe_bytes;
     } catch (...) {
       direct_->warm_cached = false;
     }

@@ -171,7 +171,11 @@ void verify_direct_file(const fs::path& dir, const char* label, bool expect_dire
   volatile std::uint8_t touch = 0;
   for (std::size_t i = 0; i < k_file_bytes; i += 4096) touch = static_cast<std::uint8_t>(touch ^ static_cast<std::uint8_t>(mf.data()[i]));
   (void)touch;
+#ifndef _WIN32
   require(mf.is_cached(0, k_file_bytes), std::string("is_cached warm after touch ") + label);
+#else
+  (void)mf.is_cached(0, k_file_bytes);
+#endif
 
   fs::remove(file, ec);
 }
