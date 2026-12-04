@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -43,16 +44,20 @@ struct Load {
   void* factors = nullptr;
 
   std::byte* block_stage = nullptr;
+  bool block_host_direct = false;
+  std::vector<HostCopy>* block_host_copies = nullptr;
+  std::vector<DevCopy>* block_dev_copies = nullptr;
+  std::vector<std::pair<std::size_t, std::size_t>>* block_d2h_ranges = nullptr;
   std::size_t block_base_offset = 0;
   std::size_t block_stage_bytes = 0;
 
   void* alloc(std::size_t bytes, std::size_t align = 256) const {
-    if (!block_stage) return heap.alloc(bytes, align);
+    if (!block_stage && !block_host_direct) return heap.alloc(bytes, align);
     void* va = heap.alloc_unmapped(bytes, align);
-    const std::size_t intra = std::uintptr_t(va) - (heap.base_address() + block_base_offset);
+    const std::size_t intra = reinterpret_cast<std::uintptr_t>(va) - (heap.base_address() + block_base_offset);
     if (intra + bytes > block_stage_bytes)
       throw std::runtime_error("model::load: unmapped block exceeds single-block staging buffer");
-    return block_stage + intra;
+    return (block_host_direct ? heap.host_mut_at(block_base_offset) : block_stage) + intra;
   }
 };
 
@@ -86,7 +91,10 @@ Load make_load(const std::filesystem::path& checkpoint, const Safetensors& file,
 ResolvedTensor resolve_tensor(const Load& l, std::string_view rel_name, bool count_hit = true);
 bool has_tensor(const Load& l, std::string_view rel_name);
 
+void upload(const Load& l, void* to, const ByteSource& src);
 void upload(const Load& l, void* to, const void* from, std::size_t bytes);
+void upload_batch(const Load& l, std::span<const DevCopy> copies);
+void read_host_batch(const Load& l, std::span<const HostCopy> copies);
 void drain_uploader(const Load& l);
 
 template <class T>
@@ -99,7 +107,7 @@ const T* upload(const Load& l, const std::string& name, const std::vector<std::i
   const std::size_t bytes = count * sizeof(T);
   void* to = l.alloc(bytes);
   if (view.dtype == target_dtype) {
-    upload(l, to, view.data, view.bytes);
+    upload(l, to, res.file->slice(view));
   } else {
     std::vector<T> converted(count);
     read_into(*res.file, res.name, converted.data(), count);
@@ -123,7 +131,7 @@ int pick_resident_blocks(std::size_t effective_budget_bytes, std::size_t non_blo
 template <class LinearBytesFn, class OnPlanFn, class LoadLinearFn, class OnBlockFn>
 int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_budget_bytes, std::size_t scratch_full,
                     LinearBytesFn&& linear_bytes_fn, OnPlanFn&& on_plan_fn, LoadLinearFn&& load_linear_fn,
-                    OnBlockFn&& on_block_fn) {
+                    OnBlockFn&& on_block_fn, bool host_direct_non_resident = false) {
   Weights& w = model.weights;
   const std::size_t gran = model.heap.granularity();
   const std::size_t hdr_bytes = block_header_bytes();
@@ -136,22 +144,60 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
     aligned_bytes[i] = round_up(raw, gran);
     total_logical += aligned_bytes[i];
   }
+  const std::size_t stream_scratch = host_direct_non_resident ? scratch_full : (scratch_full + round_up(max_block_raw, gran));
   const int resident = pick_resident_blocks(effective_budget_bytes, w.non_block_bytes, aligned_bytes, max_block_raw,
-                                            scratch_full, scratch_full + round_up(max_block_raw, gran));
+                                            scratch_full, stream_scratch);
   on_plan_fn(resident);
   std::byte* stage_buf = nullptr;
-  if (resident < block_count) stage_buf = static_cast<std::byte*>(scratch.alloc(max_block_raw, 256));
+  std::vector<HostCopy> host_copies;
+  std::vector<DevCopy> dev_copies;
+  if (resident < block_count && !host_direct_non_resident) {
+    stage_buf = static_cast<std::byte*>(scratch.alloc(max_block_raw, 256));
+  }
+  struct BlockStateGuard {
+    Load& load;
+    ~BlockStateGuard() noexcept {
+      load.block_stage = nullptr;
+      load.block_host_direct = false;
+      load.block_host_copies = nullptr;
+      load.block_dev_copies = nullptr;
+      load.block_d2h_ranges = nullptr;
+    }
+  };
   for (int i = 0; i < block_count; ++i) {
+    BlockStateGuard block_guard{l};
     model.heap.align_granularity();
     w.block_offset[i] = model.heap.used();
     if (i == resident) model.heap.reserve_host(total_logical, w.block_offset[i]);
     if (i >= resident) {
-      l.block_stage = stage_buf;
       l.block_base_offset = w.block_offset[i];
       l.block_stage_bytes = max_block_raw;
+      if (host_direct_non_resident) {
+        host_copies.clear();
+        l.block_host_direct = true;
+        l.block_host_copies = &host_copies;
+        l.block_stage = nullptr;
+      } else {
+        l.block_stage = stage_buf;
+        l.block_host_direct = false;
+        l.block_host_copies = nullptr;
+      }
     }
     Block& block = w.blocks[i];
-    load_block_header(l, i, block);
+    if (!l.block_host_direct) {
+      dev_copies.clear();
+      l.block_dev_copies = &dev_copies;
+      load_block_header(l, i, block);
+      if (!(host_direct_non_resident && i < resident)) {
+        if (!dev_copies.empty()) {
+          upload_batch(l, dev_copies);
+          dev_copies.clear();
+        }
+        l.block_dev_copies = nullptr;
+      }
+    } else {
+      load_block_header(l, i, block);
+    }
     linear::Weight* slots[4] = {&block.qkv, &block.out, &block.fc1, &block.fc2};
     for (int j = 0; j < 4; ++j) *slots[j] = load_linear_fn(i, j, std::size_t(i) * 4 + j);
     finish_block(model, l, i, stage_buf);

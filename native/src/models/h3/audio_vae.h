@@ -1,11 +1,13 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "models/common/resample.h"
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -125,14 +127,27 @@ struct DecoderLayout {
 
 struct DecoderHostModel : DecoderLayout {
   std::unique_ptr<Pinned> pinned;
+  mutable PinnedUploader uploader;
 
   explicit DecoderHostModel(const std::filesystem::path& checkpoint, Math math = Math::fp32);
   DecoderHostModel(const DecoderHostModel&) = delete;
   DecoderHostModel& operator=(const DecoderHostModel&) = delete;
+
+  static std::unique_ptr<DecoderHostModel> load_host(const std::filesystem::path& checkpoint,
+                                                     Math math = Math::fp32, int threads = 4,
+                                                     const std::atomic<bool>* cancel = nullptr);
+
+ private:
+  struct EmptyTag {};
+  explicit DecoderHostModel(EmptyTag, int threads)
+      : uploader("audio_vae_upload", std::size_t(32) << 20, threads) {}
 };
 
+DecoderLayout measure_decoder_layout(Math math = Math::fp32) noexcept;
+std::size_t decode_weight_bytes() noexcept;
 std::size_t scratch_bytes(int steps);
 std::size_t scratch_bytes(const HostModel& model, int steps);
+std::size_t decode_scratch_bytes(int steps);
 std::size_t decode_scratch_bytes(const DecoderHostModel& model, int steps);
 
 struct Stage {
