@@ -291,9 +291,10 @@ int main() {
     test_golden_parity();
   } catch (const std::exception& e) {
     const std::string msg = e.what();
-    if (msg.find("codec_gazer") != std::string::npos || msg.find("ffmpeg") != std::string::npos) {
+    const bool no_gazer = msg.find("codec_gazer") != std::string::npos || msg.find("ffmpeg") != std::string::npos;
+    if (no_gazer && h3::os::env_var("H3_REQUIRE_CODEC_GAZER").empty()) {
       std::printf("codecopsd: skipping ffmpeg/codec_gazer test (%s)\n", e.what());
-      return 0;
+      return 77;
     }
     std::fprintf(stderr, "engine_codecopsd: %s\n", e.what());
     return 1;

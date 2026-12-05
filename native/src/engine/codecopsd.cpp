@@ -400,21 +400,25 @@ std::vector<int> sampled_frames(int num_frames, double fps, double sample_fps) {
   return out;
 }
 
+bool has_codec_gazer() {
+#ifdef H3_HAVE_CODEC_GAZER
+  return true;
+#else
+  return false;
+#endif
+}
+
 Gaze codec_gaze(const std::uint8_t* rgb, int t, int h, int w, std::optional<float> video_drop, bool want_vlm,
                 const fs::path& ffmpeg_path) {
   if (!rgb || t <= 0 || h <= 0 || w <= 0) throw std::invalid_argument("codecopsd: invalid input dimensions");
   if (video_drop && !(*video_drop > 0.f && *video_drop < 1.f))
     throw std::invalid_argument("codecopsd: video_drop must be in (0, 1)");
 
+  if (!has_codec_gazer())
+    throw std::runtime_error("codecopsd: built without patched FFmpeg 5.1 codec_gazer static libraries "
+                             "(scripts/build_codec_gazer.sh, docs/DEVELOPMENT.md)");
   const int hp = (h + token_px - 1) / token_px * token_px;
   const int wp = (w + token_px - 1) / token_px * token_px;
-#ifndef H3_HAVE_CODEC_GAZER
-  constexpr bool has_codec_gazer = false;
-#else
-  constexpr bool has_codec_gazer = true;
-#endif
-  if (!has_codec_gazer)
-    throw std::runtime_error("codecopsd: built without patched FFmpeg 5.1 codec_gazer static libraries");
   std::vector<std::uint8_t> padded;
   const std::uint8_t* src = rgb;
   if (hp != h || wp != w) {

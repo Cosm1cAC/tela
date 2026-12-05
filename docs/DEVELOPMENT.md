@@ -70,6 +70,11 @@ for (int i = 0; i < num_blocks; ++i) {
 cmake -S native -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 
+# CodecOPSD codec gazer: the patched FFmpeg 5.1 that --ref-tokens codec needs (LGPL-2.1+, not built by default)
+scripts/build_codec_gazer.sh "$HOME/.cache/tela/codec_gazer"
+cmake -S native -B build -DCMAKE_BUILD_TYPE=Release -DH3_CODEC_GAZER_ROOT="$HOME/.cache/tela/codec_gazer"
+H3_REQUIRE_CODEC_GAZER=1 ctest --test-dir build --output-on-failure -L cpu  # engine_codecopsd fails instead of skipping
+
 # Static performance lint (must exit 0 with 0 violations)
 python3 scripts/perf_lint.py --strict
 

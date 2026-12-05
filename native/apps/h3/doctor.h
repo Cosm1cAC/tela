@@ -31,7 +31,7 @@ struct DoctorFileEntry {
 };
 
 struct DoctorReport {
-  bool cuda_ok = false, ffmpeg_ok = false, ffprobe_ok = false;
+  bool cuda_ok = false, ffmpeg_ok = false, ffprobe_ok = false, codec_gazer = false;
   int device = 0, cc = 0, driver_version = 0, runtime_version = 0;
   std::string gpu_name, support_status = "unknown", ffmpeg_version, video_vae_dec_file, image_vae_file;
   std::uint64_t vram_free_bytes = 0, vram_total_bytes = 0, ram_total_bytes = 0, ram_avail_bytes = 0;
@@ -115,6 +115,7 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
   r.ffmpeg_version = probe_command_line("ffmpeg -version 2>&1");
   r.ffmpeg_ok = !r.ffmpeg_version.empty();
   r.ffprobe_ok = !probe_command_line("ffprobe -version 2>&1").empty();
+  r.codec_gazer = engine::has_codec_gazer();
   r.preset_path = engine::find_default_preset(os::executable_dir());
   try {
     r.act_scales_path = quant::resolve_act_scales(
@@ -182,7 +183,8 @@ inline nlohmann::json doctor_to_json(const DoctorReport& r) {
                {"vram_free_mb", r.vram_free_bytes >> 20}, {"vram_total_mb", r.vram_total_bytes >> 20},
                {"driver_version", r.driver_version}, {"runtime_version", r.runtime_version}, {"max_resident_blocks", res_map}}},
       {"host", {{"ram_total_mb", r.ram_total_bytes >> 20}, {"ram_avail_mb", r.ram_avail_bytes >> 20}}},
-      {"media", {{"ffmpeg", r.ffmpeg_ok}, {"ffprobe", r.ffprobe_ok}, {"version", r.ffmpeg_version}}},
+      {"media", {{"ffmpeg", r.ffmpeg_ok}, {"ffprobe", r.ffprobe_ok}, {"codec_gazer", r.codec_gazer},
+                 {"version", r.ffmpeg_version}}},
       {"assets", {{"default_preset", r.preset_path.string()}, {"act_scales", r.act_scales_path.string()}}},
       {"models", {{"dir", r.models_dir.string()}, {"checkpoints", ckpts}, {"text_encoder", r.has_text_encoder},
                   {"video_vae_enc", r.has_video_vae_enc}, {"video_vae_dec", r.has_video_vae_dec},
@@ -245,8 +247,9 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
   out += row(7, "assets", std::format("preset={}{}act_scales={}", r.preset_path.empty() ? "none" : r.preset_path.string(), sep,
                                       r.act_scales_path.empty() ? "missing" : r.act_scales_path.filename().string()));
   const std::string ff_short = r.ffmpeg_ok ? r.ffmpeg_version.substr(0, r.ffmpeg_version.find(" Copyright")) : "missing";
-  out += row(8, "media", std::format("ffmpeg={} ({}ffprobe={})", r.ffmpeg_ok ? "ok" : "missing",
-                                     r.ffmpeg_ok ? ff_short + std::string(sep) : std::string{}, r.ffprobe_ok ? "ok" : "missing"));
+  out += row(8, "media", std::format("ffmpeg={} ({}ffprobe={}{}codec_gazer={})", r.ffmpeg_ok ? "ok" : "missing",
+                                     r.ffmpeg_ok ? ff_short + std::string(sep) : std::string{},
+                                     r.ffprobe_ok ? "ok" : "missing", sep, r.codec_gazer ? "ok" : "missing"));
   return out;
 }
 

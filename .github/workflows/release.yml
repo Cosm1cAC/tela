@@ -70,6 +70,13 @@ jobs:
         with:
           arch: x64
 
+      - name: Build CodecOPSD codec gazer (patched FFmpeg 5.1, Linux only)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/build_codec_gazer.sh "$RUNNER_TEMP/codec_gazer"
+
       - name: Configure CMake (fatbin sm_86;sm_89;sm_120)
         shell: bash
         run: |
@@ -79,6 +86,7 @@ jobs:
             EXTRA_FLAGS+=(
               -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
               -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+              -DH3_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer"
             )
           else
             EXTRA_FLAGS+=(
@@ -98,10 +106,11 @@ jobs:
           set -euo pipefail
           cmake --build build --parallel
 
-      - name: Run CPU unit tests
+      - name: Run CPU unit tests (engine_codecopsd must exercise the codec gazer on Linux)
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then export H3_REQUIRE_CODEC_GAZER=1; fi
           ctest --test-dir build --output-on-failure -L cpu
 
       - name: Install and verify portable Linux artifacts
@@ -121,6 +130,11 @@ jobs:
           ldd ./stage/lib/libtela_w4a4.so
           if ldd ./stage/lib/libtela_w4a4.so | grep -E "libtorch|libcudart\.so|libcuda\.so"; then
             echo "ERROR: libtela_w4a4.so has forbidden dynamic dependencies" >&2
+            exit 1
+          fi
+          doctor_json="$(./stage/bin/tela doctor --json || true)"
+          if ! grep -q '"codec_gazer": true' <<< "$doctor_json"; then
+            echo "ERROR: tela was built without the CodecOPSD codec gazer: --ref-tokens codec would fail" >&2
             exit 1
           fi
           if readelf -V ./stage/bin/tela | grep -q "GLIBCXX_3.4.3[1-9]"; then
