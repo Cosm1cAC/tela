@@ -1,4 +1,4 @@
-#include "check.h"
+#include "test_gpu_utils.h"
 #include "core/heap.h"
 
 #include <cstdlib>
@@ -21,9 +21,7 @@ void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 int main() {
-  return check::run("core_heap_alloc", [] {
-    int devices = 0;
-    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) throw check::Skip{"no CUDA device"};
+  return test_gpu::run("core_heap_alloc", [] {
     const auto path = check::scratch("heap_alloc_retry.bin");
     {
       std::ofstream out(path, std::ios::binary);

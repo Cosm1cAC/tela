@@ -1,6 +1,3 @@
-// BF16 linear on package 01's captures of the crush render: the token refiner's block-0 linears and condition_proj, fed the
-// reference's own inputs with the weights as the render held them (Pika folded). Each output is compared with the
-// reference's, and both with the FP64 oracle.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -8,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "check.h"
+#include "test_gpu_utils.h"
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "kernels/linear/linear.h"
@@ -74,8 +71,6 @@ void check_case(const Case& c, const h3::Safetensors& ops, const h3::Safetensors
   const int rows = int(in.shape[0]), cols = int(stored.shape[1]), n = int(stored.shape[0]);
   require(in.shape[1] == (c.input == Input::swiglu ? 2 * cols : cols) && out.shape[0] == rows && out.shape[1] == n, std::string(c.name) + ": golden shapes do not fit");
 
-  // The weight takes the load path: widened to FP32 and rounded back, as a streamed load does. Its bits must come back
-  // unchanged, so the multiply below runs on the stored weight exactly.
   Device<__nv_bfloat16> w(std::size_t(n) * cols), bias(c.bias ? n : 1), stored_codes(std::size_t(n) * cols), x(in.bytes / 2), y(std::size_t(rows) * n);
   Device<float> scratch(std::size_t(n) * cols);
   upload(stored_codes, stored);
@@ -103,7 +98,6 @@ void check_case(const Case& c, const h3::Safetensors& ops, const h3::Safetensors
   require(e.a.rel <= e.b.rel + e.b.spread, std::string(c.name) + ": error vs FP64 above the reference's");
 }
 
-// The SwiGLU activation alone, against the reference's fc2 input (the reference rounds twice, once after the silu).
 void check_activation(const h3::Safetensors& ops, double bar) {
   const h3::TensorView &fc1 = ops.at("refiner0.mlp.fc1.out"), &fc2_in = ops.at("refiner0.mlp.fc2.in");
   const int rows = int(fc2_in.shape[0]), cols = int(fc2_in.shape[1]);
@@ -120,7 +114,7 @@ void check_activation(const h3::Safetensors& ops, double bar) {
 }  // namespace
 
 int main() {
-  return check::run("kernels_linear_bf16_golden", [] {
+  return test_gpu::run("kernels_linear_bf16_golden", [] {
     const auto ops_file = check::data("p01/crush-05mp/ops-step2.safetensors");
     const auto weights_file = check::data("p01/crush-05mp/weights.safetensors");
     const auto spread_file = check::data("S1-01/published/spread-3090.json");

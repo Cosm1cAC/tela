@@ -564,8 +564,7 @@ void run_bench() {
 }
 
 int main(int argc, char** argv) {
-  return check::run("kernels_linear_nvfp4", [&] {
-    test_gpu::require_cuda();
+  return test_gpu::run("kernels_linear_nvfp4", [&] {
     const gpu::Facts facts = gpu::read(0);
     if (!gpu::supported(linear::Format::nvfp4, facts))
       throw check::Skip{"requires Blackwell sm_120/sm_121, got sm_" + std::to_string(facts.cc)};

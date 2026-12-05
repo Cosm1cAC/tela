@@ -521,8 +521,7 @@ void test_core_raii_and_ring_lease(cudaStream_t stream) {
 }
 
 int main() {
-  return check::run("nn_primitives", [] {
-    test_gpu::require_cuda();
+  return test_gpu::run("nn_primitives", [] {
     Rng rng{20261203};
     auto stream = gpu::Stream::create(true, true);
     test_tensor_and_scope();

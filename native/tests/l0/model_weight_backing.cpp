@@ -1,4 +1,4 @@
-#include "check.h"
+#include "test_gpu_utils.h"
 #include "core/check.h"
 #include "models/h3/dit_weights_internal.h"
 
@@ -82,9 +82,7 @@ void check_failed_reload(const std::filesystem::path& checkpoint) {
 }
 
 int main() {
-  return check::run("model_weight_backing", [] {
-    int devices = 0;
-    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) throw check::Skip{"no CUDA device"};
+  return test_gpu::run("model_weight_backing", [] {
     const auto base = check::scratch("backing_base.safetensors");
     const auto alt = check::scratch("backing_overlay.safetensors");
     const auto lora_path = check::scratch("backing_fold.safetensors");

@@ -226,8 +226,7 @@ void check_out_gate_norm_case(int total_rows, int n, int k, int chunk, Rng& rng)
 }
 
 int main() {
-  return check::run("kernels_linear_norm", [] {
-    test_gpu::require_cuda();
+  return test_gpu::run("kernels_linear_norm", [] {
     Rng rng(20261127);
     for (const Case& c : {Case{1, 5376, 0, 1, false}, {300, 5376, 0, 300, false}, {300, 5376, 0, 300, true},
                           {4096, 5376, 0, 4096, true}, {9000, 5376, 4096, 4096, true}, {9000, 5376, 8192, 808, true},

@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-#include "check.h"
+#include "test_gpu_utils.h"
 #include "core/check.h"
 #include "core/heap.h"
 #include "core/pinned_uploader.h"
@@ -649,9 +649,7 @@ void test_borrowed_tail() {
 }
 
 int main() {
-  return check::run("core_heap", [] {
-    int devices = 0;
-    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) throw check::Skip{"no CUDA device"};
+  return test_gpu::run("core_heap", [] {
     std::mt19937 random(20261127);
     test_random_allocations(random);
     test_park_restore_reset(random);

@@ -171,7 +171,7 @@ void check_bit_lock() {
 }
 
 int main() {
-  return check::run("kernels_linear_bf16", [] {
+  return test_gpu::run("kernels_linear_bf16", [] {
     for (const Shape& shape : k_shapes)
       for (int rows : {k_crush_rows, 37, 1}) check_gemm(shape, rows);
     check_swiglu();

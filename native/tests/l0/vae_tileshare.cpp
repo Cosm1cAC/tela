@@ -1,4 +1,4 @@
-#include "check.h"
+#include "test_gpu_utils.h"
 #include "core/check.h"
 #include "int8_oracle.h"
 #include "kernels/flash/flash.h"
@@ -188,9 +188,7 @@ void verify_blend_norm_quant(const Grid& g, cudaStream_t stream) {
 }
 
 int main() {
-  return check::run("vae_tileshare", [] {
-    int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) throw check::Skip{"no CUDA device"};
+  return test_gpu::run("vae_tileshare", [] {
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreate(&stream));
     const Grid g;

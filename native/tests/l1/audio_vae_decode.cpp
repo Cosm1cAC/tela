@@ -1,5 +1,4 @@
-// L1 test: BigVGAN audio VAE decoder against ComfyUI FP32 PyTorch oracle (s506-audio-dec-oracle.safetensors).
-#include "check.h"
+#include "test_gpu_utils.h"
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/safetensors.h"
@@ -17,7 +16,7 @@
 using namespace h3;
 
 int main() {
-  return check::run("audio_vae_decode", [] {
+  return test_gpu::run("audio_vae_decode", [] {
     const char* env = std::getenv("H3_AUDIO_VAE");
     const char* models_env = std::getenv("H3_MODELS");
     const char* home = std::getenv("HOME");
@@ -76,7 +75,6 @@ int main() {
                   oracle_path.string().c_str());
     }
 
-    // Chunked BigVGAN checks: flat <= 800 MiB VRAM at 10s/30s/60s, exact chunk seam parity (< 1e-4), and 60s decode.
     const std::size_t sb_10s = audio_vae::decode_scratch_bytes(dec, 400);
     const std::size_t sb_30s = audio_vae::decode_scratch_bytes(dec, 1200);
     const std::size_t sb_60s = audio_vae::decode_scratch_bytes(dec, 2400);
@@ -97,7 +95,6 @@ int main() {
     };
 
     const auto z400 = make_lat(400);
-    // Shifted single-chunk oracle covering [160..352) (192 steps <= core 256, never chunked) centered on the 255|256 seam.
     constexpr int win_lo = 160, win_steps = 192, cmp_lo = 224, cmp_hi = 288;
     std::vector<float> z_win(std::size_t(audio_vae::channels) * audio_vae::streams * win_steps);
     for (int c = 0; c < audio_vae::channels; ++c)

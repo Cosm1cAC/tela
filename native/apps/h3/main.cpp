@@ -421,13 +421,7 @@ void render_clips(const Cli& cli) {
     return f;
   };
 
-  auto clip_limit = [](int frames) {
-    if (frames <= 0) return 0;
-    int n = std::max(5, frames);
-    while (n % 17 != 5) ++n;
-    return n;
-  };
-  const int max_clip_frames = clip_limit(cli.frames);
+  const int max_clip_frames = cli.frames <= 0 ? 0 : engine::round_up_frames(cli.frames);
 
   struct InitialMedia { std::vector<engine::Picture> sheets; engine::Pcm sound; engine::Clip first_clip; };
   auto init_fut = std::async(std::launch::async, [&] {

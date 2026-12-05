@@ -1,4 +1,4 @@
-#include "check.h"
+#include "test_gpu_utils.h"
 #include "core/check.h"
 #include "core/os.h"
 #include "core/safetensors.h"
@@ -111,17 +111,10 @@ std::vector<fs::path> list_nvfp4_cache_files(const fs::path& nvfp4_dir, std::siz
 }
 
 int main() {
-  int count = 0;
-  if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
-    std::printf("nvfp4_parity: SKIP (no CUDA device)\n");
-    return 77;
-  }
-  const gpu::Facts facts = gpu::read(0);
-  if (!gpu::supported(linear::Format::nvfp4, facts)) {
-    std::printf("nvfp4_parity: SKIP (requires Blackwell sm_120/sm_121, got sm_%d)\n", facts.cc);
-    return 77;
-  }
-  return check::run("nvfp4_parity", [&] {
+  return test_gpu::run("nvfp4_parity", [] {
+    const gpu::Facts facts = gpu::read(0);
+    if (!gpu::supported(linear::Format::nvfp4, facts))
+      throw check::Skip{"requires Blackwell sm_120/sm_121, got sm_" + std::to_string(facts.cc)};
     const fs::path ckpt = check::checkpoint();
     {
       const Safetensors ckpt_st(ckpt);

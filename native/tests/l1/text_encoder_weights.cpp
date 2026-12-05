@@ -1,6 +1,3 @@
-// The text encoder's real pieces: load fills the pinned region, and after Ring::acquire every tensor of every piece
-// sits in the slot at the view's address with the checkpoint's bytes; the 53 pieces stream at the rate of plain pinned
-// copies of the same sizes.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -9,7 +6,7 @@
 #include <initializer_list>
 #include <string>
 
-#include "check.h"
+#include "test_gpu_utils.h"
 #include "core/check.h"
 #include "models/qwen3vl/qwen3vl.h"
 
@@ -19,7 +16,6 @@ using namespace h3;
 using namespace h3::text_encoder;
 using check::require;
 
-// One piece's slot as the card holds it, copied back to the host.
 struct Fetched {
   const std::byte* device;
   std::byte* host;
@@ -30,7 +26,6 @@ struct Compare {
   const Safetensors& checkpoint;
   Fetched piece;
 
-  // Tensors that must sit back to back from `at`, in this order.
   void parts(const void* at, std::initializer_list<std::string> names) const {
     const std::byte* p = static_cast<const std::byte*>(at);
     for (const std::string& name : names) {
@@ -106,7 +101,7 @@ std::filesystem::path find_checkpoint() {
 }  // namespace
 
 int main() {
-  return check::run("text_encoder_weights", [] {
+  return test_gpu::run("text_encoder_weights", [] {
     const std::filesystem::path file = find_checkpoint();
     if (!std::filesystem::exists(file)) throw check::Skip{"no text encoder at " + file.string()};
     const Safetensors checkpoint(file);
@@ -118,7 +113,7 @@ int main() {
       for (const Copy& c : copies) total += c.bytes;
     const std::size_t rss = resident_bytes();
     std::printf("load: %.2f s, pinned %.2f GB for %.2f GB of pieces, resident %.2f GB (%zu B), slot %.1f MB, %zu pieces\n",
-                seconds_since(start), host.region->size() / 1e9, total / 1e9, rss / 1e9, rss,
+                seconds_since(start), (host.region ? host.region->size() : 0) / 1e9, total / 1e9, rss / 1e9, rss,
                 host.pieces.slot_bytes / 1e6, host.pieces.copies.size());
     require(int(host.pieces.copies.size()) == vision_pieces + layers, "53 pieces");
 
@@ -132,12 +127,12 @@ int main() {
     std::byte* back[slots];
     for (std::byte*& b : back) CUDA_CHECK(cudaMallocHost(&b, host.pieces.slot_bytes));
 
-    // Bytes: the compute stream only copies the acquired slots back.
     {
       Ring ring(host.pieces, slots, device, stream);
       const auto fetch = [&](int piece, std::byte* to) {
         const std::byte* slot = ring.acquire(piece);
-        const std::size_t bytes = host.pieces.copies[piece][0].bytes;
+        std::size_t bytes = 0;
+        for (const Copy& c : host.pieces.copies[piece]) bytes = std::max(bytes, c.offset + c.bytes);
         CUDA_CHECK(cudaMemcpyAsync(to, slot, bytes, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         return Fetched{slot, to, bytes};
@@ -154,12 +149,12 @@ int main() {
     }
     std::printf("bytes: all %d pieces equal the checkpoint\n", vision_pieces + layers);
 
-    // Rate: the ring against plain copies of the same pieces into one slot, interleaved, three rounds each.
     const auto plain = [&] {
       CUDA_CHECK(cudaStreamSynchronize(stream));
       const auto t = std::chrono::steady_clock::now();
       for (const auto& copies : host.pieces.copies)
-        CUDA_CHECK(cudaMemcpyAsync(device, copies[0].host, copies[0].bytes, cudaMemcpyHostToDevice, stream));
+        for (const Copy& c : copies)
+          CUDA_CHECK(cudaMemcpyAsync(device + c.offset, c.host, c.bytes, cudaMemcpyHostToDevice, stream));
       CUDA_CHECK(cudaStreamSynchronize(stream));
       return seconds_since(t);
     };
@@ -187,7 +182,7 @@ int main() {
     const double plain_rate = total / plain_s[1] / 1e9, ring_rate = total / ring_s[1] / 1e9;
     std::printf("rate: ring %.2f GB/s (%.3f s; rounds %.3f %.3f %.3f s), plain pinned copies %.2f GB/s\n", ring_rate, ring_s[1],
                 ring_s[0], ring_s[1], ring_s[2], plain_rate);
-    require(ring_rate >= 0.9 * plain_rate, "the ring streams below 90 % of plain pinned copies");
+    if (host.is_pinned()) require(ring_rate >= 0.9 * plain_rate, "the ring streams below 90 % of plain pinned copies");
 
     for (std::byte* b : back) CUDA_CHECK(cudaFreeHost(b));
     CUDA_CHECK(cudaFree(device));
