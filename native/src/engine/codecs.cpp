@@ -184,6 +184,7 @@ struct Codecs::Impl {
   }
 
   std::unique_ptr<vae::Decoder> init_video_dec(std::unique_ptr<vae::Decoder> dec, bool is_int4) const {
+    dec->set_tileshare(paths.is_vae_decode_tileshare);
     dec->set_vram_budget(vram_budget);
     log("video_vae", std::format("loaded ViT3DDecoder file={} prec={}",
                                  paths.video_vae_decode.filename().string(), is_int4 ? "w4a4" : "int8"));
@@ -293,7 +294,7 @@ struct Codecs::Impl {
   audio_vae::HostModel& ensure_audio() {
     return ensure_slot(audio, [&] {
       check_codec_file(paths.audio_vae, "audio VAE");
-      return std::make_unique<audio_vae::HostModel>(paths.audio_vae, audio_vae::Math::fp32);
+      return std::make_unique<audio_vae::HostModel>(paths.audio_vae, audio_vae::Math::tf32);
     });
   }
 
@@ -301,7 +302,7 @@ struct Codecs::Impl {
     consume_prefetch();
     return ensure_slot(audio_dec, [&] {
       check_codec_file(paths.audio_vae, "audio VAE");
-      return std::make_unique<audio_vae::DecoderHostModel>(paths.audio_vae, audio_vae::Math::fp32);
+      return std::make_unique<audio_vae::DecoderHostModel>(paths.audio_vae, audio_vae::Math::tf32);
     });
   }
 
@@ -742,7 +743,7 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
           else if (st == Stage::image_dec)
             res.image_dec = vae::ImageDecoder::load_host(paths.image_vae, threads, cancel.get());
           else if (st == Stage::audio_dec)
-            res.audio_dec = audio_vae::DecoderHostModel::load_host(paths.audio_vae, audio_vae::Math::fp32, threads, cancel.get());
+            res.audio_dec = audio_vae::DecoderHostModel::load_host(paths.audio_vae, audio_vae::Math::tf32, threads, cancel.get());
         }
         return res;
       });
@@ -762,7 +763,7 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
                          : vae::Decoder::scratch_bytes(
                                t, h, w,
                                impl_->paths.is_vae_decode_int4 ? vae::DecodePrecision::int4 : vae::DecodePrecision::int8,
-                               impl_->vram_budget);
+                               impl_->vram_budget, impl_->paths.is_vae_decode_tileshare);
   if (audio_mode == AudioMode::generate && audio_t > 0)
     need = std::max(need, audio_vae::decode_scratch_bytes(audio_t));
   return need;
