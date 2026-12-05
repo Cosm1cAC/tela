@@ -375,11 +375,11 @@ tela quantize --format nvfp4 \
 | `--spark <on\|off>` | `on` (default preset), `off` (explicit ckpt) | Tuning: `--spark-topk` (`0.2`), `--spark-warmup` (`0.2`), `--spark-min-rows` (`12288`), `--spark-tau` (`1.0`) |
 | `--step-cache <mode>` | `off` | `off\|reuse\|tea\|taylor\|reuse+tea\|reuse+taylor`; `--step-cache-thresh` (`0.22`), `--step-cache-alpha` (`-0.15`); `--reuse`, `--reuse-blocks`, `--reuse-anchor`, `--reuse-schedule <adaptive\|flat>` |
 | `--ref-tokens <spec>`, `--ref-mask <path\|off>`, `--ref-vlm-drop <on\|off>` | `full`, off, `on` | `full`, `codec[:drop\|threshold]`, `pcrg[:drop[:sigma]]`; optional keep-mask and VLM drop toggle |
-| `--ref-cache <mode>` | `off` (`$TELA_REF_CACHE`) | [DnA](https://arxiv.org/abs/2612.06310) source-KV cache: `off\|auto\|dna\|dna:<steps>` (`auto` activates at `>= 35%` ref tokens; `dna` refreshes `{0}` for `<= 8` steps, `{0, steps/2}` for `> 8` steps) |
+| `--ref-cache <mode>` | `off` | [DnA](https://arxiv.org/abs/2612.06310) source-KV cache: `off\|auto\|dna\|dna:<steps>` (`auto` activates at `>= 35%` ref tokens; `dna` refreshes `{0}` for `<= 8` steps, `{0, steps/2}` for `> 8` steps) |
 | `--vram-budget <tier>`, `--qkv-chunk <mode>` | `auto`, `auto` | Budget: `auto\|6gb\|8gb\|12gb\|16gb\|24gb\|<N>mb\|<N>gb`; QKV: `auto\|off\|<mult-of-64>` |
 | `--window-frames`, `--window-overlap`, `--window-blend`, `--window-rope` | `0`, `0`, `auto`, `local` | Blend: `auto\|pin\|average`; RoPE: `local\|global` |
 | `--encode-cache`, `--preload-codecs`, `--preview`, `--device` | `on`, `off` (`on` serve), `auto`, `0` | `--preview auto\|on\|off`; `--device` CUDA GPU index |
 | `--text-encoder`, `--video-vae`, `--video-vae-decode`, `--audio-vae`, `--tokenizer` | standard names | Explicit file overrides; `--megapixels`, `--guide-megapixels`, `--sheet-megapixels` |
 
 **Environment variables** (CLI flags override env):
-`TELA_MODELS` (`~/.tela/models` -> `~/ComfyUI/models`), `TELA_CACHE` (`~/.cache/h3`), `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME`, `TELA_OVERWRITE`, `TELA_CRF` (`16`), `TELA_VRAM_BUDGET` (`auto`), `TELA_PRELOAD_CODECS` (`off`), `TELA_REF_CACHE` (`off`), `TELA_PREVIEW_PROTO` (`auto|kitty|ansi`), `NO_COLOR`.
+`TELA_MODELS` (`~/.tela/models` -> `~/ComfyUI/models`), `TELA_CACHE` (`~/.cache/h3`), `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME`, `TELA_OVERWRITE`, `TELA_CRF` (`16`), `TELA_VRAM_BUDGET` (`auto`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto|kitty|ansi`), `NO_COLOR`.

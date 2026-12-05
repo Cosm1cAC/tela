@@ -41,7 +41,6 @@ struct Settings {
   CudaGraph cuda_graph = CudaGraph::off;
   RefCache ref_cache = RefCache::off;
   std::uint64_t ref_cache_mask = 0;
-  bool has_explicit_ref_cache = false;
   bool operator==(const Settings&) const = default;
 };
 

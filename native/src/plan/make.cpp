@@ -83,7 +83,6 @@ bool parse_on_off(std::string_view key, std::string_view value) {
 
 void parse_ref_cache(Settings& settings, std::string_view key, std::string_view value) {
   const std::string low = parse::ascii_lower(value);
-  settings.has_explicit_ref_cache = true;
   if (low == "off" || low == "false") {
     settings.ref_cache = RefCache::off;
     settings.ref_cache_mask = 0;

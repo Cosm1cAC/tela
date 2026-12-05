@@ -619,10 +619,10 @@ int main() {
         const fs::path fake_home = scratch / "fake_home";
         fs::create_directories(fake_home);
         EnvGuard g_home("HOME"), g_up("USERPROFILE"), g_tm("TELA_MODELS"), g_tc("TELA_CACHE"),
-                 g_tv("TELA_VRAM_BUDGET"), g_tp("TELA_PRELOAD_CODECS"), g_trc("TELA_REF_CACHE");
+                 g_tv("TELA_VRAM_BUDGET"), g_tp("TELA_PRELOAD_CODECS");
         h3::os::set_env("HOME", fake_home.string().c_str());
         h3::os::set_env("USERPROFILE", fake_home.string().c_str());
-        for (const char* k : {"TELA_MODELS", "TELA_CACHE", "TELA_VRAM_BUDGET", "TELA_PRELOAD_CODECS", "TELA_REF_CACHE"})
+        for (const char* k : {"TELA_MODELS", "TELA_CACHE", "TELA_VRAM_BUDGET", "TELA_PRELOAD_CODECS"})
           h3::os::unset_env(k);
 
         require(h3::parse::resolve_models_dir().empty(), "empty models dir when none exist");
@@ -680,27 +680,9 @@ int main() {
                                    "ref-cache=dna:-1", "ref-cache=dna:64", "ref-cache=off:0"})
           expect_rejected(bad_rc, "ref-cache");
 
-        h3::os::set_env("TELA_REF_CACHE", "dna:0,3");
-        engine::Options rc_env = parse({});
-        engine::apply_env_defaults(rc_env);
-        require(rc_env.attention.ref_cache == plan::RefCache::steps &&
-                    rc_env.attention.ref_cache_mask == ((1ULL << 0) | (1ULL << 3)),
-                "TELA_REF_CACHE propagates when --ref-cache is omitted");
-
-        engine::Options rc_cli_wins = parse({"ref-cache=off"});
-        engine::apply_env_defaults(rc_cli_wins);
-        require(rc_cli_wins.attention.ref_cache == plan::RefCache::off,
-                "explicit --ref-cache off overrides TELA_REF_CACHE");
-
-        h3::os::set_env("TELA_REF_CACHE", "auto");
-        engine::Options rc_env_auto = parse({});
-        engine::apply_env_defaults(rc_env_auto);
-        require(rc_env_auto.attention.ref_cache == plan::RefCache::auto_, "TELA_REF_CACHE=auto propagates");
-
         const CliResult hlp_rc = run_h3(h3_bin, {"--help"});
-        require(hlp_rc.output.find("--ref-cache off|auto|dna|dna:<steps>") != std::string::npos &&
-                    hlp_rc.output.find("TELA_REF_CACHE") != std::string::npos,
-                "--help lists --ref-cache and TELA_REF_CACHE");
+        require(hlp_rc.output.find("--ref-cache off|auto|dna|dna:<steps>") != std::string::npos,
+                "--help lists --ref-cache");
         expect_cli(h3_bin,
                    {"render", "--ref", sheet_bmp.string(), "--ref", vid_a.string(), "--prompt", "hi",
                     "--ref-cache", "bogus", "-o", (scratch / "out.mp4").string()},
