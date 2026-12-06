@@ -188,7 +188,8 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
     if (linear.key.starts_with(dm_prefix)) by_key.emplace(linear.key.substr(dm_prefix.size()), &linear);
     by_key.emplace(kohya_key(linear.key), &linear);
   }
-  Stack stack{.files = {files.begin(), files.end()}};
+  Stack stack;
+  stack.files.assign(files.begin(), files.end());
   stack.maps.reserve(files.size());
   for (std::size_t file_idx = 0; file_idx < files.size(); ++file_idx) {
     const File& file = files[file_idx];

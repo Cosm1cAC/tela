@@ -225,6 +225,7 @@ int main() {
     const std::vector<Set> all = sets();
     const std::vector<lora::Linear> model_linears = model::linears();
     std::vector<lora::Stack> stacks;
+    stacks.reserve(all.size());
     for (const Set& set : all) stacks.push_back(lora::open(set.files, model_linears, model::lora_policy()));
     check_alpha(Safetensors(pika), stream);
 
