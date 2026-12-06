@@ -22,6 +22,12 @@ All canonical inputs (ref images, guide/canvas videos, and locked `.txt` prompts
 | **Prompt · Scene 2 (`3 · Night Car`, seed `1490`)** | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/02_dama_night_car_ref2va.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/02_dama_night_car_ref2va.txt` | `~/h3-engine-data/showcase/canonical/prompts/02_dama_night_car_ref2va.txt` |
 | **Prompt · Scene 3 (La Dama Milan Café, seed `1494`)** | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/03_dama_milan_cafe_i2v.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/03_dama_milan_cafe_i2v.txt` | `~/h3-engine-data/showcase/canonical/prompts/03_dama_milan_cafe_i2v.txt` |
 | **Prompt · Scene 4 (Cara Bed Whisper, seed `42`)** | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/04_cara_bed_whisper_ugc.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/04_cara_bed_whisper_ugc.txt` | `~/h3-engine-data/showcase/canonical/prompts/04_cara_bed_whisper_ugc.txt` |
+| **Prompt · H3-Image 1 (`ig_01_diner_cara`, seed `101`)** | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/05_ig_01_diner_cara_h3image.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/05_ig_01_diner_cara_h3image.txt` | `~/h3-engine-data/showcase/canonical/prompts/05_ig_01_diner_cara_h3image.txt` |
+| **Prompt · H3-Image 2 (`ig_02_matcha_cafe_cara`, seed `202`)** | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/06_ig_02_matcha_cafe_cara_h3image.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/06_ig_02_matcha_cafe_cara_h3image.txt` | `~/h3-engine-data/showcase/canonical/prompts/06_ig_02_matcha_cafe_cara_h3image.txt` |
+| **Prompt · H3-Image 3 (`ig_03_golden_hallway_cara`, seed `303`)** | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/07_ig_03_golden_hallway_cara_h3image.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/07_ig_03_golden_hallway_cara_h3image.txt` | `~/h3-engine-data/showcase/canonical/prompts/07_ig_03_golden_hallway_cara_h3image.txt` |
+| **Prompt · H3-Image 4 (`ig_04_boutique_flash_cara`, seed `404`)** | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/08_ig_04_boutique_flash_cara_h3image.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/08_ig_04_boutique_flash_cara_h3image.txt` | `~/h3-engine-data/showcase/canonical/prompts/08_ig_04_boutique_flash_cara_h3image.txt` |
+| **Prompt · H3-Image 5 (`ig_03_golden_hallway_t2i`, seed `303`)** | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/09_ig_03_golden_hallway_t2i_h3image.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/09_ig_03_golden_hallway_t2i_h3image.txt` | `~/h3-engine-data/showcase/canonical/prompts/09_ig_03_golden_hallway_t2i_h3image.txt` |
+| **Prompt · H3-Image 6 (`dama_milan_cafe`, seed `1491`)** | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/10_dama_milan_cafe_h3image.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/10_dama_milan_cafe_h3image.txt` | `~/h3-engine-data/showcase/canonical/prompts/10_dama_milan_cafe_h3image.txt` |
 
 ## Task → Locked Scene Routing (Mandatory)
 
@@ -31,6 +37,8 @@ All canonical inputs (ref images, guide/canvas videos, and locked `.txt` prompts
 | **Ref2VA (Night Low-Light Motion)** | Scene 2 · `3 · Night Car` (`dama_sheet_final.png` + `drive-car-night-3s.mp4`) | `1490` |
 | **I2V + Audio / Long Video (`--window-blend`)** | Scene 3 · La Dama Milan Café (`dama_4mp_milan_cafe.png` + `la_dama_1mp`) | `1494` |
 | **Photorealistic UGC Speech / Quant Parity** | Scene 4 · Cara Bed Whisper *"You know... I do not exist."* (`cara-face.png`) | `42` |
+| **H3-Image Ref2I (`16.82 MP` · `3552×4736`)** | `ig_01_diner_cara`, `ig_02_matcha_cafe_cara`, `ig_03_golden_hallway_cara`, `ig_04_boutique_flash_cara` (`cara-face.png:640x768`) or `dama_milan_cafe` (`dama_sheet_final.png:640x768`) | `101` / `202` / `303` / `404` / `1491` |
+| **H3-Image Pure T2I (`16.82 MP` · `3552×4736`)** | `ig_03_golden_hallway_t2i` (no `--ref`) | `303` |
 | **Viggle Remake** | La Dama Brooklyn Bridge (`dama_bridge_source_90f.mp4`) or official Viggle clips | `1489` |
 | **Inpainting & `--facefix`** | La Dama Ermine→Kitten (`dama_cafe_1mp_base.mp4`) or `small_face_2` / `face_small` | `42` |
 
@@ -155,4 +163,89 @@ detailed_description:
 overall_soundscape: Quiet apartment room tone, soft rustle of bedsheets, natural breath before speaking, close phone-mic voice proximity.
 
 non_diegetic_music: N/A
+```
+
+---
+
+## H3-Image Canonical Scenes (`README Section 4`, `3552×4736` · 16.82 MP)
+
+Every `MiniMax-H3-Image` health check, regression check, quantization parity eval, and showcase render **must use these exact verbatim README Section 4 prompts, refs, resolutions, and seeds** — never invent ad-hoc still prompts or lower-resolution substitutes.
+
+- **Shared Flags (`16.82 MP` · 6-step PDD):** `--checkpoint minimax-h3-image-int4.safetensors --quant dit=w4a8 --lora none --image-vae auto --spark on --size 3552x4736 --frames 1 --audio none` *(auto-selects 6-step PDD schedule `1.0,0.9675236940383911,0.8875485062599182,0.75,0.5327739119529724,0.23200887441635132,0.0`, `euler`, `cfg=1.0`, and `ostris_h3_image_vae_fp16.safetensors`)*
+- **Published README W4A8 Reference PNGs:** `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/stills/<scene>_h3image_w4a8_16mp.png`
+
+### H3-Image 1: `ig_01_diner_cara` — Retro Diner (Cara Ref)
+
+- **Ref:** `--ref cara-face.png:640x768`
+- **Size / Frames / Seed:** `--size 3552x4736 --frames 1 --seed 101`
+- **Prompt File:** `canonical/prompts/05_ig_01_diner_cara_h3image.txt`
+- **Published README Still:** `stills/ig_01_diner_cara_h3image_w4a8_16mp.png`
+
+```text
+Candid vertical 24mm f/1.8 smartphone photograph taken across a white laminate booth table inside a brightly lit California retro burger diner at night. Overhead rectangular recessed fluorescent ceiling fixtures and warm spot lights illuminate the white walls, red glazed ceramic wall tiles, red-and-white striped vinyl booth backrests, and a planter box filled with dark green faux ivy and red roses behind the booth. Seated centered in the red vinyl booth is the woman from <Picture 1>, wearing minimal small gold hoop earrings, a delicate fine gold pendant necklace, and a ribbed heather-grey fitted tank top. She leans slightly forward with her head tilted candidly, holding a half-unwrapped cheeseburger in white printed paper with one hand while her other hand rests casually on her shoulder, looking straight into the phone lens. On the white table in front of her sit a bright red plastic diner tray holding a wrapped burger and napkins, a paper boat of golden French fries topped with melted cheddar and caramelized onions, and two tall white-and-red palm-tree-patterned paper soda cups with clear lids and straws. Authentic smartphone optical depth of field with crisp background clarity, soft fill lighting, casual Instagram story color grading.
+```
+
+### H3-Image 2: `ig_02_matcha_cafe_cara` — Matcha Café (Cara Ref)
+
+- **Ref:** `--ref cara-face.png:640x768`
+- **Size / Frames / Seed:** `--size 3552x4736 --frames 1 --seed 202`
+- **Prompt File:** `canonical/prompts/06_ig_02_matcha_cafe_cara_h3image.txt`
+- **Published README Still:** `stills/ig_02_matcha_cafe_cara_h3image_w4a8_16mp.png`
+
+```text
+Candid full-body vertical 24mm f/1.8 smartphone photograph shot from slightly above eye level inside a minimalist contemporary Los Angeles specialty coffee and matcha bar during bright overcast daylight. Behind the subject stretches a sculpted organic cream plaster counter wrapping around a gleaming brushed stainless-steel espresso bar lined with neatly stacked black-and-white striped paper cups, commercial matte-black espresso grinders, pour-over kettles, glass carafes, and large reflective brushed-metal wall panels softly mirroring the warm daylight from tall front windows. Standing relaxed against the curved cream counter on polished raw concrete floors is the woman from <Picture 1>, wearing tiny gold earrings, a breezy espresso-brown silk-cotton camisole top with delicate eyelet lace trim, crisp white cotton shorts, and flat white-and-brown embroidered slide sandals. In her right hand she holds a clear iced matcha latte cup with a black straw; in her left hand she carries a structured burgundy leather top-handle tote bag. Natural diffused architectural daylight from the glass storefront to the right illuminates the scene evenly with subtle soft shadows across the concrete floor, crisp smartphone clarity from foreground concrete to the stainless steel wall, candid Instagram lifestyle composition.
+```
+
+### H3-Image 3: `ig_03_golden_hallway_cara` — Golden Hallway (Cara Ref)
+
+- **Ref:** `--ref cara-face.png:640x768`
+- **Size / Frames / Seed:** `--size 3552x4736 --frames 1 --seed 303`
+- **Prompt File:** `canonical/prompts/07_ig_03_golden_hallway_cara_h3image.txt`
+- **Published README Still:** `stills/ig_03_golden_hallway_cara_h3image_w4a8_16mp.png`
+
+```text
+Candid close-up vertical 24mm f/1.8 smartphone flash photograph taken inside a glamorous dimly lit Bel Air evening event tent hallway draped floor-to-ceiling in sheer ivory fabric curtains glowing rich warm amber from floor-mounted tungsten uplights and glass pillar candles lining the carpeted corridor. A pale blush floral wall arrangement of hydrangeas and lilies sits beside the white entrance column on the left. Standing close to the camera in three-quarter profile with her face turned directly toward the lens is the woman from <Picture 1>, wearing small gold hoop earrings, deep crimson manicured nails, and a fitted long-sleeve black sequined sheer lace evening dress with subtle sparkle catching the camera flash. She raises one hand gracefully flat just beneath her chin in a playful pose. Direct on-camera point-and-shoot flash illuminates her and the glittering black lace sharply while throwing a crisp close shadow on the ivory wall to the left, contrasting dramatically against the glowing golden-orange backlit drapery receding into soft perspective behind her. Smartphone flash roll-off, rich warm-vs-flash color contrast, candid Instagram night-out story aesthetic.
+```
+
+### H3-Image 4: `ig_04_boutique_flash_cara` — Boutique Flash (Cara Ref)
+
+- **Ref:** `--ref cara-face.png:640x768`
+- **Size / Frames / Seed:** `--size 3552x4736 --frames 1 --seed 404`
+- **Prompt File:** `canonical/prompts/08_ig_04_boutique_flash_cara_h3image.txt`
+- **Published README Still:** `stills/ig_04_boutique_flash_cara_h3image_w4a8_16mp.png`
+
+```text
+Candid medium-shot vertical 24mm f/1.8 direct-flash smartphone photograph inside a modern minimalist luxury fashion boutique fitting area. Behind the subject is a sleek brushed-steel wall-mounted clothing rack with warm-white recessed linear LED strip lights underneath the upper shelf, holding neatly spaced neutral beige cashmere sweaters, cream linen shirts, and washed denim jeans on wooden hangers against matte white plaster walls. Leaning casually with her head tilted and one hand tucked into her pocket is the woman from <Picture 1>, wearing tiny gold hoop earrings and an unzipped matte-black cropped puffer jacket with a high structured collar over a fitted black ribbed knit top and faded charcoal-grey washed denim shorts with silver hardware. Direct on-camera smartphone flash illuminates her and the brushed metal rack evenly, creating crisp flash shadows behind her silhouette on the white wall and neutral garments. Smartphone wide-angle perspective, candid LA shopping Instagram story color grading.
+```
+
+### H3-Image 5: `ig_03_golden_hallway_t2i` — Golden Hallway (Pure T2I, No Ref)
+
+- **Ref:** None (Pure T2I)
+- **Size / Frames / Seed:** `--size 3552x4736 --frames 1 --seed 303`
+- **Prompt File:** `canonical/prompts/09_ig_03_golden_hallway_t2i_h3image.txt`
+- **Published README Still:** `stills/ig_03_golden_hallway_t2i_h3image_w4a8_16mp.png`
+
+```text
+Candid close-up vertical 24mm f/1.8 smartphone flash photograph taken inside a glamorous dimly lit Bel Air evening event tent hallway draped floor-to-ceiling in sheer ivory fabric curtains glowing rich warm amber from floor-mounted tungsten uplights and glass pillar candles lining the carpeted corridor. A pale blush floral wall arrangement of hydrangeas and lilies sits beside the white entrance column on the left. Standing close to the camera in three-quarter profile with her face turned directly toward the lens is a striking young woman in her early twenties with smooth warm-toned skin, long dark brunette waves cascading over her shoulders, small gold hoop earrings, deep crimson manicured nails, wearing a fitted long-sleeve black sequined sheer lace evening dress with subtle sparkle catching the camera flash. She raises one hand gracefully flat just beneath her chin in an effortless playful pose, lips slightly glossy and parted, eyes sharp and luminous. Direct on-camera point-and-shoot flash illuminates her face, skin texture, stray hair strands, and glittering black lace sharply while throwing a crisp close shadow on the ivory wall to the left, contrasting dramatically against the glowing golden-orange backlit drapery receding into soft perspective behind her. Authentic 35mm-like smartphone flash roll-off, rich warm-vs-flash color contrast, realistic fine grain, unedited candid Instagram night-out story aesthetic.
+```
+
+### H3-Image 6: `dama_milan_cafe` — La Dama Milan Café Still (`16.82 MP` / `4 MP` I2V Seed Frame)
+
+- **Ref:** `--ref dama_sheet_final.png:640x768`
+- **Size / Frames / Seed:** `--size 3552x4736 --frames 1 --seed 1491` *(or `1728×2368` for `Ref2VA --frames 1` 4 MP)*
+- **Prompt File:** `canonical/prompts/10_dama_milan_cafe_h3image.txt`
+- **Published README Still:** `stills/dama_milan_cafe_h3image_w4a8_16mp.png`
+
+```text
+subject_definitions:
+<Subject 1>: The young Renaissance Italian noblewoman from <Picture 1>, keeping her exact face, pale porcelain skin, hazel-brown eyes, calm expression, sleek dark chestnut hair parted sharply in the center and tucked behind her ears, thin black horizontal headband across her forehead, long strand of glossy black beads around her neck, deep crimson velvet square-necked bodice with dark brown trim, and fitted slate-blue silk and crimson-gold brocade Renaissance sleeves.
+
+summary:
+[reference generation] Candid 24mm f/1.8 smartphone photograph of <Subject 1> seated at a sunlit Milanese Carrara marble sidewalk café table during golden hour with a small white ermine beside her.
+
+retention_analysis:
+<Subject 1> (throughout [Shot 1]): face, identity, dark center-parted hair, thin black forehead headband, black beaded necklace, crimson velvet bodice, and slate-blue Renaissance sleeves fully_preserved from <Picture 1>.
+
+detailed_description:
+[Shot 1] Candid vertical 24mm f/1.8 smartphone photograph of <Subject 1> seated at a small round weathered Carrara marble sidewalk café table in Milan during warm late-afternoon golden hour. She wears her exact crimson velvet square-necked bodice with slate-blue silk and brocade Renaissance sleeves, long black beaded necklace, and thin black horizontal forehead headband from <Picture 1>. She holds a small white porcelain Italian espresso cup with rich crema delicately in one hand while a calm, alert small white ermine with sleek white fur and a black-tipped tail sits perched gracefully beside her on the marble tabletop next to a porcelain saucer. Behind her rises a sunlit historic Milanese travertine stone arcade with warm golden reflections, wrought-iron bistro chairs, and softly blurred passersby across the cobblestone piazza. Warm directional golden-hour sunlight illuminates her cheek, velvet fabric pile, and the ermine's fine fur. Natural handheld smartphone optical depth of field, authentic natural skin pores and subtle eye catchlights, true-to-life candid color grading, zero studio polish, zero CGI look.
 ```
