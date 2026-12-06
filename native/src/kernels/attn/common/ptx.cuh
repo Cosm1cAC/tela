@@ -278,34 +278,26 @@ __device__ __forceinline__ void pack_p_chunk(const float (&s)[8][4], int kk, flo
   pa[3] = Pack2(p12, p13);
 }
 
-template <auto Pred>
-inline bool device_has_cap() {
-  static std::atomic<std::uint64_t> checked{0}, has_mask{0};
+inline int device_cc() {
+  static std::atomic<int> cache[64]{};
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
-  auto query = [&]() {
-    int major = 0, minor = 0;
-    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-    CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-    return Pred(major * 10 + minor);
-  };
   if (dev >= 0 && dev < 64) {
-    const std::uint64_t bit = 1ull << dev;
-    if ((checked.load(std::memory_order_acquire) & bit) == 0) {
-      if (query()) has_mask.fetch_or(bit, std::memory_order_relaxed);
-      checked.fetch_or(bit, std::memory_order_release);
-    }
-    return (has_mask.load(std::memory_order_acquire) & bit) != 0;
+    if (int cached = cache[dev].load(std::memory_order_acquire)) return cached;
   }
-  return query();
+  int major = 0, minor = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  const int cc = major * 10 + minor;
+  if (dev >= 0 && dev < 64) cache[dev].store(cc, std::memory_order_release);
+  return cc;
 }
 
-inline bool device_has_fp8() {
-  return device_has_cap<[](int cc) { return cc >= 89; }>();
-}
+inline bool device_has_fp8() { return device_cc() >= 89; }
 
 inline bool device_has_fp4() {
-  return device_has_cap<[](int cc) { return cc == 120 || cc == 121; }>();
+  const int cc = device_cc();
+  return cc == 120 || cc == 121;
 }
 
 using h3::kernels::configure_smem;
