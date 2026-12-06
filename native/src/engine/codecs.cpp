@@ -395,7 +395,7 @@ void set_encode_overlap(bool active) {
 }
 
 Codecs::Codecs(const CodecPaths& paths) {
-  check_file(paths.text_encoder, "text encoder");
+  if (!paths.text_encoder.empty()) check_file(paths.text_encoder, "text encoder");
   if (!paths.image_vae.empty()) check_file(paths.image_vae, "image VAE");
   impl_ = std::make_unique<Impl>(paths);
   g_active_vram_budget.store(impl_->vram_budget, std::memory_order_release);
@@ -681,6 +681,24 @@ Guide Codecs::encode_guide(const h3_inputs& in, const Geometry& g, Arena& arena,
   return Guide{std::move(latent), vae::Encoder::latent_frames(g.guide_frames), g.guide_height / 16, g.guide_width / 16, {}, {}};
 }
 
+std::size_t Codecs::canvas_encode_scratch_bytes(int frames, int height, int width) const {
+  return impl_->ensure_video_enc().scratch_bytes(frames, height, width);
+}
+
+std::vector<float> Codecs::encode_canvas(const std::uint8_t* rgb, int frames, int height, int width, Arena& arena,
+                                         cudaStream_t stream) {
+  if (!rgb || frames <= 0 || height <= 0 || width <= 0)
+    throw std::invalid_argument("encode_canvas: invalid canvas dimensions");
+  impl_->release_text_scratch();
+  vae::Encoder& enc = impl_->ensure_video_enc();
+  ensure_arena(arena, enc.scratch_bytes(frames, height, width));
+  std::vector<float> latent =
+      frames == 1 ? enc.encode_sheet(rgb, height, width, arena.at(0), arena.capacity(), stream)
+                  : enc.encode_guide(rgb, frames, height, width, arena.at(0), arena.capacity(), stream);
+  impl_->release_transient_video_enc();
+  return latent;
+}
+
 Sound Codecs::encode_sound(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream) {
   const bool has_pcm = in.audio != nullptr && g.sound_cut > 0;
   if (g.is_remake ? (g.audio_t <= 0 || g.sound_samples <= 0) : !has_pcm) {
@@ -716,6 +734,31 @@ Sound Codecs::encode_sound(const h3_inputs& in, const Geometry& g, Arena& arena,
     full = std::move(sliced);
   }
   return Sound{{}, std::move(full), 0, g.audio_t};
+}
+
+std::pair<std::vector<float>, int> Codecs::encode_audio_ref(const float* pcm, int samples, int channels, int rate,
+                                                            Arena& arena, cudaStream_t stream) {
+  if (!pcm || samples <= 0 || channels < 1 || channels > 2 || rate <= 0)
+    throw std::runtime_error("encode_audio_ref: invalid PCM audio");
+  const audio_vae::Wave wave = audio_vae::resample(pcm, samples, channels, rate);
+  const audio_vae::Crop full = audio_vae::reference_crop(wave.count);
+  if (full.steps < 1) throw std::runtime_error("encode_audio_ref: audio is shorter than one 25 ms latent frame");
+  impl_->release_text_scratch();
+  audio_vae::HostModel& aud = impl_->ensure_audio();
+  constexpr int k_chunk_steps = 400;
+  const int chunk_max = std::min(full.steps, k_chunk_steps);
+  ensure_arena(arena, audio_vae::scratch_bytes(aud, chunk_max));
+  const std::size_t rows = std::size_t(audio_vae::k_channels) * audio_vae::k_streams;
+  std::vector<float> out(rows * std::size_t(full.steps), 0.f);
+  for (int pos = 0; pos < full.steps; pos += k_chunk_steps) {
+    const int n = std::min(k_chunk_steps, full.steps - pos);
+    const audio_vae::Crop crop{full.first_sample + pos * audio_vae::k_step_samples, n};
+    const std::vector<float> piece = audio_vae::encode(aud, wave, crop, arena.at(0), stream);
+    for (std::size_t r = 0; r < rows; ++r)
+      std::copy_n(piece.data() + r * std::size_t(n), std::size_t(n), out.data() + r * std::size_t(full.steps) + pos);
+  }
+  impl_->release_transient_audio();
+  return {std::move(out), full.steps};
 }
 
 std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bool need_sheet, bool need_guide,

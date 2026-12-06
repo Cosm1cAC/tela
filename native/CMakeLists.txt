@@ -190,6 +190,7 @@ add_library(h3_dit STATIC
   src/models/h3/dit_sampler.cpp
   src/models/h3/dit_windowed.cpp
   src/models/h3/dwd_head.cpp
+  src/models/h3/refmod.cpp
   src/models/h3/kernels/dit_embed.cu
   src/models/h3/kernels/dwd_kernels.cu
 )
@@ -406,6 +407,7 @@ if(H3_TESTS)
   h3_add_test(cpu engine_cache tests/cpu/engine_cache.cpp h3_engine)
   h3_add_test(cpu engine_codecopsd tests/cpu/engine_codecopsd.cpp h3_engine)
   h3_add_test(cpu engine_geometry tests/cpu/engine_geometry.cpp h3_engine)
+  h3_add_test(cpu engine_inpaint tests/cpu/engine_inpaint.cpp h3_engine)
   h3_add_test(cpu engine_media tests/cpu/engine_media.cpp h3_engine)
   h3_add_test(cpu engine_modalities_samplers tests/cpu/engine_modalities_samplers.cpp h3_engine)
   h3_add_test(cpu engine_options tests/cpu/engine_options.cpp h3_engine)
@@ -428,6 +430,7 @@ if(H3_TESTS)
   h3_add_test(cpu model_nvfp4_cache tests/cpu/model_nvfp4_cache.cpp h3_dit h3_engine)
   h3_add_test(cpu model_pdd tests/cpu/model_pdd.cpp h3_dit h3_engine h3_qwen3vl)
   h3_add_test(cpu model_pih3_adapter tests/cpu/model_pih3_adapter.cpp h3_dit h3_engine)
+  h3_add_test(cpu model_refmod tests/cpu/model_refmod.cpp h3_dit h3_engine)
   h3_add_test(cpu model_sampler_names tests/cpu/model_sampler_names.cpp h3_dit)
   h3_add_test(cpu model_w4a4_checkpoint tests/cpu/model_w4a4_checkpoint.cpp h3_dit)
   h3_add_test(cpu plan_make tests/cpu/plan_make.cpp h3_plan h3_engine)
