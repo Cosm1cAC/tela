@@ -24,7 +24,7 @@ extern "C" {
 #  endif
 #endif
 
-#define H3_VERSION "0.4.37"
+#define H3_VERSION "0.4.38"
 #define H3_ABI_VERSION 3u
 
 typedef struct h3_engine h3_engine;
