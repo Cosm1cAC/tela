@@ -297,3 +297,5 @@ curl -fsS -X POST http://127.0.0.1:8765/free                  # reclaim VRAM wit
 `*` Omitting both `--checkpoint` and `--preset` loads `presets/default.txt` (`spark=on`, Pika 6-step LoRA, 6-step knots).
 
 **Env vars** (CLI flags override env): `TELA_MODELS` (`~/.tela/models`), `COMFYUI_MODELS` (`~/ComfyUI/models`, `off` disables), `TELA_CACHE` (`~/.cache/h3`), `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME`, `TELA_OVERWRITE`, `TELA_CRF` (`16`), `TELA_VRAM_BUDGET` (`auto`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto|kitty|ansi`), `NO_COLOR`.
+
+**Prompt & Speech Gate (mandatory):** Never ask MiniMax-H3 to speak/talk/sing in a language without exact verbatim lines inside `<d>[Language] ...</d>` with `(S1)` (otherwise H3 generates gibberish audio). Always use the 6-section H3 template (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description` with `[Shot 1]`, `overall_soundscape`, `non_diegetic_music`). For photorealistic human video, avoid golden-hour glow, shallow bokeh, and fake freckles; use flat/cool overcast daylight, deep phone focus, matte exposure, and optional `MMH3-RealismSlider-V1.safetensors:0.5`.

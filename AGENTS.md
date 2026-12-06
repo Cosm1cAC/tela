@@ -106,3 +106,7 @@ Do **not** invent one-off random prompts or subjects (random clockmakers, random
 - **H3-Image Stills:** Use **La Dama Milan Café** (`dama_4mp_milan_cafe.png`) or **Cara** (`cara-face.png` / README Section 2 stills).
 - **Viggle Remake:** Use the official author clips (`pineapple_source_226f.mp4`, `edit_turbines_source_226f.mp4`) or **La Dama · Brooklyn Bridge** (`dama_bridge_source_90f.mp4`).
 - **T2V / FL2VA:** Reuse the canonical prompts in `docs/calibration/video_audio_prompts.txt`, `docs/calibration/image_prompts.txt`, or `README.md` (and match `1.0 MP` resolution whenever showcasing video quality).
+- **Mandatory MiniMax-H3 Prompt Gate (No Gibberish / No Slop):**
+  - **NEVER** prompt H3 to speak/talk/sing in a language without putting exact verbatim dialogue inside `<d>[Language] ... </d>` with `(S1)` — otherwise H3 hallucinates gibberish audio.
+  - **ALWAYS** use the 6-section H3 template (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`).
+  - For photorealistic UGC/human clips, **avoid** golden-hour glow, shallow bokeh, and fake freckles; use flat/slightly-cool overcast daylight, deep front-camera focus, matte phone exposure, and optional `MMH3-RealismSlider-V1:0.5`.
