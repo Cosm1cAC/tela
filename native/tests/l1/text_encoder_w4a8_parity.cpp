@@ -146,7 +146,7 @@ std::vector<te::Clip> calib_clips() {
 }
 
 bool load_ppm_rgb(const fs::path& path, int& w, int& h, std::vector<std::uint8_t>& rgb) {
-  std::FILE* fp = std::fopen(path.c_str(), "rb");
+  std::FILE* fp = std::fopen(path.string().c_str(), "rb");
   if (!fp) return false;
   char magic[3] = {};
   int maxv = 0;
@@ -307,7 +307,7 @@ void run_capture(const fs::path& int8_path, const fs::path& tok_dir, const fs::p
   cap.save_act_scales(scales_path, stream);
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::printf("CAPTURED calib stats: tokens=%llu scales=%s hess=%s elapsed=%.2f s\n",
-              static_cast<unsigned long long>(cap.row_counts[0][0]), scales_path.c_str(), want_hess ? "on" : "off", sec);
+              static_cast<unsigned long long>(cap.row_counts[0][0]), scales_path.string().c_str(), want_hess ? "on" : "off", sec);
 }
 
 struct EvalResult {
@@ -372,11 +372,11 @@ int main() {
   const char* capture_dir = std::getenv("H3_TE_CAPTURE_CALIB");
   const char* ablation_dir = std::getenv("H3_TE_ABLATION_DIR");
   if (!fs::is_regular_file(int8_path)) {
-    std::printf("SKIP: missing INT8 Qwen3-VL checkpoint (%s)\n", int8_path.c_str());
+    std::printf("SKIP: missing INT8 Qwen3-VL checkpoint (%s)\n", int8_path.string().c_str());
     return 77;
   }
   if (!capture_dir && !ablation_dir && !fs::is_regular_file(int4_path)) {
-    std::printf("SKIP: missing W4A8 INT4 Qwen3-VL checkpoint (%s)\n", int4_path.c_str());
+    std::printf("SKIP: missing W4A8 INT4 Qwen3-VL checkpoint (%s)\n", int4_path.string().c_str());
     return 77;
   }
 
