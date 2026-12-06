@@ -79,6 +79,11 @@ struct Stack {
   std::vector<File> files;
   std::vector<Safetensors> maps;
   std::unordered_map<std::string, std::vector<StackEntry>> by_target;
+  Stack() = default;
+  Stack(const Stack&) = delete;
+  Stack& operator=(const Stack&) = delete;
+  Stack(Stack&&) noexcept = default;
+  Stack& operator=(Stack&&) noexcept = default;
 };
 
 Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPolicy policy = {});
