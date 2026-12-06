@@ -98,6 +98,71 @@ int main() {
       check::require(check::error_of([&] { (void)engine::geometry(mixed, s, &kf_first); }).find("cannot be combined") != std::string::npos,
                      "keyframes reject mixing with ref sheet");
       std::printf("fl2va geometry: canvas inference, alignment, and mixing guards ok\n");
+
+      engine::PackSettings rs;
+      rs.is_remake = true;
+      rs.megapixels = 0.38;
+      h3_picture r_pics[2] = {{dummy, 1536, 1024, 0.0}, {dummy, 800, 1200, 0.0}};
+      h3_inputs r_in{};
+      r_in.guide = dummy, r_in.guide_frames = 96, r_in.guide_width = 1920, r_in.guide_height = 1080, r_in.guide_fps = 24.f;
+      r_in.sheets = r_pics, r_in.sheet_count = 2;
+      const engine::Geometry rg = engine::geometry(r_in, rs);
+      check::require(rg.is_remake && rg.frames == 90 && rg.guide_frames == 90 && rg.width == 832 && rg.height == 480 &&
+                         rg.guide_width == 832 && rg.guide_height == 480 && rg.video_t == 27 && rg.audio_t == 150 &&
+                         rg.reference_t == 0 && rg.sound_samples == 121600,
+                     "remake 0.38mp 16:9 canvas (832x480) and 800-aligned silent target audio");
+      check::require(rg.sheets.size() == 2 && rg.sheets[0].width == 704 && rg.sheets[0].height == 480 &&
+                         rg.sheets[0].vision_width == 0 && rg.sheets[1].width == 480 && rg.sheets[1].height == 704,
+                     "remake sheet short-edge scaling with zero vision dims");
+
+      h3_inputs r_736 = r_in;
+      r_736.width = 1280, r_736.height = 736;
+      const engine::Geometry rg736 = engine::geometry(r_736, rs);
+      check::require(rg736.width == 1280 && rg736.height == 736 && rg736.sheets[0].height == 736,
+                     "remake explicit 1280x736 canvas scales sheets to 736 short edge");
+
+      h3_inputs r_port = r_in;
+      r_port.guide_width = 1080, r_port.guide_height = 1920;
+      const engine::Geometry rg_p = engine::geometry(r_port, rs);
+      check::require(rg_p.width == 480 && rg_p.height == 832 && rg_p.guide_width == 480 && rg_p.guide_height == 832,
+                     "remake portrait 9:16 canvas (480x832) defaults to 1:1 guide");
+
+      engine::PackSettings rs_g = rs;
+      rs_g.megapixels = 0.57;
+      const engine::Geometry rg_11 = engine::geometry(r_in, rs_g);
+      check::require(rg_11.width == 1024 && rg_11.height == 576 && rg_11.guide_width == 1024 && rg_11.guide_height == 576,
+                     "remake 0.57mp defaults to 1:1 guide (1024x576)");
+      rs_g.guide_megapixels = 0.28;
+      rs_g.has_explicit_guide_megapixels = true;
+      const engine::Geometry rg_028 = engine::geometry(r_in, rs_g);
+      check::require(rg_028.width == 1024 && rg_028.height == 576 && rg_028.guide_width == 736 && rg_028.guide_height == 416 &&
+                         rg_028.guide_feed_width == 736 && rg_028.guide_feed_height == 416,
+                     "remake explicit guide_megapixels=0.28 scales guide to 736x416");
+      const engine::Geometry rg_028_p = engine::geometry(r_port, rs_g);
+      check::require(rg_028_p.width == 576 && rg_028_p.height == 1024 && rg_028_p.guide_width == 416 && rg_028_p.guide_height == 736,
+                     "remake portrait explicit guide_megapixels=0.28 scales guide to 416x736");
+      rs_g.guide_megapixels = 0.0;
+      check::require(check::error_of([&] { (void)engine::geometry(r_in, rs_g); }).find("guide_megapixels") != std::string::npos,
+                     "remake rejects non-positive explicit guide_megapixels");
+
+      rs.pins = {0, 45};
+      const engine::Geometry rg_pins = engine::geometry(r_in, rs);
+      check::require(rg_pins.pins == std::vector<int>{0, 45}, "valid pins accepted");
+
+      rs.pins = {0};
+      check::require(check::error_of([&] { (void)engine::geometry(r_in, rs); }).find("--pins") != std::string::npos,
+                     "rejects pin count != sheet count");
+      rs.pins = {0, 90};
+      check::require(check::error_of([&] { (void)engine::geometry(r_in, rs); }).find("pin 90") != std::string::npos,
+                     "rejects pin >= frames");
+      rs.pins.clear();
+      h3_inputs r_short = r_in;
+      r_short.frames = 124;
+      check::require(check::error_of([&] { (void)engine::geometry(r_short, rs); }).find("124 needed") != std::string::npos,
+                     "remake rejects guide shorter than requested frames");
+      check::require(check::error_of([&] { (void)engine::geometry(r_in, rs, &kf_first); }).find("--pins") != std::string::npos,
+                     "remake rejects mixing with --first-frame");
+      std::printf("remake geometry: 0.38mp canvas, sheet scaling, silent audio, and pin guards ok\n");
     }
 
     const fs::path rows_file = check::data("S1-01/published/rows.json");
