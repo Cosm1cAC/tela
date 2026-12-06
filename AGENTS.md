@@ -99,12 +99,13 @@ Printed automatically to `stderr` at the end of every `tela render` run:
 
 Do **not** invent one-off random prompts or subjects (random clockmakers, random cyberpunk alleys, random mugs) for A/B benchmarks, visual parity checks, or README showcases when a canonical `tela` README asset fits. Reusing the same canonical subjects makes visual regressions immediately obvious side-by-side.
 
-**Single source of truth for locked prompts, seeds, HF URLs, and local paths:** **[docs/calibration/canonical_scenes.md](docs/calibration/canonical_scenes.md)**.
+**Single source of truth for locked prompts, seeds, HF URLs, and local paths:** **[docs/calibration/canonical_scenes.md](docs/calibration/canonical_scenes.md)**. Every task below MUST pull its exact inputs, prompt, and seed directly from that table:
 
-- **Primary Ref2VA Benchmarks (`2 · crush` & `3 · Night Car`):** Always use **La Dama** (`dama_sheet_dressed_2x.png`) with `guide-crush-3s.mp4` (`seed 1489`, `73 f`) and `drive-car-night-3s.mp4` (`seed 1490`, `73 f`) using the exact verbatim prompts in `docs/calibration/canonical_scenes.md`.
-- **RefMod / Storyboard / Inpainting / FaceFix / Long Talking-Head:** Use **La Dama** (`dama_sheet_dressed_2x.png`, `dama_4mp_milan_cafe.png`, `~/.tela/models/refmods/la_dama_1mp.safetensors`) paired with `dama_cafe_1mp_base.mp4` or `dama_bridge_source_90f.mp4`.
-- **H3-Image Stills:** Use **La Dama Milan Café** (`dama_4mp_milan_cafe.png`) or **Cara** (`cara-face.png` / README Section 2 stills).
-- **Viggle Remake:** Use the official author clips (`pineapple_source_226f.mp4`, `edit_turbines_source_226f.mp4`) or **La Dama · Brooklyn Bridge** (`dama_bridge_source_90f.mp4`).
+- **Primary Ref2VA Benchmarks (`2 · crush` & `3 · Night Car`):** **La Dama** (`dama_sheet_dressed_2x.png`) with `guide-crush-3s.mp4` (`seed 1489`, `73 f`) and `drive-car-night-3s.mp4` (`seed 1490`, `73 f`).
+- **Photorealistic UGC Speech / Quant Parity:** **Cara Bed Whisper — *"You know... I do not exist."*** (`cara-face.png`, `MMH3-RealismSlider-V1.safetensors:1.0`, `seed 42`, optional `7200K` Apple Neutral curve).
+- **RefMod / Storyboard / Inpainting / FaceFix / Long Talking-Head:** **La Dama** (`dama_sheet_dressed_2x.png`, `dama_4mp_milan_cafe.png`, `~/.tela/models/refmods/la_dama_1mp.safetensors`) paired with `dama_cafe_1mp_base.mp4`, `small_face_2_ref2va.mp4`, `face_small_ref2va.mp4`, or `dama_bridge_source_90f.mp4`.
+- **H3-Image Stills:** **La Dama Milan Café** (`dama_4mp_milan_cafe.png`) or **Cara** (`cara-face.png` / README Section 2 stills).
+- **Viggle Remake:** Official author clips (`pineapple_source_226f.mp4`, `edit_turbines_source_226f.mp4`) or **La Dama · Brooklyn Bridge** (`dama_bridge_source_90f.mp4`).
 - **T2V / FL2VA:** Reuse the canonical prompts in `docs/calibration/video_audio_prompts.txt`, `docs/calibration/image_prompts.txt`, or `README.md` (and match `1.0 MP` resolution whenever showcasing video quality).
 - **Mandatory MiniMax-H3 Prompt Gate (No Gibberish / No Slop):**
   - **NEVER** prompt H3 to speak/talk/sing in a language without putting exact verbatim dialogue inside `<d>[Language] ... </d>` with `(S1)` — otherwise H3 hallucinates gibberish audio.

@@ -14,6 +14,20 @@ All inputs are permanently hosted on HuggingFace at [`sfumato-ai/tela-showcase`]
 | **Guide `3 · Night Car`** (`3.0 s · 73 f`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/videos/drive-car-night-3s.mp4` | `/home/lurenss/h3-engine-data/r5-night-car/drive-car-night-3s.mp4` | `/media/zuppif/Cancro/tela-assets/canonical/drive-car-night-3s.mp4` |
 | **La Dama Brooklyn Bridge** (`90 f` Viggle guide) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/viggle/dama_bridge_source_90f.mp4` | — | `/media/zuppif/Cancro/tela-models/...` |
 | **La Dama Café Base** (`1.0 MP · 56 f` Inpaint canvas) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/refmod/dama_cafe_1mp_base.mp4` | — | — |
+| **Cara Portrait** (`cara-face.png`, `1122×1402`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/stills/cara-face.png` | `~/h3-engine-data/showcase/sheets/cara-face.png` | `/media/zuppif/Cancro/tela-assets/canonical/cara-face.png` |
+| **Real-Video `--facefix` Clip 1** (`small-face-2`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/facefix/small_face_2_ref2va.mp4` | — | `/media/zuppif/Cancro/tela-assets/canonical/` |
+| **Real-Video `--facefix` Clip 2** (`face-small`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/facefix/face_small_ref2va.mp4` | — | `/media/zuppif/Cancro/tela-assets/canonical/` |
+
+## Task → Locked Scene Routing (Mandatory)
+
+| Task | Mandatory Canonical Scene | Seed |
+|---|---|---:|
+| **Ref2VA (Close Selfie Lip-Sync)** | Scene 1 · `2 · crush` (`dama_sheet_dressed_2x.png` + `guide-crush-3s.mp4`) | `1489` |
+| **Ref2VA (Night Low-Light Motion)** | Scene 2 · `3 · Night Car` (`dama_sheet_dressed_2x.png` + `drive-car-night-3s.mp4`) | `1490` |
+| **I2V + Audio / Long Video (`--window-blend`)** | Scene 3 · La Dama Milan Café (`dama_4mp_milan_cafe.png` + `la_dama_1mp`) | `1494` |
+| **Photorealistic UGC Speech / Quant Parity** | Scene 4 · Cara Bed Whisper *"You know... I do not exist."* (`cara-face.png`) | `42` |
+| **Viggle Remake** | La Dama Brooklyn Bridge (`dama_bridge_source_90f.mp4`) or official Viggle clips | `1489` |
+| **Inpainting & `--facefix`** | La Dama Ermine→Kitten (`dama_cafe_1mp_base.mp4`) or `small_face_2` / `face_small` | `42` |
 
 ---
 
@@ -108,4 +122,32 @@ Warm natural Milanese sidewalk café ambience: soft clink of a white porcelain e
 
 non_diegetic_music:
 N/A
+```
+
+---
+
+## Scene 4: Cara Bed Whisper — *"You know... I do not exist."* (Photorealistic UGC Speech & Quant Parity)
+
+- **Ref:** `cara-face.png` (`1122×1402`, `--ref-tokens full`)
+- **Size / Frames / Audio / Seed:** `--size 736x1312 --frames 73 --audio generate --seed 42` *(or `--frames 97` / `107 f` for the full 4.5 s whisper)*
+- **LoRAs:** `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch --lora MMH3-RealismSlider-V1.safetensors:1.0:branch` *(or `minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors:1.0` + `MMH3-RealismSlider-V1.safetensors:1.0` for 8-step turbo; or `MMH3-RealismSlider-V1.safetensors:1.0` alone with `--steps 25 --shift 6/3` for 25-step base)*
+- **Optional Slightly-Cool iPhone Neutral Curve (`7200K` Apple Neutral, `-c:a copy`):**
+  `colortemperature=temperature=7200,selectivecolor=reds='0 -0.05 -0.14 0':yellows='0 0 -0.24 0',curves=m='0/0.035 0.15/0.175 0.5/0.52 0.85/0.865 1/0.985',eq=saturation=0.95`
+
+```text
+subject_definitions:
+<Subject 1>: The young woman from <Picture 1>, keeping her exact face, eyes, eyebrows, nose, lips, skin tone, and dark brown hair.
+
+summary:
+[reference generation] Casual handheld vertical front-facing iPhone video of <Subject 1> lying on an unmade bed in a normal apartment bedroom, leaning close to the phone camera to whisper.
+
+retention_analysis:
+<Subject 1> (throughout [Shot 1]): face, identity, natural skin, and hair fully_preserved from <Picture 1>.
+
+detailed_description:
+[Shot 1] Live-action, casual unedited vertical front-facing iPhone selfie video. <Subject 1> (S1), wearing a plain dark grey cotton t-shirt, lies on her stomach propped on her elbows on an unmade white bed in a slightly cluttered ordinary bedroom lit by flat overcast daylight from a window off to the side. The front camera has deep focus so the plain wall, nightstand, and messy sheets remain clearly visible, with slight natural handheld shake and matte, low-contrast phone exposure. She looks straight into the lens with a relaxed, neutral expression, then shifts slightly forward on the bed so her face comes close to the phone. (S1), speaking in a quiet, natural, breathy whisper close to the phone mic says: <d>[English] You know... I do not exist.</d> She stays still for a brief moment looking calmly at the camera.
+
+overall_soundscape: Quiet apartment room tone, soft rustle of bedsheets, natural breath before speaking, close phone-mic voice proximity.
+
+non_diegetic_music: N/A
 ```
