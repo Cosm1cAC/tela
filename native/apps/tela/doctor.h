@@ -41,7 +41,7 @@ struct DoctorFileEntry {
 };
 
 struct DoctorReport {
-  bool cuda_ok = false, ffmpeg_ok = false, ffprobe_ok = false;
+  bool cuda_ok = false, ffmpeg_ok = false, ffprobe_ok = false, codec_gazer = false;
   int device = 0, cc = 0, driver_version = 0, runtime_version = 0;
   std::string gpu_name, support_status = "unknown", ffmpeg_version;
   std::uint64_t vram_free_bytes = 0, vram_total_bytes = 0, ram_total_bytes = 0, ram_avail_bytes = 0;
@@ -116,6 +116,7 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
   namespace fs = std::filesystem;
   DoctorReport r;
   r.device = device;
+  r.codec_gazer = engine::codec_gazer_available();
 
   int count = 0;
   if (cudaGetDeviceCount(&count) == cudaSuccess && count > 0 && device >= 0 && device < count &&
@@ -193,7 +194,8 @@ inline nlohmann::json to_json(const DoctorReport& r) {
                {"vram_total_mb", r.vram_total_bytes >> 20}, {"driver_version", r.driver_version},
                {"runtime_version", r.runtime_version}}},
       {"host", {{"ram_total_mb", r.ram_total_bytes >> 20}, {"ram_avail_mb", r.ram_avail_bytes >> 20}}},
-      {"media", {{"ffmpeg", r.ffmpeg_ok}, {"ffprobe", r.ffprobe_ok}, {"version", r.ffmpeg_version}}},
+      {"media", {{"ffmpeg", r.ffmpeg_ok}, {"ffprobe", r.ffprobe_ok}, {"codec_gazer", r.codec_gazer},
+                 {"version", r.ffmpeg_version}}},
       {"assets", {{"default_preset", r.preset_path.string()}}},
       {"models", {{"dir", r.models_dir.string()}, {"write_dir", r.write_dir.string()},
                   {"roots", roots}, {"checkpoints", ckpts}}},
