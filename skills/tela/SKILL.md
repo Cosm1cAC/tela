@@ -12,7 +12,7 @@ Zero-Python C++20/CUDA engine ([`sfumato-ai/tela`](https://github.com/sfumato-ai
 ## 1. Setup, Multi-Root Models & Auto-Selection
 
 ```bash
-tela --version       # sfumato tela 0.4.34 (abi v2)
+tela --version       # sfumato tela 0.4.35 (abi v2)
 tela doctor --json   # GPU, compute arch, VRAM, 6-24 GB streaming plan, model roots, cache, ffmpeg
 ```
 
@@ -291,11 +291,11 @@ curl -fsS -X POST http://127.0.0.1:8765/free                  # reclaim VRAM wit
 | `--lora`, `--dwd-adapter`, `--image-vae` | `none*`, off, `auto` | `--lora file[:s[:fold\|branch\|ref]]\|none`; `--dwd-adapter` (`pi-H3`); `--image-vae auto\|off\|path` |
 | `--spark`, `--step-cache`, `--cuda-graph` | `off*`, `off`, `off` | `--spark-topk` (`0.2`), `--spark-warmup` (`0.2`), `--spark-min-rows` (`12288`), `--spark-tau` (`1.0`); `--step-cache off\|reuse\|tea\|taylor\|reuse+tea\|reuse+taylor` (`--step-cache-thresh 0.22`); `--cuda-graph off\|on\|auto` |
 | `--ref-tokens`, `--ref-mask`, `--ref-vlm-drop`, `--ref-cache` | `full`, off, `on`, `off` | `full\|codec[:drop\|threshold]\|pcrg[:drop[:sigma]]`; `--ref-cache off\|auto\|dna\|dna:<steps>` |
-| `--vram-budget`, `--qkv-chunk`, `--window-*` | `auto`, `auto`, `0/0/auto/local` | `--vram-budget auto\|6gb..24gb\|<N>mb\|<N>gb`; `--qkv-chunk auto\|off\|<mult-64>`; `--window-blend auto\|average\|pin[:carry]\|warmup[:steps[:carry]]`; `--window-rope local\|global` |
+| `--vram-budget`, `--gpu-limit`, `--qkv-chunk`, `--window-*` | `auto`, `100`, `auto`, `0/0/auto/local` | `--vram-budget auto\|6gb..24gb\|<N>mb\|<N>gb`; `--gpu-limit <10..100[%]\|off\|auto>` (closed-loop duty pacing); `--qkv-chunk auto\|off\|<mult-64>`; `--window-blend auto\|average\|pin[:carry]\|warmup[:steps[:carry]]`; `--window-rope local\|global` |
 | `--encode-cache`, `--preload-codecs`, `--preview`, `--device` | `on`, `off` (`on` serve), `auto`, `0` | Never pass `--preview off`; `--text-encoder`, `--video-vae`, `--video-vae-decode`, `--audio-vae`, `--tokenizer`, `--capture-hessians` |
 
 `*` Omitting both `--checkpoint` and `--preset` loads `presets/default.txt` (`spark=on`, Pika 6-step LoRA, 6-step knots).
 
-**Env vars** (CLI flags override env): `TELA_MODELS` (`~/.tela/models`), `COMFYUI_MODELS` (`~/ComfyUI/models`, `off` disables), `TELA_CACHE` (`~/.cache/h3`), `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME`, `TELA_OVERWRITE`, `TELA_CRF` (`16`), `TELA_VRAM_BUDGET` (`auto`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto|kitty|ansi`), `NO_COLOR`.
+**Env vars** (CLI flags override env): `TELA_MODELS` (`~/.tela/models`), `COMFYUI_MODELS` (`~/ComfyUI/models`, `off` disables), `TELA_CACHE` (`~/.cache/h3`), `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME`, `TELA_OVERWRITE`, `TELA_CRF` (`16`), `TELA_VRAM_BUDGET` (`auto`), `TELA_GPU_LIMIT` (`100`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto|kitty|ansi`), `NO_COLOR`.
 
 **Prompt & Speech Gate (mandatory):** Never ask MiniMax-H3 to speak/talk/sing in a language without exact verbatim lines inside `<d>[Language] ...</d>` with `(S1)` (otherwise H3 generates gibberish audio). Always use the 6-section H3 template (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description` with `[Shot 1]`, `overall_soundscape`, `non_diegetic_music`). For photorealistic human video, avoid golden-hour glow, shallow bokeh, and fake freckles; use flat/cool overcast daylight, deep phone focus, matte exposure, and optional `MMH3-RealismSlider-V1.safetensors:0.5`.
