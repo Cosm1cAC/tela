@@ -12,7 +12,7 @@ Zero-Python C++20/CUDA engine ([`sfumato-ai/tela`](https://github.com/sfumato-ai
 ## 1. Setup, Multi-Root Models & Auto-Selection
 
 ```bash
-tela --version       # sfumato tela 0.4.33 (abi v2)
+tela --version       # sfumato tela 0.4.34 (abi v2)
 tela doctor --json   # GPU, compute arch, VRAM, 6-24 GB streaming plan, model roots, cache, ffmpeg
 ```
 
