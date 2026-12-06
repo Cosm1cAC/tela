@@ -196,14 +196,14 @@ bool select_algo(cublasLtHandle_t lt, int sm, const DenseGemm& g, const Descs& d
 }
 
 std::size_t device_l2_bytes(int dev) {
-  if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
+  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
   static std::atomic<std::size_t> cache[64]{};
   if (dev >= 0 && dev < 64) {
     const std::size_t hit = cache[dev].load(std::memory_order_relaxed);
     if (hit != 0) return hit;
   }
   int l2 = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev));
+  if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
   const std::size_t bytes = l2 > 0 ? std::size_t(l2) : 0;
   if (dev >= 0 && dev < 64) cache[dev].store(bytes, std::memory_order_relaxed);
   return bytes;
