@@ -1,7 +1,7 @@
 #pragma once
 
-#include "models/qwen3vl/qwen3vl.h"
 #include "models/common/tokenizer.h"
+#include "models/qwen3vl/qwen3vl.h"
 
 #include <cuda_runtime.h>
 
@@ -13,8 +13,6 @@
 
 namespace h3::text_encoder {
 
-std::span<const std::pair<std::string_view, std::int32_t>> h3_added_tokens();
-
 struct Tokens {
   std::vector<std::int32_t> ids;
   std::vector<Grid> grids;
@@ -24,12 +22,14 @@ struct Tokens {
   float next = 0;
 };
 
-Tokens present(const Tokenizer& tokenizer, std::span<const Picture> sheets,
-               std::string_view picture_label = "<Picture %d>: ");
-Tokens present(const Tokenizer& tokenizer, const Picture& sheet,
-               std::string_view picture_label = "<Picture %d>: ");
-Tokens present(const Tokenizer& tokenizer, const Clip& clip, int prefix_rows, float prefix_position);
+std::pair<int, int> smart_resize(int height, int width, int patch, int merge);
+void append_text(Tokens& out, const Tokenizer& tokenizer, std::string_view text);
+void append_vision(Tokens& out, const Tokenizer& tokenizer, int height, int width, int patch, int merge,
+                   std::vector<std::pair<int, int>>& spans);
+void fill_positions(Tokens& out, std::span<const std::pair<int, int>> spans, int prefix_rows, float prefix_position,
+                    int merge);
 
-std::vector<float2> rope(const Tokens& tokens);
+std::vector<float2> rope(std::span<const float> positions, int rows, const Config& cfg);
+std::vector<float2> rope(const Tokens& tokens, const Config& cfg);
 
 }

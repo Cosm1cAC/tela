@@ -146,14 +146,11 @@ file(GLOB h3_spark_sources CONFIGURE_DEPENDS src/kernels/attn/spark/*.cu)
 list(FILTER h3_spark_sources EXCLUDE REGEX "reblock\\.cu$")
 set_source_files_properties(${h3_spark_sources} PROPERTIES COMPILE_OPTIONS --use_fast_math)
 
-h3_library(h3_layout src/layout/*.cpp)
-target_link_libraries(h3_layout PUBLIC h3_core)
-
 h3_library(h3_gpu src/gpu/*.cpp)
 target_link_libraries(h3_gpu PUBLIC h3_kernels)
 
 h3_library(h3_plan src/plan/*.cpp src/plan/*.cu)
-target_link_libraries(h3_plan PUBLIC h3_kernels h3_layout)
+target_link_libraries(h3_plan PUBLIC h3_kernels)
 
 h3_library(h3_lora src/lora/*.cpp src/lora/*.cu)
 target_link_libraries(h3_lora PUBLIC h3_kernels)
@@ -182,7 +179,20 @@ target_include_directories(h3_common SYSTEM PRIVATE third_party)
 target_compile_definitions(h3_common PRIVATE H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 h3_apply_warnings(h3_common)
 
+add_library(h3_engine_util STATIC
+  src/engine/options.cpp
+  src/engine/banner.cpp
+  src/engine/media.cpp
+  src/engine/inpaint.cpp
+)
+target_link_libraries(h3_engine_util PUBLIC h3_common)
+target_include_directories(h3_engine_util SYSTEM PRIVATE third_party)
+target_compile_definitions(h3_engine_util PRIVATE H3_STATIC H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
+h3_apply_warnings(h3_engine_util)
+
 add_library(h3_dit STATIC
+  src/models/h3/layout.cpp
+  src/models/h3/lora_policy.cpp
   src/models/h3/dit.cpp
   src/models/h3/dit_graph.cpp
   src/models/h3/dit_quantize.cpp
@@ -226,6 +236,7 @@ add_library(h3_qwen3vl STATIC
   src/models/qwen3vl/kernels/qwen3vl_kernels.cu
 )
 target_link_libraries(h3_qwen3vl PUBLIC h3_common)
+target_include_directories(h3_qwen3vl SYSTEM PRIVATE third_party)
 h3_apply_warnings(h3_qwen3vl)
 
 set(H3_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
@@ -242,36 +253,56 @@ foreach(_cg_cand "${H3_CODEC_GAZER_ROOT}" "$ENV{H3_CODEC_GAZER_ROOT}" "$ENV{H3_D
   endif()
 endforeach()
 
-add_library(h3_engine_deps INTERFACE)
-target_link_libraries(h3_engine_deps INTERFACE h3_dit h3_video_vae h3_audio_vae h3_qwen3vl h3_common)
+add_library(h3_h3_pipeline STATIC
+  src/models/h3/options.cpp
+  src/models/h3/geometry.cpp
+  src/models/h3/pack.cpp
+  src/models/h3/request.cpp
+  src/models/h3/cache.cpp
+  src/models/h3/codecs.cpp
+  src/models/h3/codecopsd.cpp
+  src/models/h3/prompt_format.cpp
+  src/models/h3/refmod_build.cpp
+  src/models/h3/pipeline.cpp
+)
+target_link_libraries(h3_h3_pipeline PUBLIC h3_dit h3_video_vae h3_audio_vae h3_qwen3vl h3_engine_util)
+target_include_directories(h3_h3_pipeline SYSTEM PRIVATE third_party)
+target_compile_definitions(h3_h3_pipeline PRIVATE H3_STATIC H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 if(_h3_cg_dir)
-  target_link_libraries(h3_engine_deps INTERFACE
+  target_include_directories(h3_h3_pipeline SYSTEM PRIVATE "${_h3_cg_dir}/include")
+  target_compile_definitions(h3_h3_pipeline PRIVATE H3_HAVE_CODEC_GAZER=1)
+  target_link_libraries(h3_h3_pipeline PUBLIC
     "${_h3_cg_dir}/lib/libavformat${_h3_cg_ext}"
     "${_h3_cg_dir}/lib/libavcodec${_h3_cg_ext}"
     "${_h3_cg_dir}/lib/libavutil${_h3_cg_ext}"
   )
   if(UNIX)
-    target_link_libraries(h3_engine_deps INTERFACE m pthread)
+    target_link_libraries(h3_h3_pipeline PUBLIC m pthread)
   endif()
 endif()
+h3_apply_warnings(h3_h3_pipeline)
 
-file(GLOB _h3_engine_sources CONFIGURE_DEPENDS src/engine/*.cpp)
-list(FILTER _h3_engine_sources EXCLUDE REGEX "(^|/)c_api\\.cpp$")
-add_library(h3_engine_obj OBJECT ${_h3_engine_sources})
-target_link_libraries(h3_engine_obj PUBLIC h3_engine_deps)
-target_compile_definitions(h3_engine_obj PRIVATE H3_STATIC H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
-if(_h3_cg_dir)
-  target_include_directories(h3_engine_obj SYSTEM PRIVATE "${_h3_cg_dir}/include")
-  target_compile_definitions(h3_engine_obj PRIVATE H3_HAVE_CODEC_GAZER=1)
-endif()
-h3_apply_warnings(h3_engine_obj)
+add_library(h3_engine_core_obj OBJECT
+  src/engine/engine.cpp
+)
+target_link_libraries(h3_engine_core_obj PUBLIC h3_engine_util)
+target_compile_definitions(h3_engine_core_obj PRIVATE H3_STATIC)
+h3_apply_warnings(h3_engine_core_obj)
 
-add_library(h3_engine STATIC $<TARGET_OBJECTS:h3_engine_obj> src/engine/c_api.cpp)
+add_library(h3_engine_core STATIC $<TARGET_OBJECTS:h3_engine_core_obj> src/engine/c_api.cpp)
+target_link_libraries(h3_engine_core PUBLIC h3_engine_util)
+target_compile_definitions(h3_engine_core PUBLIC H3_STATIC)
+h3_apply_warnings(h3_engine_core)
+
+add_library(h3_engine_deps INTERFACE)
+target_link_libraries(h3_engine_deps INTERFACE h3_h3_pipeline h3_engine_util)
+
+add_library(h3_engine STATIC $<TARGET_OBJECTS:h3_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(h3_engine PUBLIC h3_engine_deps)
 target_compile_definitions(h3_engine PUBLIC H3_STATIC)
 h3_apply_warnings(h3_engine)
 
-add_library(h3 SHARED $<TARGET_OBJECTS:h3_engine_obj> src/engine/c_api.cpp)
+add_library(h3 SHARED $<TARGET_OBJECTS:h3_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_include_directories(h3 PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_link_libraries(h3 PRIVATE h3_engine_deps)
 target_compile_definitions(h3 PRIVATE H3_BUILDING_SHARED)
@@ -310,9 +341,16 @@ if(UNIX AND NOT APPLE)
   set_target_properties(tela_w4a4 PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
 endif()
 
-add_executable(h3-cli apps/h3/main.cpp apps/h3/serve.cpp apps/h3/preview.cpp)
+add_executable(h3-cli
+  apps/tela/main.cpp
+  apps/tela/render.cpp
+  apps/tela/quantize.cpp
+  apps/tela/refmod.cpp
+  apps/tela/serve.cpp
+  apps/tela/preview.cpp
+)
 set_target_properties(h3-cli PROPERTIES OUTPUT_NAME tela)
-target_include_directories(h3-cli PRIVATE apps/h3)
+target_include_directories(h3-cli PRIVATE apps/tela)
 target_include_directories(h3-cli SYSTEM PRIVATE third_party)
 if(WIN32)
   target_link_libraries(h3-cli PRIVATE ws2_32)
@@ -377,7 +415,7 @@ if(H3_TESTS)
   add_library(h3_test_support INTERFACE)
   target_include_directories(h3_test_support INTERFACE
     ${PROJECT_SOURCE_DIR}/tests
-    ${PROJECT_SOURCE_DIR}/apps/h3
+    ${PROJECT_SOURCE_DIR}/apps/tela
     ${PROJECT_SOURCE_DIR}/apps/bench
   )
   target_include_directories(h3_test_support SYSTEM INTERFACE
@@ -410,27 +448,33 @@ if(H3_TESTS)
   h3_add_test(cpu core_oom_report tests/cpu/core_oom_report.cpp h3_core)
   h3_add_test(cpu core_os tests/cpu/core_os.cpp h3_core)
   h3_add_test(cpu core_safetensors tests/cpu/core_safetensors.cpp h3_core)
-  h3_add_test(cpu engine_banner tests/cpu/engine_banner.cpp h3_engine)
+  h3_add_test(cpu core_safetensors_sharded tests/cpu/core_safetensors_sharded.cpp h3_core)
+  h3_add_test(cpu engine_banner tests/cpu/engine_banner.cpp h3_engine_util)
   h3_add_test(cpu engine_cache tests/cpu/engine_cache.cpp h3_engine)
+  h3_add_test(cpu engine_capabilities tests/cpu/engine_capabilities.cpp h3_engine)
   h3_add_test(cpu engine_codecopsd tests/cpu/engine_codecopsd.cpp h3_engine)
   h3_add_test(cpu engine_geometry tests/cpu/engine_geometry.cpp h3_engine)
   h3_add_test(cpu engine_inpaint tests/cpu/engine_inpaint.cpp h3_engine)
-  h3_add_test(cpu engine_media tests/cpu/engine_media.cpp h3_engine)
+  h3_add_test(cpu engine_media tests/cpu/engine_media.cpp h3_engine_util)
   h3_add_test(cpu engine_modalities_samplers tests/cpu/engine_modalities_samplers.cpp h3_engine)
   h3_add_test(cpu engine_options tests/cpu/engine_options.cpp h3_engine)
   add_dependencies(test_engine_options h3-cli)
   h3_add_test(cpu engine_output_name tests/cpu/engine_output_name.cpp h3_engine)
   h3_add_test(cpu engine_pack tests/cpu/engine_pack.cpp h3_engine)
   h3_add_test(cpu engine_preview tests/cpu/engine_preview.cpp h3_engine)
-  target_sources(test_engine_preview PRIVATE apps/h3/preview.cpp)
+  target_sources(test_engine_preview PRIVATE apps/tela/preview.cpp)
+  h3_add_test(cpu engine_preview_hud tests/cpu/engine_preview_hud.cpp h3_engine)
+  target_sources(test_engine_preview_hud PRIVATE apps/tela/preview.cpp)
+  h3_add_test(cpu engine_registry tests/cpu/engine_registry.cpp h3_engine)
   h3_add_test(cpu engine_request tests/cpu/engine_request.cpp h3_engine)
   h3_add_test(cpu engine_serve tests/cpu/engine_serve.cpp h3_engine)
+  h3_add_test(cpu engine_switch_cpu tests/cpu/engine_switch_cpu.cpp h3_engine_util)
   h3_add_test(cpu gpu_dram_peak tests/cpu/gpu_dram_peak.cpp h3_gpu)
   h3_add_test(cpu gpu_pick tests/cpu/gpu_pick.cpp h3_gpu h3_engine)
   h3_add_test(cpu kernels_linear_int4_hsvd tests/cpu/kernels_linear_int4_hsvd.cpp h3_kernels)
   h3_add_test(cpu kernels_nvfp4_format tests/cpu/kernels_nvfp4_format.cpp h3_kernels h3_engine)
   h3_add_test(cpu kernels_w4a4_c tests/cpu/kernels_w4a4_c.cpp h3_kernels tela_w4a4)
-  h3_add_test(cpu layout_regroup tests/cpu/layout_regroup.cpp h3_layout)
+  h3_add_test(cpu layout_regroup tests/cpu/layout_regroup.cpp h3_dit)
   h3_add_test(cpu lora_kohya tests/cpu/lora_kohya.cpp h3_lora h3_dit)
   h3_add_test(cpu model_linears tests/cpu/model_linears.cpp h3_dit)
   h3_add_test(cpu model_modulation tests/cpu/model_modulation.cpp h3_dit h3_engine)
@@ -441,9 +485,10 @@ if(H3_TESTS)
   h3_add_test(cpu model_sampler_names tests/cpu/model_sampler_names.cpp h3_dit)
   h3_add_test(cpu model_w4a4_checkpoint tests/cpu/model_w4a4_checkpoint.cpp h3_dit)
   h3_add_test(cpu plan_make tests/cpu/plan_make.cpp h3_plan h3_engine)
+  h3_add_test(cpu plan_ratios tests/cpu/plan_ratios.cpp h3_plan)
   h3_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp h3_qwen3vl h3_engine)
-  h3_add_test(cpu text_encoder_tokenizer tests/cpu/text_encoder_tokenizer.cpp h3_qwen3vl)
-  h3_add_test(cpu text_encoder_tokens tests/cpu/text_encoder_tokens.cpp h3_qwen3vl)
+  h3_add_test(cpu text_encoder_tokenizer tests/cpu/text_encoder_tokenizer.cpp h3_h3_pipeline h3_qwen3vl)
+  h3_add_test(cpu text_encoder_tokens tests/cpu/text_encoder_tokens.cpp h3_h3_pipeline h3_qwen3vl)
   h3_add_test(cpu text_encoder_w4a8 tests/cpu/text_encoder_w4a8.cpp h3_qwen3vl h3_engine)
   h3_add_test(cpu vae_fit tests/cpu/vae_fit.cpp h3_video_vae)
   h3_add_test(cpu vae_image tests/cpu/vae_image.cpp h3_video_vae h3_engine)
@@ -451,7 +496,9 @@ if(H3_TESTS)
 
   h3_add_test(l0 core_heap tests/l0/core_heap.cu h3_core)
   h3_add_test(l0 core_heap_alloc tests/l0/core_heap_alloc.cpp h3_core)
+  h3_add_test(l0 core_heap_lifecycle tests/l0/core_heap_lifecycle.cpp h3_engine)
   h3_add_test(l0 core_io tests/l0/core_io.cu h3_core)
+  h3_add_test(l0 engine_switch_lifecycle tests/l0/engine_switch_lifecycle.cpp h3_engine_core)
   h3_add_test(l0 gpu_read tests/l0/gpu_read.cpp h3_gpu)
   h3_add_test(l0 kernels_attn_dense tests/l0/kernels_attn_dense.cpp h3_kernels)
   h3_add_test(l0 kernels_attn_fp4 tests/l0/kernels_attn_fp4.cpp h3_kernels)
@@ -472,6 +519,7 @@ if(H3_TESTS)
   h3_add_test(l0 kernels_norm tests/l0/kernels_norm.cpp h3_kernels)
   h3_add_test(l0 kernels_roofline tests/l0/kernels_roofline.cu h3_kernels h3_video_vae h3_qwen3vl)
   h3_add_test(l0 lora_ref_branch tests/l0/lora_ref_branch.cu h3_lora)
+  h3_add_test(l0 lora_row_offset tests/l0/lora_row_offset.cu h3_nn)
   h3_add_test(l0 model_cuda_graph tests/l0/model_cuda_graph.cpp h3_dit)
   h3_add_test(l0 model_weight_backing tests/l0/model_weight_backing.cpp h3_dit)
   h3_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp h3_nn)
@@ -494,11 +542,12 @@ if(H3_TESTS)
   h3_add_test(l1 model_reuse tests/l1/model_reuse.cpp h3_dit h3_engine)
   h3_add_test(l1 model_sampler tests/l1/model_sampler.cpp h3_dit)
   h3_add_test(l1 plan_cache tests/l1/plan_cache.cu h3_plan)
-  h3_add_test(l1 text_encoder_encode tests/l1/text_encoder_encode.cpp h3_qwen3vl)
+  h3_add_test(l1 text_encoder_bf16_parity tests/l1/text_encoder_bf16_parity.cpp h3_qwen3vl)
+  h3_add_test(l1 text_encoder_encode tests/l1/text_encoder_encode.cpp h3_h3_pipeline h3_qwen3vl)
   h3_add_test(l1 text_encoder_layer tests/l1/text_encoder_layer.cpp h3_qwen3vl)
-  h3_add_test(l1 text_encoder_nvfp4_parity tests/l1/text_encoder_nvfp4_parity.cpp h3_qwen3vl)
+  h3_add_test(l1 text_encoder_nvfp4_parity tests/l1/text_encoder_nvfp4_parity.cpp h3_h3_pipeline h3_qwen3vl)
   h3_add_test(l1 text_encoder_vision tests/l1/text_encoder_vision.cpp h3_qwen3vl)
-  h3_add_test(l1 text_encoder_w4a8_parity tests/l1/text_encoder_w4a8_parity.cpp h3_qwen3vl)
+  h3_add_test(l1 text_encoder_w4a8_parity tests/l1/text_encoder_w4a8_parity.cpp h3_h3_pipeline h3_qwen3vl)
   h3_add_test(l1 text_encoder_weights tests/l1/text_encoder_weights.cpp h3_qwen3vl)
   h3_add_test(l1 vae_decode tests/l1/vae_decode.cpp h3_video_vae)
   h3_add_test(l1 vae_encode tests/l1/vae_encode.cpp h3_video_vae)

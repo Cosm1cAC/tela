@@ -34,13 +34,16 @@ class Heap {
   void unpin_host() noexcept;
   void align_granularity();
   void reset();
+  void release_va() noexcept;
   void set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin = HostPin::tail);
   void park(cudaStream_t stream, HostPin pin = HostPin::tail);
   void restore(cudaStream_t stream);
   std::size_t used() const { return used_; }
   std::size_t mapped() const { return mapped_; }
+  std::size_t reserved() const noexcept { return reserved_; }
   std::size_t granularity() const { return granularity_; }
   std::uintptr_t base_address() const { return base_; }
+  int device() const noexcept { return device_; }
   std::byte* host_mut_at(std::size_t offset);
   bool is_parked() const { return is_parked_; }
   bool has_host() const noexcept { return host_ != nullptr; }
@@ -61,6 +64,7 @@ class Heap {
   void ensure_host(std::size_t bytes, std::size_t pin_from_bytes = k_no_tail,
                    std::size_t commit_from = 0, std::size_t commit_bytes = 0);
   void unmap_range(std::size_t from_chunk, std::size_t from_offset) noexcept;
+  void clear_allocations() noexcept;
   void unpin_shadow() noexcept;
   void apply_pin_tail(std::size_t from_bytes, std::size_t end);
 
@@ -71,7 +75,7 @@ class Heap {
   std::size_t host_pin_from_ = k_no_tail;
   std::size_t host_pin_end_ = 0;
   std::size_t host_pin_failed_span_ = k_no_tail;
-  int device_ = 0;
+  int device_ = -1;
   std::vector<unsigned long long> handles_;
   std::vector<std::size_t> sizes_;
   std::unique_ptr<Pinned> host_;

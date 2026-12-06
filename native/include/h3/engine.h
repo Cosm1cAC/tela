@@ -1,4 +1,4 @@
-// The H3 engine's C API: raw inputs in, frames and sound out. The CLI (apps/h3) and any server call these functions.
+// The H3 engine's C API: raw inputs in, frames and sound out. The CLI (apps/tela) and any server call these functions.
 #pragma once
 
 #include <stddef.h>
@@ -25,7 +25,7 @@ extern "C" {
 #endif
 
 #define H3_VERSION "0.4.38"
-#define H3_ABI_VERSION 3u
+#define H3_ABI_VERSION 4u
 
 typedef struct h3_engine h3_engine;
 
@@ -82,6 +82,15 @@ typedef struct {
   size_t peak_bytes;
 } h3_outputs;
 
+typedef struct h3_output_spec {
+  float fps;
+  int latent_c;
+  int latent_t;
+  int latent_h;
+  int latent_w;
+  const char* family;
+} h3_output_spec;
+
 // Live render stage events delivered to h3_set_progress() when registered.
 typedef enum h3_stage {
   H3_STAGE_ENCODE_START = 0,
@@ -117,8 +126,10 @@ typedef struct h3_progress_event {
   int is_device;                   // H3_STAGE_STEP_X0: 1 if denoised is on GPU, 0 if host
   void* cuda_stream;               // active cudaStream_t
   const char* label;               // optional sub-stage / calibration cache key label
-  const uint8_t* decoded_rgb;      // H3_STAGE_DECODE_DONE / H3_STAGE_DONE: host RGB24 [decoded_h, decoded_w, 3] preview frame
-  int decoded_w, decoded_h;        // dimensions of decoded_rgb (0 when absent)
+  const uint8_t* decoded_rgb;
+  int decoded_w, decoded_h;
+  int latent_channels;
+  double step_tflops;
 } h3_progress_event;
 
 typedef void (*h3_progress_fn)(void* ctx, const h3_progress_event* event);
@@ -153,6 +164,9 @@ H3_API h3_engine* h3_open_ex(const char* const* options, int count, h3_progress_
 H3_API int h3_free_vram(h3_engine* engine);
 H3_API int h3_quantize_checkpoint(const char* const* options, int count, const char* out_path,
                                   h3_progress_fn fn, void* ctx);
+H3_API int h3_get_output_spec(const h3_engine* engine, h3_output_spec* spec);
+H3_API size_t h3_output_spec_bytes(void);
+H3_API size_t h3_progress_event_bytes(void);
 
 #ifdef __cplusplus
 }

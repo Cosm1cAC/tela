@@ -101,13 +101,40 @@ CUmemGenericAllocationHandle map_pages(std::uintptr_t address, std::size_t size,
 
 }
 
-Heap::~Heap() noexcept {
+Heap::~Heap() noexcept { release_va(); }
+
+void Heap::clear_allocations() noexcept {
+  sizes_.clear();
+  mapped_ = virtual_mapped_ = used_ = 0;
+  tail_start_ = k_no_tail;
+  uploader_.reset();
+  borrowed_.clear();
+  host_.reset();
+  host_reserved_ = 0;
+  unpin_shadow();
+  is_parked_ = false;
+  host_valid_ = false;
+  host_defer_pin_ = false;
+}
+
+void Heap::release_va() noexcept {
   if (!handles_.empty()) {
+    int prev_device = -1;
+    const bool switched = (device_ >= 0 && cudaGetDevice(&prev_device) == cudaSuccess && prev_device != device_);
+    if (switched) (void)cudaSetDevice(device_);
     (void)cudaDeviceSynchronize();  // perf-lint-ok: cold VMM teardown before cuMemUnmap
     unmap_range(0, 0);
+    if (switched) (void)cudaSetDevice(prev_device);
+    (void)cudaGetLastError();
   }
-  host_.reset();
-  if (base_ != 0) driver().mem_address_free(CUdeviceptr(base_), reserved_);
+  clear_allocations();
+  if (base_ != 0) {
+    driver().mem_address_free(CUdeviceptr(base_), reserved_);
+    base_ = 0;
+    reserved_ = 0;
+    granularity_ = 0;
+  }
+  device_ = -1;
 }
 
 void Heap::unmap_range(std::size_t from_chunk, std::size_t from_offset) noexcept {
@@ -123,17 +150,29 @@ void Heap::unmap_range(std::size_t from_chunk, std::size_t from_offset) noexcept
 }
 
 void Heap::ensure_reserved() {
-  if (base_ != 0) return;
+  if (base_ != 0) {
+    if (used_ == 0 && handles_.empty()) {
+      int cur = -1;
+      if (cudaGetDevice(&cur) != cudaSuccess) (void)cudaGetLastError();
+      else if (cur != device_) release_va();
+    }
+    if (base_ != 0) return;
+  }
   const Driver& cu = driver();
-  CUDA_CHECK(cudaGetDevice(&device_));
-  const CUmemAllocationProp prop = device_prop(device_);
-  check_driver(cu.mem_get_granularity(&granularity_, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity");
+  int dev = -1;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  const CUmemAllocationProp prop = device_prop(dev);
+  std::size_t gran = 0;
+  check_driver(cu.mem_get_granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity");
   std::size_t free = 0, total = 0;
   CUDA_CHECK(cudaMemGetInfo(&free, &total));
 
-  reserved_ = round_up(total + os::host_mem_info().total_bytes, granularity_);
+  const std::size_t res = round_up(total + os::host_mem_info().total_bytes, gran);
   CUdeviceptr address = 0;
-  check_driver(cu.mem_address_reserve(&address, reserved_, granularity_, 0, 0), "address reserve");
+  check_driver(cu.mem_address_reserve(&address, res, gran, 0, 0), "address reserve");
+  device_ = dev;
+  granularity_ = gran;
+  reserved_ = res;
   base_ = std::uintptr_t(address);
 }
 
@@ -301,21 +340,18 @@ void Heap::align_granularity() {
 }
 
 void Heap::reset() {
+  int cur_device = -1;
+  const bool has_cur = (cudaGetDevice(&cur_device) == cudaSuccess);
+  if (!has_cur) (void)cudaGetLastError();
+  if (base_ != 0 && has_cur && cur_device != device_) {
+    release_va();
+    return;
+  }
   if (!handles_.empty()) {
     CUDA_CHECK(cudaDeviceSynchronize());  // perf-lint-ok: cold VMM teardown before cuMemUnmap
     unmap_range(0, 0);
   }
-  sizes_.clear();
-  mapped_ = virtual_mapped_ = used_ = 0;
-  tail_start_ = k_no_tail;
-  uploader_.reset();
-  borrowed_.clear();
-  host_.reset();
-  host_reserved_ = 0;
-  unpin_shadow();
-  is_parked_ = false;
-  host_valid_ = false;
-  host_defer_pin_ = false;
+  clear_allocations();
 }
 
 std::size_t Heap::borrowed_bytes() const noexcept {

@@ -13,7 +13,7 @@
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "embed_test.h"
-#include "layout/layout.h"
+#include "models/h3/layout.h"
 #include "models/h3/dit.h"
 #include "models/h3/kernels/dit_embed.h"
 #include "nlohmann/json.hpp"

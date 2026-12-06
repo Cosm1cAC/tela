@@ -9,6 +9,8 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <limits>
+#include <set>
 #include <stdexcept>
 
 namespace h3 {
@@ -93,22 +95,82 @@ void read_float_into(const Safetensors& file, std::string_view name, T* dst, std
   }
 }
 
+namespace fs = std::filesystem;
+
+constexpr std::string_view k_index_suffix = ".safetensors.index.json";
+constexpr std::string_view k_safetensors_suffix = ".safetensors";
+
+bool is_safe_relative_shard(const std::string& name) {
+  if (name.empty() || !name.ends_with(k_safetensors_suffix)) return false;
+  const fs::path p(name);
+  if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) return false;
+  for (const auto& part : p) {
+    if (part == "..") return false;
+  }
+  return true;
 }
 
-Safetensors::Safetensors(const std::filesystem::path& file) : file_(file), map_(file) {
-  if (map_.size() < 8) fail(file, "not a safetensors file (shorter than the 8-byte header length)");
-  const std::size_t map_bytes = map_.size();
-  const std::byte* bytes = map_.data();
+fs::path resolve_checkpoint_dir(const fs::path& dir, bool allow_transformer_subdir) {
+  auto find_named = [&](std::initializer_list<const char*> names) -> fs::path {
+    for (const char* name : names)
+      if (const fs::path cand = dir / name; fs::is_regular_file(cand)) return cand;
+    return {};
+  };
+  if (auto hit = find_named({"diffusion_pytorch_model.safetensors.index.json", "model.safetensors.index.json"}); !hit.empty())
+    return hit;
+
+  std::vector<fs::path> index_files, single_files;
+  for (const auto& entry : fs::directory_iterator(dir)) {
+    if (!entry.is_regular_file()) continue;
+    const std::string fname = entry.path().filename().string();
+    if (fname.ends_with(k_index_suffix)) index_files.push_back(entry.path());
+    else if (fname.ends_with(k_safetensors_suffix)) single_files.push_back(entry.path());
+  }
+  if (index_files.size() == 1) return index_files[0];
+  if (index_files.size() > 1) fail(dir, "ambiguous .safetensors.index.json files in directory");
+
+  if (auto hit = find_named({"diffusion_pytorch_model.safetensors", "model.safetensors"}); !hit.empty()) return hit;
+  if (single_files.size() == 1) return single_files[0];
+
+  if (allow_transformer_subdir) {
+    if (const fs::path sub = dir / "transformer"; fs::is_directory(sub)) return resolve_checkpoint_dir(sub, false);
+  }
+  fail(dir, "directory contains no .safetensors or .safetensors.index.json");
+}
+
+}
+
+std::filesystem::path Safetensors::resolve_checkpoint_path(const std::filesystem::path& path) {
+  std::error_code ec;
+  if (fs::is_regular_file(path, ec)) return path;
+  if (fs::is_directory(path, ec)) return resolve_checkpoint_dir(path, true);
+  fail(path, "no such file or directory");
+}
+
+Safetensors::Safetensors(const std::filesystem::path& input) : file_(resolve_checkpoint_path(input)) {
+  if (file_.filename().string().ends_with(k_index_suffix)) {
+    load_index(file_);
+  } else {
+    maps_.push_back(std::make_unique<os::MappedFile>(file_));
+    load_shard(file_, 0);
+  }
+}
+
+void Safetensors::load_shard(const std::filesystem::path& shard_path, std::uint16_t shard_idx) {
+  const os::MappedFile& map = *maps_[shard_idx];
+  if (map.size() < 8) fail(shard_path, "not a safetensors file (shorter than the 8-byte header length)");
+  const std::size_t map_bytes = map.size();
+  const std::byte* bytes = map.data();
   std::uint64_t header_bytes = 0;
   std::memcpy(&header_bytes, bytes, 8);
   if (header_bytes > map_bytes - 8)
-    fail(file, "header length " + std::to_string(header_bytes) + " runs past the file");
+    fail(shard_path, "header length " + std::to_string(header_bytes) + " runs past the file");
   const std::byte* data = bytes + 8 + header_bytes;
   const std::size_t data_bytes = map_bytes - 8 - static_cast<std::size_t>(header_bytes);
 
   const auto header = nlohmann::ordered_json::parse(reinterpret_cast<const char*>(bytes + 8),
                                                     reinterpret_cast<const char*>(data), nullptr, false);
-  if (!header.is_object()) fail(file, "malformed header");
+  if (!header.is_object()) fail(shard_path, "malformed header");
   for (const auto& [name, entry] : header.items()) {
     if (name == "__metadata__") {
       if (entry.is_object()) {
@@ -123,30 +185,72 @@ Safetensors::Safetensors(const std::filesystem::path& file) : file_(file), map_(
     if (!entry.is_object() || !entry.contains("dtype") || !entry.contains("shape") || !entry.contains("data_offsets") ||
         !entry["dtype"].is_string() || !entry["shape"].is_array() || !entry["data_offsets"].is_array() ||
         entry["data_offsets"].size() != 2)
-      fail(file, who + "malformed entry");
+      fail(shard_path, who + "malformed entry");
 
     const std::string dtype_str = entry["dtype"];
     const auto found =
         std::find_if(k_dtypes.begin(), k_dtypes.end(), [&](const DtypeInfo& d) { return dtype_str == d.name; });
-    if (found == k_dtypes.end()) fail(file, who + "unsupported dtype " + dtype_str);
+    if (found == k_dtypes.end()) fail(shard_path, who + "unsupported dtype " + dtype_str);
 
-    TensorView view{.dtype = found->dtype};
+    TensorView view{.dtype = found->dtype, .shard = shard_idx};
     for (const auto& dim : entry["shape"]) {
-      if (!dim.is_number_unsigned()) fail(file, who + "malformed shape");
+      if (!dim.is_number_unsigned()) fail(shard_path, who + "malformed shape");
       view.shape.push_back(dim.get<std::int64_t>());
     }
     const auto& offsets = entry["data_offsets"];
-    if (!offsets[0].is_number_unsigned() || !offsets[1].is_number_unsigned()) fail(file, who + "malformed data_offsets");
+    if (!offsets[0].is_number_unsigned() || !offsets[1].is_number_unsigned())
+      fail(shard_path, who + "malformed data_offsets");
     const std::size_t begin = offsets[0], end = offsets[1];
-    if (begin > end || end > data_bytes) fail(file, who + "data_offsets run past the file");
+    if (begin > end || end > data_bytes) fail(shard_path, who + "data_offsets run past the file");
     view.bytes = end - begin;
     std::size_t expected_bytes = 0;
     if (!byte_size_checked(view.shape, found->size, expected_bytes) || view.bytes != expected_bytes)
-      fail(file, who + "data_offsets disagree with shape and dtype");
+      fail(shard_path, who + "data_offsets disagree with shape and dtype");
     view.data = data + begin;
 
+    if (!tensors_.emplace(name, std::move(view)).second) fail(shard_path, who + "duplicate tensor across shards");
     names_.push_back(name);
-    tensors_.emplace(name, std::move(view));
+  }
+}
+
+void Safetensors::load_index(const std::filesystem::path& index_path) {
+  const os::MappedFile idx_map(index_path);
+  const auto root = nlohmann::ordered_json::parse(reinterpret_cast<const char*>(idx_map.data()),
+                                                  reinterpret_cast<const char*>(idx_map.data() + idx_map.size()),
+                                                  nullptr, false);
+  if (!root.is_object() || !root.contains("weight_map") || !root["weight_map"].is_object())
+    fail(index_path, "malformed safetensors index (missing weight_map object)");
+  const auto& weight_map = root["weight_map"];
+  if (weight_map.empty()) fail(index_path, "empty weight_map in safetensors index");
+
+  std::set<std::string> unique_shards;
+  for (const auto& [tensor_name, shard_val] : weight_map.items()) {
+    if (!shard_val.is_string()) fail(index_path, "weight_map entry for " + tensor_name + " is not a string");
+    const std::string shard_name = shard_val.get<std::string>();
+    if (!is_safe_relative_shard(shard_name))
+      fail(index_path, "unsafe or invalid shard filename: " + shard_name);
+    unique_shards.insert(shard_name);
+  }
+  if (unique_shards.empty() || unique_shards.size() > std::numeric_limits<std::uint16_t>::max())
+    fail(index_path, "invalid shard count " + std::to_string(unique_shards.size()));
+
+  std::vector<std::string> shard_files(unique_shards.begin(), unique_shards.end());
+  std::unordered_map<std::string, std::uint16_t> shard_index_of;
+  shard_index_of.reserve(shard_files.size());
+  for (std::size_t i = 0; i < shard_files.size(); ++i)
+    shard_index_of.emplace(shard_files[i], static_cast<std::uint16_t>(i));
+
+  const fs::path dir = index_path.parent_path();
+  maps_.reserve(shard_files.size());
+  for (const std::string& name : shard_files) maps_.push_back(std::make_unique<os::MappedFile>(dir / name));
+  for (std::size_t i = 0; i < shard_files.size(); ++i)
+    load_shard(dir / shard_files[i], static_cast<std::uint16_t>(i));
+
+  for (const auto& [tensor_name, shard_val] : weight_map.items()) {
+    const auto found = tensors_.find(tensor_name);
+    const std::uint16_t expected_shard = shard_index_of.at(shard_val.get<std::string>());
+    if (found == tensors_.end() || found->second.shard != expected_shard)
+      fail(index_path, "weight_map entry " + tensor_name + " does not match shard " + shard_val.get<std::string>());
   }
 }
 
@@ -166,24 +270,65 @@ const TensorView& Safetensors::at(std::string_view name) const {
   return found->second;
 }
 
-ByteSource Safetensors::slice(const TensorView& v) const noexcept { return slice(v.data, v.bytes); }
+const os::MappedFile& Safetensors::mapped() const {
+  if (maps_.size() != 1)
+    fail(file_, "mapped() requires single-shard safetensors (has " + std::to_string(maps_.size()) + " shards)");
+  return *maps_[0];
+}
+
+const os::MappedFile& Safetensors::shard(std::size_t index) const {
+  if (index >= maps_.size())
+    throw std::out_of_range(file_.string() + ": shard index " + std::to_string(index) + " out of range");
+  return *maps_[index];
+}
+
+std::size_t Safetensors::total_bytes() const noexcept {
+  std::size_t total = 0;
+  for (const auto& m : maps_) {
+    if (m) total += m->size();
+  }
+  return total;
+}
+
+ByteSource Safetensors::slice(const TensorView& v) const noexcept {
+  ByteSource src{v.data, v.bytes, nullptr, 0};
+  if (v.shard < maps_.size() && maps_[v.shard]) {
+    if (const auto off = maps_[v.shard]->offset_of(v.data, v.bytes)) {
+      src.file = maps_[v.shard].get();
+      src.offset_bytes = *off;
+    }
+  }
+  return src;
+}
 
 ByteSource Safetensors::slice(const void* ptr, std::size_t bytes) const noexcept {
   ByteSource src{static_cast<const std::byte*>(ptr), bytes, nullptr, 0};
-  if (const auto off = map_.offset_of(ptr, bytes)) {
-    src.file = &map_;
-    src.offset_bytes = *off;
+  for (const auto& m : maps_) {
+    if (!m) continue;
+    if (const auto off = m->offset_of(ptr, bytes)) {
+      src.file = m.get();
+      src.offset_bytes = *off;
+      break;
+    }
   }
   return src;
 }
 
 void Safetensors::advise_dontneed(const std::byte* data, std::size_t bytes) const noexcept {
-  if (map_.empty()) return;
+  if (maps_.empty()) return;
   if (!data) {
-    map_.advise_dontneed();
+    for (const auto& m : maps_) {
+      if (m && !m->empty()) m->advise_dontneed();
+    }
     return;
   }
-  if (const auto off = map_.offset_of(data, bytes)) map_.advise_dontneed(*off, bytes);
+  for (const auto& m : maps_) {
+    if (!m || m->empty()) continue;
+    if (const auto off = m->offset_of(data, bytes)) {
+      m->advise_dontneed(*off, bytes);
+      return;
+    }
+  }
 }
 
 void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors,
@@ -320,8 +465,11 @@ std::string format_shape(std::span<const std::int64_t> shape) {
   return out;
 }
 
-bool same_shape(const std::vector<std::int64_t>& a, std::span<const std::int64_t> b) {
-  return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
+void check_shape(const Safetensors& file, std::string_view name, const TensorView& view,
+                 std::span<const std::int64_t> shape) {
+  if (view.shape.size() != shape.size() || !std::equal(view.shape.begin(), view.shape.end(), shape.begin()))
+    throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has shape " +
+                             format_shape(view.shape) + ", expected " + format_shape(shape));
 }
 }
 
@@ -331,9 +479,7 @@ const TensorView& expect_tensor(const Safetensors& file, std::string_view name, 
   if (view.dtype != dtype)
     throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has dtype " +
                              dtype_name(view.dtype) + ", expected " + dtype_name(dtype));
-  if (!same_shape(view.shape, shape))
-    throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has shape " +
-                             format_shape(view.shape) + ", expected " + format_shape(shape));
+  check_shape(file, name, view, shape);
   return view;
 }
 
@@ -343,9 +489,7 @@ const TensorView& expect_float(const Safetensors& file, std::string_view name,
   if (view.dtype != Dtype::f32 && view.dtype != Dtype::bf16 && view.dtype != Dtype::f16)
     throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has non-float dtype " +
                              dtype_name(view.dtype));
-  if (!same_shape(view.shape, shape))
-    throw std::runtime_error(file.path().string() + ": " + std::string(name) + " has shape " +
-                             format_shape(view.shape) + ", expected " + format_shape(shape));
+  check_shape(file, name, view, shape);
   return view;
 }
 

@@ -98,6 +98,8 @@ void run_fc2(const RefPair& fc2, const RefDims& dims, const __nv_bfloat16* fc1_c
 std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, const RefDims& dims, float strength) {
   if (dims.blocks <= 0 || dims.hidden <= 0 || dims.ffn <= 0 || dims.heads <= 0 || dims.head_dim <= 0)
     throw std::invalid_argument("RefBranch::open: model dimensions must be positive");
+  if (dims.ref_block_prefix.empty())
+    throw std::invalid_argument("RefBranch::open: ref_block_prefix must not be empty");
   auto rb = std::unique_ptr<RefBranch>(new RefBranch());
   rb->dims_ = dims;
   rb->blocks_.resize(std::size_t(dims.blocks));
@@ -119,7 +121,7 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, co
     bm.host_off = total_host;
     std::size_t off = 0;
     for (int s = 0; s < 6; ++s) {
-      const std::string key = "transformer_blocks." + std::to_string(b) + "." + targets[s].suffix;
+      const std::string key = std::string(dims.ref_block_prefix) + std::to_string(b) + "." + targets[s].suffix;
       const std::string a_name = key + ".lora_A.weight", b_name = key + ".lora_B.weight", alpha_name = key + ".alpha";
       if (!st.has(a_name)) continue;
       if (!st.has(b_name)) throw std::runtime_error(file.string() + ": missing " + b_name);
@@ -153,7 +155,7 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, co
     if (!consumed.contains(name))
       throw std::runtime_error(file.string() + ": unexpected tensor '" + name + "' in ref-row LoRA");
   if (total_host == 0)
-    throw std::runtime_error(file.string() + ": contains no transformer_blocks LoRA weights");
+    throw std::runtime_error(file.string() + ": contains no " + std::string(dims.ref_block_prefix) + " LoRA weights");
 
   constexpr std::size_t k_pin_headroom_bytes = std::size_t(512) << 20;
   rb->pinned_ = try_pin(total_host, k_pin_headroom_bytes);

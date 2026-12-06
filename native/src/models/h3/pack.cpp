@@ -1,7 +1,7 @@
-#include "engine/pack.h"
+#include "models/h3/pack.h"
 
 #include "engine/inpaint.h"
-#include "layout/layout.h"
+#include "models/h3/layout.h"
 
 #include <algorithm>
 #include <array>
@@ -927,7 +927,8 @@ PromptBeats split_prompt_for_windows(std::string_view prompt, const WindowPlan& 
   std::vector<std::string> parts;
   for (std::size_t pos = 0; pos <= prompt.size();) {
     const auto [at, len] = next_sep(pos, single_pipe);
-    const std::string_view seg = trim(at == std::string_view::npos ? prompt.substr(pos) : prompt.substr(pos, at - pos));
+    const std::string_view seg =
+        parse::trim(at == std::string_view::npos ? prompt.substr(pos) : prompt.substr(pos, at - pos));
     if (!seg.empty()) parts.push_back(std::string(seg));
     if (at == std::string_view::npos) break;
     pos = at + len;

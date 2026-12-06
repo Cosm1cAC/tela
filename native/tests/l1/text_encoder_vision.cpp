@@ -55,19 +55,19 @@ double rel_l2_fp32(const std::vector<float>& a, const std::vector<float>& b) {
   return std::sqrt(diff / norm);
 }
 
-double vision_flops(std::span<const Span> spans) {
+double vision_flops(std::span<const Span> spans, const Config& cfg) {
   double p = 0, sum_p2 = 0;
   for (const Span& s : spans) {
     const double ps = double(s.grid.h) * double(s.grid.w);
     p += ps;
     sum_p2 += ps * ps;
   }
-  const double m = p / 4.0;
-  const double patch_f = 2.0 * p * vision_hidden * patch_cols;
-  const double blk_gemm = 2.0 * p * vision_hidden * (3 * vision_hidden + vision_hidden + 2 * vision_ffn);
-  const double blk_attn = 4.0 * sum_p2 * vision_hidden;
-  const double merger_f = 2.0 * m * merged_cols * (merged_cols + hidden);
-  return patch_f + vision_blocks * (blk_gemm + blk_attn) + 4.0 * merger_f;
+  const double m = p / double(cfg.spatial_merge * cfg.spatial_merge);
+  const double patch_f = 2.0 * p * cfg.vision_hidden * cfg.patch_cols();
+  const double blk_gemm = 2.0 * p * cfg.vision_hidden * (3 * cfg.vision_hidden + cfg.vision_hidden + 2 * cfg.vision_ffn);
+  const double blk_attn = 4.0 * sum_p2 * cfg.vision_hidden;
+  const double merger_f = 2.0 * m * cfg.merged_cols() * (cfg.merged_cols() + cfg.hidden);
+  return patch_f + cfg.vision_blocks * (blk_gemm + blk_attn) + 4.0 * merger_f;
 }
 
 void check_merger_gelu(cudaStream_t stream) {
@@ -91,7 +91,7 @@ void check_merger_gelu(cudaStream_t stream) {
   check::require(max_abs <= 1e-5, "merger GELU is not exact erf (e.g. tanh approximation used)");
 }
 
-void run_case(const char* name, const Host& host, cudaStream_t stream) {
+void run_case(const char* name, const Config& cfg, const Host& host, cudaStream_t stream) {
   const Safetensors dump(check::data(std::string("r3cap/") + name + "/text.safetensors"));
   const Safetensors oracle(check::data(std::string("R3-TE/oracle/") + name + ".safetensors"));
 
@@ -109,18 +109,19 @@ void run_case(const char* name, const Host& host, cudaStream_t stream) {
     total_merged += (grid.h * grid.w) / 4;
   }
 
-  const std::size_t scratch_sz = vision_bytes(spans);
+  const std::size_t scratch_sz = vision_bytes(spans, cfg);
   std::byte *d_scratch = nullptr, *d_ring = nullptr;
   float* d_patches = nullptr;
   __nv_bfloat16 *d_merged = nullptr, *d_ds[3] = {};
   CUDA_CHECK(cudaMalloc(&d_scratch, scratch_sz));
-  CUDA_CHECK(cudaMalloc(&d_patches, std::size_t(total_patches) * patch_cols * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_patches, std::size_t(total_patches) * cfg.patch_cols() * sizeof(float)));
   CUDA_CHECK(cudaMalloc(&d_ring, std::size_t(slots) * host.pieces.slot_bytes));
-  CUDA_CHECK(cudaMalloc(&d_merged, std::size_t(total_merged) * hidden * sizeof(__nv_bfloat16)));
-  for (int j = 0; j < 3; ++j) CUDA_CHECK(cudaMalloc(&d_ds[j], std::size_t(total_merged) * hidden * sizeof(__nv_bfloat16)));
+  CUDA_CHECK(cudaMalloc(&d_merged, std::size_t(total_merged) * cfg.hidden * sizeof(__nv_bfloat16)));
+  for (int j = 0; j < 3; ++j)
+    CUDA_CHECK(cudaMalloc(&d_ds[j], std::size_t(total_merged) * cfg.hidden * sizeof(__nv_bfloat16)));
 
-  patchify(spans, d_scratch, d_patches, stream);
-  std::vector<float> got_patches(std::size_t(total_patches) * patch_cols);
+  patchify(spans, cfg, d_scratch, d_patches, stream);
+  std::vector<float> got_patches(std::size_t(total_patches) * cfg.patch_cols());
   CUDA_CHECK(cudaMemcpyAsync(got_patches.data(), d_patches, got_patches.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -137,18 +138,18 @@ void run_case(const char* name, const Host& host, cudaStream_t stream) {
   std::printf("%s patches: max_abs=%.6f (1/255/0.5=%.6f)\n", name, max_patch_abs, 1.0 / 255.0 / 0.5);
   check::require(max_patch_abs <= 0.012, std::string(name) + ": patchify max_abs exceeded 8-bit rounding bound");
 
-  const VisionOut vout{d_merged, {d_ds[0], d_ds[1], d_ds[2]}};
+  const VisionOut vout{d_merged, {d_ds[0], d_ds[1], d_ds[2], nullptr}};
   {
     Ring ring(host.pieces, slots, d_ring, stream);
-    run_vision(ring, spans, d_scratch, vout, stream);
+    run_vision(ring, cfg, spans, d_scratch, vout, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
   }
 
-  std::vector<__nv_bfloat16> got_merged(std::size_t(total_merged) * hidden);
+  std::vector<__nv_bfloat16> got_merged(std::size_t(total_merged) * cfg.hidden);
   std::vector<__nv_bfloat16> got_ds[3];
   CUDA_CHECK(cudaMemcpy(got_merged.data(), d_merged, got_merged.size() * 2, cudaMemcpyDeviceToHost));
   for (int j = 0; j < 3; ++j) {
-    got_ds[j].resize(std::size_t(total_merged) * hidden);
+    got_ds[j].resize(std::size_t(total_merged) * cfg.hidden);
     CUDA_CHECK(cudaMemcpy(got_ds[j].data(), d_ds[j], got_ds[j].size() * 2, cudaMemcpyDeviceToHost));
   }
 
@@ -157,13 +158,14 @@ void run_case(const char* name, const Host& host, cudaStream_t stream) {
   const char* const feat_names[4] = {"merged", "deepstack0", "deepstack1", "deepstack2"};
   for (int k = 0; k < 5; ++k) {
     const std::size_t m_rows = std::size_t(spans[k].grid.h * spans[k].grid.w) / 4;
-    const std::size_t elems = m_rows * hidden;
+    const std::size_t elems = m_rows * cfg.hidden;
     double pic_ours[4] = {}, pic_ref[4] = {};
     for (int f = 0; f < 4; ++f) {
       const std::string base_k = "vision" + std::to_string(k) + "." + feat_names[f];
       const auto want = check::read<float>(oracle, base_k + ".oracle");
       const auto ref = check::read<float>(dump, base_k);
-      const __nv_bfloat16* got = (f == 0) ? got_merged.data() + m_off * hidden : got_ds[f - 1].data() + m_off * hidden;
+      const __nv_bfloat16* got =
+          (f == 0) ? got_merged.data() + m_off * cfg.hidden : got_ds[f - 1].data() + m_off * cfg.hidden;
       pic_ours[f] = rel_l2_slice(got, want, elems);
       pic_ref[f] = rel_l2_fp32(ref, want);
       for (std::size_t i = 0; i < elems; ++i) {
@@ -174,7 +176,7 @@ void run_case(const char* name, const Host& host, cudaStream_t stream) {
       }
     }
     std::printf("%s pic%d (%zux%d): merged %.4f (ref %.4f) | ds0 %.4f (%.4f) | ds1 %.4f (%.4f) | ds2 %.4f (%.4f)\n",
-                name, k, m_rows, hidden, pic_ours[0], pic_ref[0], pic_ours[1], pic_ref[1], pic_ours[2], pic_ref[2],
+                name, k, m_rows, cfg.hidden, pic_ours[0], pic_ref[0], pic_ours[1], pic_ref[1], pic_ours[2], pic_ref[2],
                 pic_ours[3], pic_ref[3]);
     m_off += m_rows;
   }
@@ -193,7 +195,7 @@ void run_case(const char* name, const Host& host, cudaStream_t stream) {
     for (int iter = 0; iter < 6; ++iter) {
       Ring ring(v_only, slots, d_ring, stream);
       CUDA_CHECK(cudaEventRecord(t0, stream));
-      run_vision(ring, spans, d_scratch, vout, stream);
+      run_vision(ring, cfg, spans, d_scratch, vout, stream);
       CUDA_CHECK(cudaEventRecord(t1, stream));
       CUDA_CHECK(cudaEventSynchronize(t1));
       float elapsed = 0;
@@ -201,7 +203,7 @@ void run_case(const char* name, const Host& host, cudaStream_t stream) {
       if (iter > 0) ms.push_back(double(elapsed));
     }
     std::sort(ms.begin(), ms.end());
-    const double flops = vision_flops(spans);
+    const double flops = vision_flops(spans, cfg);
     const double tflops = flops / (ms[2] * 1e-3) / 1e12;
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
@@ -223,11 +225,12 @@ void run_case(const char* name, const Host& host, cudaStream_t stream) {
 int main() {
   return test_gpu::run("text_encoder_vision", [] {
     const Safetensors checkpoint(te_test::checkpoint());
-    const Host host = load(checkpoint);
+    const Config cfg = Config::load(checkpoint);
+    const Host host = load(checkpoint, cfg);
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     check_merger_gelu(stream);
-    for (const char* name : te_test::cases) run_case(name, host, stream);
+    for (const char* name : te_test::cases) run_case(name, cfg, host, stream);
     CUDA_CHECK(cudaStreamDestroy(stream));
   });
 }

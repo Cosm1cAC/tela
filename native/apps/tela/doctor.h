@@ -3,24 +3,22 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "engine/banner.h"
-#include "engine/codecopsd.h"
 #include "engine/options.h"
+#include "engine/pipeline.h"
 #include "gpu/profile.h"
 #include "h3/engine.h"
-#include "models/common/quantize.h"
-#include "models/h3/config.h"
 #include "serve.h"
 
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <format>
 #include <map>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,39 +32,28 @@ struct DoctorRootEntry {
 };
 
 struct DoctorFileEntry {
-  std::string name, tag;
+  std::string name, family, tag;
   std::uint64_t bytes = 0;
   std::string source;
   std::vector<std::string> shadows;
+  bool supports_video = false;
+  bool supports_audio = false;
 };
 
 struct DoctorReport {
-  bool cuda_ok = false, ffmpeg_ok = false, ffprobe_ok = false, codec_gazer = false;
+  bool cuda_ok = false, ffmpeg_ok = false, ffprobe_ok = false;
   int device = 0, cc = 0, driver_version = 0, runtime_version = 0;
-  std::string gpu_name, support_status = "unknown", ffmpeg_version, video_vae_dec_file, image_vae_file;
+  std::string gpu_name, support_status = "unknown", ffmpeg_version;
   std::uint64_t vram_free_bytes = 0, vram_total_bytes = 0, ram_total_bytes = 0, ram_avail_bytes = 0;
-  std::array<std::pair<int, int>, 5> resident_by_gb = {{{6, 0}, {8, 0}, {12, 0}, {16, 0}, {24, 0}}};
-  std::filesystem::path models_dir, write_dir, preset_path, act_scales_path, cache_dir;
+  std::filesystem::path models_dir, write_dir, preset_path, cache_dir;
   std::vector<DoctorRootEntry> roots;
   std::vector<DoctorFileEntry> checkpoints, cache_keys;
-  bool has_text_encoder = false, has_video_vae_enc = false, has_video_vae_dec = false, has_audio_vae = false, cache_writable = false;
+  bool cache_writable = false;
 
   bool is_healthy() const {
-    return cuda_ok && ffmpeg_ok && ffprobe_ok && (!models_dir.empty() || !roots.empty()) && !checkpoints.empty() &&
-           has_text_encoder && has_video_vae_enc && has_video_vae_dec;
+    return cuda_ok && ffmpeg_ok && ffprobe_ok && (!models_dir.empty() || !roots.empty()) && !checkpoints.empty();
   }
 };
-
-inline int estimate_resident_blocks(int budget_gb) {
-  constexpr std::int64_t mib = 1024ll * 1024ll, block_bytes = 212ll * mib;
-  constexpr std::int64_t blocks = model::block_count;
-  const std::int64_t eff = std::int64_t(budget_gb) * 1024ll * mib - 450ll * mib;
-  const std::int64_t non_block = (budget_gb <= 16) ? (350ll * mib) : (1820ll * mib);
-  const std::int64_t full_reserve = (budget_gb <= 18) ? (3277ll * mib) : (1536ll * mib);
-  if (non_block + blocks * block_bytes + full_reserve <= eff) return model::block_count;
-  const std::int64_t avail = eff - non_block - (full_reserve + 2ll * block_bytes);
-  return avail <= 0 ? 0 : int(std::clamp<std::int64_t>(avail / block_bytes, 0, blocks));
-}
 
 inline std::string probe_command_line(const char* cmd) {
   std::FILE* fp = os::popen_cmd(cmd, "r");
@@ -92,17 +79,6 @@ inline bool is_dir_writable(const std::filesystem::path& dir) {
   return false;
 }
 
-inline std::string checkpoint_tag(std::string_view filename) {
-  const std::string low = parse::ascii_lower(filename);
-  if (low.find("nvfp4") != std::string::npos || low.find("fp4") != std::string::npos) return "NVFP4";
-  if (low.find("w4a4") != std::string::npos) return "W4A4";
-  if (low.find("w4a8") != std::string::npos) return "W4A8";
-  if (low.find("int4") != std::string::npos) return "INT4";
-  if (low.find("int8") != std::string::npos) return "INT8";
-  if (low.find("fp8") != std::string::npos) return "FP8";
-  return "BF16";
-}
-
 inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> active_roots) {
   namespace fs = std::filesystem;
   if (active_roots.empty()) return;
@@ -112,45 +88,34 @@ inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> activ
     const fs::path diff_dir = rt.dir / "diffusion_models";
     if (!fs::is_directory(diff_dir, d_ec)) continue;
     for (const auto& entry : fs::directory_iterator(diff_dir, d_ec)) {
-      std::error_code f_ec;
-      if (!fs::is_regular_file(entry.path(), f_ec)) continue;
-      const std::string name = entry.path().filename().string(), low = parse::ascii_lower(name);
-      if (!low.ends_with(".safetensors") || low.find("minimax") == std::string::npos || low.find("h3") == std::string::npos)
-        continue;
+      if (!is_probeable_model_entry(entry.path())) continue;
+      const auto probed = engine::probe_model(entry.path());
+      if (!probed || !probed->family) continue;
+      const std::string name = entry.path().filename().string();
       const auto [it, inserted] = ckpt_idx.emplace(name, r.checkpoints.size());
       if (inserted) {
-        const std::uint64_t sz = f_ec ? 0ull : std::uint64_t(fs::file_size(entry.path(), f_ec));
-        r.checkpoints.push_back({name, checkpoint_tag(name), sz, rt.source ? rt.source : "", {}});
+        r.checkpoints.push_back({
+            name,
+            probed->spec.family ? std::string(probed->spec.family) : std::string(probed->family->name),
+            checkpoint_format_label(name),
+            probed->total_bytes,
+            rt.source ? rt.source : "",
+            {},
+            probed->spec.supports_video,
+            probed->spec.supports_audio,
+        });
       } else {
         r.checkpoints[it->second].shadows.push_back(entry.path().string());
       }
     }
   }
   std::sort(r.checkpoints.begin(), r.checkpoints.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
-  auto has_in_roots = [&](std::string_view folder, const fs::path& file) {
-    std::error_code f_ec;
-    for (const parse::ModelRoot& rt : active_roots)
-      if (fs::is_regular_file(rt.dir / folder / file, f_ec)) return true;
-    return false;
-  };
-  const engine::Options def{};
-  const fs::path te_found = engine::find_default_text_encoder(active_roots, r.cc == 120 || r.cc == 121);
-  std::error_code te_ec;
-  r.has_text_encoder = (!te_found.parent_path().empty() && fs::is_regular_file(te_found, te_ec)) ||
-                       has_in_roots("text_encoders", def.text_encoder);
-  r.has_video_vae_dec = has_in_roots("vae", def.video_vae_decode);
-  r.has_video_vae_enc = has_in_roots("vae", def.video_vae) || r.has_video_vae_dec;
-  if (r.has_video_vae_dec) r.video_vae_dec_file = def.video_vae_decode.filename().string();
-  if (const fs::path img_vae = engine::find_default_image_vae(active_roots); !img_vae.empty())
-    r.image_vae_file = img_vae.filename().string();
-  r.has_audio_vae = has_in_roots("vae", def.audio_vae);
 }
 
 inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem::path& models_override = {}) {
   namespace fs = std::filesystem;
   DoctorReport r;
   r.device = device;
-  for (auto& [gb, blocks] : r.resident_by_gb) blocks = estimate_resident_blocks(gb);
 
   int count = 0;
   if (cudaGetDeviceCount(&count) == cudaSuccess && count > 0 && device >= 0 && device < count &&
@@ -170,7 +135,6 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
   r.ffmpeg_version = probe_command_line("ffmpeg -version 2>&1");
   r.ffmpeg_ok = !r.ffmpeg_version.empty();
   r.ffprobe_ok = !probe_command_line("ffprobe -version 2>&1").empty();
-  r.codec_gazer = engine::has_codec_gazer();
   r.preset_path = engine::find_default_preset(os::executable_dir());
   const auto active_roots = parse::model_search_roots(models_override);
   r.models_dir = parse::resolve_models_dir(models_override);
@@ -180,11 +144,6 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
     for (const parse::ModelRoot& rt : active_roots)
       r.roots.push_back({rt.dir, rt.source ? rt.source : "", fs::is_directory(rt.dir, rt_ec)});
   }
-  try {
-    r.act_scales_path = quant::resolve_act_scales(
-        {}, {}, {.primary_filename = "h3-act-scales.safetensors", .fallback_filename = {}, .model_label = "H3"},
-        nullptr, active_roots);
-  } catch (...) {}
 
   scan_models(r, active_roots);
 
@@ -197,7 +156,7 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
       if (!fs::is_regular_file(entry.path(), f_ec)) continue;
       if (!entry.path().filename().string().ends_with(".safetensors")) continue;
       const std::uint64_t sz = f_ec ? 0ull : std::uint64_t(fs::file_size(entry.path(), f_ec));
-      r.cache_keys.push_back({entry.path().stem().string(), "W4A4", sz});
+      r.cache_keys.push_back({entry.path().stem().string(), "", "W4A4", sz});
     }
     std::sort(r.cache_keys.begin(), r.cache_keys.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
   } else if (r.cache_dir.has_parent_path()) {
@@ -211,30 +170,33 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
 namespace doctor {
 
 inline nlohmann::json to_json(const DoctorReport& r) {
-  nlohmann::json res_map = nlohmann::json::object(), ckpts = nlohmann::json::array(),
-                 keys = nlohmann::json::array(), roots = nlohmann::json::array();
-  for (const auto& [gb, blks] : r.resident_by_gb) res_map[std::to_string(gb) + "gb"] = blks;
+  nlohmann::json ckpts = nlohmann::json::array(), keys = nlohmann::json::array(), roots = nlohmann::json::array();
   for (const auto& rt : r.roots) roots.push_back({{"path", rt.path.string()}, {"source", rt.source}, {"exists", rt.exists}});
   for (const auto& c : r.checkpoints) {
-    nlohmann::json item = {{"name", c.name}, {"format", c.tag}, {"bytes", c.bytes}};
+    nlohmann::json item = {
+        {"name", c.name},
+        {"family", c.family},
+        {"format", c.tag},
+        {"bytes", c.bytes},
+        {"capabilities", {{"image", true}, {"video", c.supports_video}, {"audio", c.supports_audio}}},
+    };
     if (!c.source.empty()) item["source"] = c.source;
     if (!c.shadows.empty()) item["shadows"] = c.shadows;
     ckpts.push_back(std::move(item));
   }
   for (const auto& k : r.cache_keys) keys.push_back({{"key", k.name}, {"bytes", k.bytes}});
   return {
-      {"ok", r.is_healthy()}, {"abi_version", h3_abi_version()},
-      {"gpu", {{"ok", r.cuda_ok}, {"device", r.device}, {"name", r.gpu_name}, {"cc", r.cc}, {"support", r.support_status},
-               {"vram_free_mb", r.vram_free_bytes >> 20}, {"vram_total_mb", r.vram_total_bytes >> 20},
-               {"driver_version", r.driver_version}, {"runtime_version", r.runtime_version}, {"max_resident_blocks", res_map}}},
+      {"ok", r.is_healthy()},
+      {"abi_version", h3_abi_version()},
+      {"gpu", {{"ok", r.cuda_ok}, {"device", r.device}, {"name", r.gpu_name}, {"cc", r.cc},
+               {"support", r.support_status}, {"vram_free_mb", r.vram_free_bytes >> 20},
+               {"vram_total_mb", r.vram_total_bytes >> 20}, {"driver_version", r.driver_version},
+               {"runtime_version", r.runtime_version}}},
       {"host", {{"ram_total_mb", r.ram_total_bytes >> 20}, {"ram_avail_mb", r.ram_avail_bytes >> 20}}},
-      {"media", {{"ffmpeg", r.ffmpeg_ok}, {"ffprobe", r.ffprobe_ok}, {"codec_gazer", r.codec_gazer},
-                 {"version", r.ffmpeg_version}}},
-      {"assets", {{"default_preset", r.preset_path.string()}, {"act_scales", r.act_scales_path.string()}}},
-      {"models", {{"dir", r.models_dir.string()}, {"write_dir", r.write_dir.string()}, {"roots", roots},
-                  {"checkpoints", ckpts}, {"text_encoder", r.has_text_encoder},
-                  {"video_vae_enc", r.has_video_vae_enc}, {"video_vae_dec", r.has_video_vae_dec},
-                  {"video_vae_dec_file", r.video_vae_dec_file}, {"image_vae", r.image_vae_file}, {"audio_vae", r.has_audio_vae}}},
+      {"media", {{"ffmpeg", r.ffmpeg_ok}, {"ffprobe", r.ffprobe_ok}, {"version", r.ffmpeg_version}}},
+      {"assets", {{"default_preset", r.preset_path.string()}}},
+      {"models", {{"dir", r.models_dir.string()}, {"write_dir", r.write_dir.string()},
+                  {"roots", roots}, {"checkpoints", ckpts}}},
       {"cache", {{"dir", r.cache_dir.string()}, {"writable", r.cache_writable}, {"keys", keys}}},
   };
 }
@@ -259,12 +221,7 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
   out += row(1, "gpu", r.cuda_ok ? std::format("{} (sm_{}){}{} / {} free{}{}", r.gpu_name, r.cc, sep,
                                                fmt_gb(r.vram_free_bytes), fmt_gb(r.vram_total_bytes), sep, r.support_status)
                                  : std::string("not detected (CUDA device unavailable)"));
-  std::string res_str;
-  for (std::size_t i = 0; i < r.resident_by_gb.size(); ++i)
-    res_str += (i ? std::string(sep) : std::string{}) +
-               std::format("{}GB {}/{}", r.resident_by_gb[i].first, r.resident_by_gb[i].second, model::block_count);
-  out += row(2, "residency", res_str);
-  out += row(3, "host", r.ram_total_bytes > 0 ? std::format("{} / {} free RAM", fmt_gb(r.ram_avail_bytes), fmt_gb(r.ram_total_bytes)) : "unknown");
+  out += row(2, "host", r.ram_total_bytes > 0 ? std::format("{} / {} free RAM", fmt_gb(r.ram_avail_bytes), fmt_gb(r.ram_total_bytes)) : "unknown");
   std::string roots_str;
   for (std::size_t i = 0; i < r.roots.size(); ++i) {
     if (i) roots_str += ", ";
@@ -272,27 +229,28 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
   }
   if (roots_str.empty()) roots_str = r.models_dir.string();
   const std::string write_part = r.write_dir.empty() ? std::string{} : (std::string(sep) + "write=" + r.write_dir.string());
-  out += row(4, "models",
+  out += row(3, "models",
              roots_str.empty()
                  ? std::string("not found (create ~/.tela/models/{diffusion_models,text_encoders,vae,loras}, set TELA_MODELS / COMFYUI_MODELS, or pass --models <dir>)")
-                 : std::format("{}{}{}{} H3 checkpoints{}text={} vae_enc={} vae_dec={} image_vae={} audio={}",
-                               roots_str, write_part, sep, r.checkpoints.size(), sep,
-                               r.has_text_encoder ? "ok" : "missing", r.has_video_vae_enc ? "ok" : "missing",
-                               r.has_video_vae_dec ? (r.video_vae_dec_file.empty() ? "ok" : r.video_vae_dec_file) : "missing",
-                               r.image_vae_file.empty() ? "none (optional: Comfy-Org/MiniMax-H3-Image vae/minimax_h3_image_vae_fp16.safetensors)" : r.image_vae_file, r.has_audio_vae ? "ok" : "missing"));
+                 : std::format("{}{}{}{} checkpoints", roots_str, write_part, sep, r.checkpoints.size()));
   if (!r.checkpoints.empty()) {
     std::string list;
     const std::size_t show = std::min<std::size_t>(r.checkpoints.size(), 4);
     for (std::size_t i = 0; i < show; ++i) {
       const auto& c = r.checkpoints[i];
+      std::string caps = "image";
+      if (c.supports_video) caps += "+video";
+      if (c.supports_audio) caps += "+audio";
       std::string sh;
       for (std::size_t j = 0; j < c.shadows.size(); ++j) sh += (j ? ", " : " (shadows ") + c.shadows[j];
       if (!sh.empty()) sh += ")";
       list += (i ? std::string(sep) : std::string{}) +
-              std::format("{} [{} {}{}]{}", c.name, c.tag, fmt_gb(c.bytes), c.source.empty() ? "" : (" " + c.source), sh);
+              std::format("{} [{}{}{}{}{}{}{}{}]{}", c.name, c.family.empty() ? "unknown" : c.family,
+                          sep, c.tag, sep, fmt_gb(c.bytes), sep, caps,
+                          c.source.empty() ? "" : (std::string(sep) + c.source), sh);
     }
     if (r.checkpoints.size() > show) list += std::format(" (+{} more)", r.checkpoints.size() - show);
-    out += row(5, "weights", list);
+    out += row(4, "weights", list);
   }
   std::uint64_t cache_bytes = 0;
   for (const auto& k : r.cache_keys) cache_bytes += k.bytes;
@@ -305,13 +263,12 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
     if (r.cache_keys.size() > show) cache_str += ", ...";
     cache_str += "]";
   }
-  out += row(6, "w4a4 cache", cache_str);
-  out += row(7, "assets", std::format("preset={}{}act_scales={}", r.preset_path.empty() ? "none" : r.preset_path.string(), sep,
-                                      r.act_scales_path.empty() ? "missing" : r.act_scales_path.filename().string()));
+  out += row(5, "cache", cache_str);
+  out += row(6, "assets", std::format("preset={}", r.preset_path.empty() ? "none" : r.preset_path.string()));
   const std::string ff_short = r.ffmpeg_ok ? r.ffmpeg_version.substr(0, r.ffmpeg_version.find(" Copyright")) : "missing";
-  out += row(8, "media", std::format("ffmpeg={} ({}ffprobe={}{}codec_gazer={})", r.ffmpeg_ok ? "ok" : "missing",
+  out += row(7, "media", std::format("ffmpeg={} ({}ffprobe={})", r.ffmpeg_ok ? "ok" : "missing",
                                      r.ffmpeg_ok ? ff_short + std::string(sep) : std::string{},
-                                     r.ffprobe_ok ? "ok" : "missing", sep, r.codec_gazer ? "ok" : "missing"));
+                                     r.ffprobe_ok ? "ok" : "missing"));
   return out;
 }
 

@@ -507,4 +507,18 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text) const {
   return out;
 }
 
+std::optional<std::int32_t> Tokenizer::find_special_id(std::string_view token) const {
+  for (const auto& [tok, id] : added_) {
+    if (tok == token) return id;
+  }
+  if (const auto it = vocab_.find(std::string(token)); it != vocab_.end()) return it->second;
+  return std::nullopt;
+}
+
+std::int32_t Tokenizer::special_id(std::string_view token) const {
+  const auto id = find_special_id(token);
+  if (!id) throw std::runtime_error("tokenizer: missing special token " + std::string(token));
+  return *id;
+}
+
 }

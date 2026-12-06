@@ -1,8 +1,8 @@
 #include "check.h"
-#include "engine/codecopsd.h"
-#include "engine/options.h"
-#include "engine/stages.h"
-#include "layout/layout.h"
+#include "models/h3/codecopsd.h"
+#include "models/h3/layout.h"
+#include "models/h3/options.h"
+#include "models/h3/stages.h"
 #include "plan/plan.h"
 
 #include <filesystem>
@@ -32,25 +32,25 @@ std::vector<std::uint8_t> read_bytes(const fs::path& p) {
 void test_options() {
   {
     const std::vector<std::string_view> args = {"ref-tokens=codec"};
-    const Options o = engine::parse(args);
+    const model::Options o = model::parse(args);
     require(o.codec_opsd.is_enabled && o.codec_opsd.video_drop.has_value() && *o.codec_opsd.video_drop == 0.70f, "ref-tokens=codec");
     require(o.codec_opsd.is_vlm_drop, "default vlm_drop=true");
   }
   {
     const std::vector<std::string_view> args = {"ref-tokens=codec:0.5", "ref-vlm-drop=off", "lora=none"};
-    const Options o = engine::parse(args);
+    const model::Options o = model::parse(args);
     require(o.codec_opsd.is_enabled && *o.codec_opsd.video_drop == 0.5f, "ref-tokens=codec:0.5");
     require(!o.codec_opsd.is_vlm_drop, "ref-vlm-drop=off");
     require(o.codec_opsd.lora.empty(), "lora=none");
   }
   {
     const std::vector<std::string_view> args = {"ref-tokens=codec:threshold"};
-    const Options o = engine::parse(args);
+    const model::Options o = model::parse(args);
     require(o.codec_opsd.is_enabled && !o.codec_opsd.video_drop.has_value(), "ref-tokens=codec:threshold");
   }
   for (const std::string_view bad : {"ref-tokens=codec:1.5", "codec-opsd=on", "codec-opsd-vlm=off", "codec-opsd-lora=off"}) {
     const std::vector<std::string_view> arg = {bad};
-    require(!check::error_of([&] { (void)engine::parse(arg); }).empty(), std::string(bad) + " must throw");
+    require(!check::error_of([&] { (void)model::parse(arg); }).empty(), std::string(bad) + " must throw");
   }
 }
 
@@ -125,7 +125,7 @@ void test_sparse_pack_and_spark() {
               "target video RoPE must stay unchanged");
   }
 
-  const plan::SparkOrder spark = plan::spark::order(sparse_req.layout);
+  const plan::SparkOrder spark = plan::spark::order(sparse_req.layout.plan);
   require(int(spark.rows.size()) == sparse_req.layout.rows, "spark order covers all rows");
   require(spark.sparse_rows == (sv.end - sv.begin) + g_kept, "spark sparse_rows = target video + kept guide");
 
@@ -286,7 +286,7 @@ void test_pcrg_three_tier() {
   ps.megapixels = double(gh) * gw / (1024.0 * 1024.0);
   ps.guide_megapixels = ps.megapixels;
   const model::Request req = pack(enc, in, ps);
-  const int reuse_at = plan::reusable_begin(req.layout);
+  const int reuse_at = plan::reusable_begin(req.layout.plan);
   require(reuse_at == req.layout.reusable_begin, "plan::reusable_begin preserves KEEP guide tokens before reusable tail");
   const int expected_tail = lt * asgn.cache_count + ph * pw;  // CACHE-KV guide + sheet
   require(req.layout.rows - reuse_at == expected_tail, "reusable tail holds exactly CACHE-KV guide + sheet");

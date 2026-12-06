@@ -1,10 +1,10 @@
 #include "check.h"
 #include "engine/inpaint.h"
-#include "engine/options.h"
-#include "engine/pack.h"
-#include "engine/stages.h"
 #include "models/h3/dit.h"
 #include "models/h3/dit_sampler.h"
+#include "models/h3/options.h"
+#include "models/h3/pack.h"
+#include "models/h3/stages.h"
 
 #include <algorithm>
 #include <cmath>
@@ -40,7 +40,7 @@ void test_mask_spec_and_options() {
 
   const std::vector<std::string_view> pairs = {
       "canvas=src.png", "mask=mask.png:invert:grow=6:feather=10", "denoise=0.5", "diff-diffusion=on", "facefix=on"};
-  const Options opts = engine::parse(pairs);
+  const model::Options opts = model::parse(pairs);
   check::require(opts.canvas == "src.png", "options parses canvas");
   check::require(opts.mask.path == "mask.png" && opts.mask.invert && opts.mask.grow_px == 6 && opts.mask.feather_px == 10,
                  "options parses mask modifiers");
@@ -49,12 +49,12 @@ void test_mask_spec_and_options() {
   check::require(opts.pack.is_facefix, "options parses facefix");
   check::require(!check::error_of([&] {
                    const std::vector<std::string_view> bad = {"denoise=0"};
-                   (void)engine::parse(bad);
+                   (void)model::parse(bad);
                  }).empty(),
                  "denoise=0 throws");
   check::require(!check::error_of([&] {
                    const std::vector<std::string_view> bad = {"denoise=1.2"};
-                   (void)engine::parse(bad);
+                   (void)model::parse(bad);
                  }).empty(),
                  "denoise>1 throws");
 }
@@ -83,7 +83,9 @@ void test_mask_ops_and_latent_reduction() {
   constexpr int frames = 22;
   std::vector<float> vid_mask(std::size_t(frames) * h * w, 0.f);
   vid_mask[(std::size_t(3) * h + 17) * w + 33] = 0.75f;
-  const std::vector<float> lat_mask = inpaint::reduce_mask_to_latent(vid_mask, frames, h, w);
+  std::vector<int> starts;
+  const std::vector<float> lat_mask =
+      inpaint::reduce_mask_to_latent(vid_mask, frames, h, w, h3_mask_grid(frames, starts));
   const int t_lat = latent_frames(frames), h_lat = h / 16, w_lat = w / 16;
   check::require(t_lat == 7 && lat_mask.size() == std::size_t(model::latent_channels) * t_lat * h_lat * w_lat,
                  "22f reduces to 7 latent frames across 24 channels");

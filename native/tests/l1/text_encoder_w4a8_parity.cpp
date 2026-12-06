@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "models/common/hessian.h"
+#include "models/h3/prompt_format.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "test_gpu_utils.h"
 
@@ -32,17 +33,18 @@ struct CosineStats {
 };
 
 CosineStats compare_states(const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bfloat16>& b) {
-  check::require(a.size() == b.size() && (a.size() % te::hidden) == 0, "hidden state shape mismatch");
-  const std::size_t rows = a.size() / te::hidden;
+  constexpr int k_hidden = te::Config::qwen3vl_32b().hidden;
+  check::require(a.size() == b.size() && (a.size() % k_hidden) == 0, "hidden state shape mismatch");
+  const std::size_t rows = a.size() / k_hidden;
   double g_dot = 0.0, g_na = 0.0, g_nb = 0.0, g_err = 0.0;
   std::size_t bad = 0;
   std::vector<double> rcos;
   rcos.reserve(rows);
   for (std::size_t r = 0; r < rows; ++r) {
     double dot = 0.0, na = 0.0, nb = 0.0;
-    for (int c = 0; c < te::hidden; ++c) {
-      const float xf = float(a[r * te::hidden + c]);
-      const float yf = float(b[r * te::hidden + c]);
+    for (int c = 0; c < k_hidden; ++c) {
+      const float xf = float(a[r * k_hidden + c]);
+      const float yf = float(b[r * k_hidden + c]);
       if (!std::isfinite(xf) || !std::isfinite(yf)) {
         ++bad;
         continue;
@@ -169,22 +171,23 @@ struct CalibCaptureCtx {
       "mlp.gate_up_proj",
       "mlp.down_proj",
   };
-  static constexpr int k_cols[4] = {te::hidden, te::q_heads * te::head_dim, te::hidden, te::ffn};
+  static constexpr te::Config k_cfg = te::Config::qwen3vl_32b();
+  static constexpr int k_cols[4] = {k_cfg.hidden, k_cfg.q_dim(), k_cfg.hidden, k_cfg.ffn};
 
   Arena sum_sq_arena;
-  double* d_sum_sq[te::layers][4] = {};
-  std::uint64_t row_counts[te::layers][4] = {};
+  double* d_sum_sq[k_cfg.layers][4] = {};
+  std::uint64_t row_counts[k_cfg.layers][4] = {};
   std::unique_ptr<model::hessian::Capture> hess_cap;
   bool capture_hess = false;
 
   explicit CalibCaptureCtx(const fs::path& hess_dir, bool want_hess) : capture_hess(want_hess) {
     std::size_t total_doubles = 0;
-    for (int l = 0; l < te::layers; ++l)
+    for (int l = 0; l < k_cfg.layers; ++l)
       for (int p = 0; p < 4; ++p) total_doubles += static_cast<std::size_t>(k_cols[p]);
     sum_sq_arena.resize(total_doubles * sizeof(double));
     CUDA_CHECK(cudaMemset(sum_sq_arena.at(0), 0, total_doubles * sizeof(double)));
     auto* cur = reinterpret_cast<double*>(sum_sq_arena.at(0));
-    for (int l = 0; l < te::layers; ++l) {
+    for (int l = 0; l < k_cfg.layers; ++l) {
       for (int p = 0; p < 4; ++p) {
         d_sum_sq[l][p] = cur;
         cur += k_cols[p];
@@ -196,8 +199,8 @@ struct CalibCaptureCtx {
       cfg.group_names = {"all"};
       cfg.reservoir_tokens = 0;
       cfg.save_safetensors = false;
-      cfg.layers.reserve(std::size_t(te::layers) * 3);
-      for (int l = 0; l < te::layers; ++l) {
+      cfg.layers.reserve(std::size_t(k_cfg.layers) * 3);
+      for (int l = 0; l < k_cfg.layers; ++l) {
         const std::string pfx = "model.layers." + std::to_string(l) + ".";
         for (int p = 0; p < 3; ++p) cfg.layers.push_back({pfx + k_projs[p], l, k_cols[p]});
       }
@@ -220,10 +223,10 @@ struct CalibCaptureCtx {
     CUDA_CHECK(cudaStreamSynchronize(stream));
     std::vector<std::vector<__nv_bfloat16>> bufs;
     std::vector<std::pair<std::string, TensorView>> views;
-    bufs.reserve(std::size_t(te::layers) * 4);
-    views.reserve(std::size_t(te::layers) * 4);
+    bufs.reserve(std::size_t(k_cfg.layers) * 4);
+    views.reserve(std::size_t(k_cfg.layers) * 4);
     std::vector<double> host_sq;
-    for (int l = 0; l < te::layers; ++l) {
+    for (int l = 0; l < k_cfg.layers; ++l) {
       const std::string pfx = "model.layers." + std::to_string(l) + ".";
       for (int p = 0; p < 4; ++p) {
         const int cols = k_cols[p];
@@ -256,13 +259,16 @@ void run_capture(const fs::path& int8_path, const fs::path& tok_dir, const fs::p
                  cudaStream_t stream) {
   fs::create_directories(out_dir);
   const auto t0 = std::chrono::steady_clock::now();
-  auto enc = te::open(int8_path, tok_dir, te::WeightPrecision::int8);
+  auto enc = te::open(
+      int8_path, tok_dir,
+      te::OpenOptions{.precision = te::WeightPrecision::int8, .added_tokens = model::prompt_format::added_tokens()});
   CalibCaptureCtx cap(out_dir / "hessians", want_hess);
   te::detail::set_act_observer(*enc, {&CalibCaptureCtx::on_observe, &cap});
 
   const auto clips = calib_clips();
   for (std::size_t i = 0; i < clips.size(); ++i) {
-    (void)te::encode(*enc, std::span<const te::Picture>{}, std::span(&clips[i], 1), std::nullopt, stream, false);
+    (void)model::prompt_format::encode(*enc, std::span<const te::Picture>{}, std::span(&clips[i], 1), std::nullopt,
+                                       stream, false);
   }
   const char* ppm_dir_env = std::getenv("H3_TE_CALIB_PPM_DIR");
   bool used_real_imgs = false;
@@ -284,7 +290,7 @@ void run_capture(const fs::path& int8_path, const fs::path& tok_dir, const fs::p
       if (!load_ppm_rgb(ppms[i], w, h, rgb)) continue;
       const te::Picture sheet{rgb.data(), h, w, {}};
       const te::Clip mm{.prompt = mm_prompts[i % mm_prompts.size()], .standalone_audio_count = (i % 2 == 0) ? 1 : 0};
-      (void)te::encode(*enc, sheet, std::span(&mm, 1), std::nullopt, stream, false);
+      (void)model::prompt_format::encode(*enc, sheet, std::span(&mm, 1), std::nullopt, stream, false);
       used_real_imgs = true;
     }
   }
@@ -299,8 +305,8 @@ void run_capture(const fs::path& int8_path, const fs::path& tok_dir, const fs::p
     const te::Clip mm2{
         .prompt = "A crisp editorial still preserving the color palette and textures of <Picture 1> under overcast studio light.",
         .standalone_audio_count = 0};
-    (void)te::encode(*enc, sheet1, std::span(&mm1, 1), std::nullopt, stream, false);
-    (void)te::encode(*enc, sheet2, std::span(&mm2, 1), std::nullopt, stream, false);
+    (void)model::prompt_format::encode(*enc, sheet1, std::span(&mm1, 1), std::nullopt, stream, false);
+    (void)model::prompt_format::encode(*enc, sheet2, std::span(&mm2, 1), std::nullopt, stream, false);
   }
 
   const fs::path scales_path = out_dir / "qwen3vl-act-scales.safetensors";
@@ -329,12 +335,15 @@ EvalResult evaluate_checkpoint(const fs::path& ckpt_path, const fs::path& tok_di
                                const te::Prompt& oracle_mm, cudaStream_t stream) {
   EvalResult r;
   const auto t0 = std::chrono::steady_clock::now();
-  auto enc = te::open(ckpt_path, tok_dir, te::WeightPrecision::w4a8);
+  auto enc = te::open(
+      ckpt_path, tok_dir,
+      te::OpenOptions{.precision = te::WeightPrecision::w4a8, .added_tokens = model::prompt_format::added_tokens()});
   r.load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
   for (std::size_t i = 0; i < clips.size(); ++i) {
     const auto te0 = std::chrono::steady_clock::now();
-    auto batch = te::encode(*enc, std::span<const te::Picture>{}, std::span(&clips[i], 1), std::nullopt, stream, false);
+    auto batch = model::prompt_format::encode(*enc, std::span<const te::Picture>{}, std::span(&clips[i], 1),
+                                              std::nullopt, stream, false);
     const double enc_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - te0).count();
     const CosineStats st = compare_states(batch.prompts[0].states, oracle_text[i].states);
     r.mean_global_cos += st.global_cos / double(clips.size());
@@ -348,7 +357,7 @@ EvalResult evaluate_checkpoint(const fs::path& ckpt_path, const fs::path& tok_di
                 i, batch.prompts[0].tags.size(), st.global_cos, st.median_row_cos, st.min_row_cos, st.rel_l2, enc_s);
   }
   {
-    auto batch = te::encode(*enc, eval_sheet, std::span(&eval_mm_clip, 1), std::nullopt, stream, false);
+    auto batch = model::prompt_format::encode(*enc, eval_sheet, std::span(&eval_mm_clip, 1), std::nullopt, stream, false);
     const CosineStats st = compare_states(batch.prompts[0].states, oracle_mm.states);
     r.vision_global_cos = st.global_cos;
     r.vision_med_row_cos = st.median_row_cos;
@@ -408,16 +417,20 @@ int main() {
     te::Prompt oracle_mm;
     {
       const auto t0 = std::chrono::steady_clock::now();
-      auto enc_i8 = te::open(int8_path, tok_dir, te::WeightPrecision::int8);
+      auto enc_i8 = te::open(
+          int8_path, tok_dir,
+          te::OpenOptions{.precision = te::WeightPrecision::int8, .added_tokens = model::prompt_format::added_tokens()});
       const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       double sum_enc = 0.0;
       for (const te::Clip& clip : clips) {
         const auto te0 = std::chrono::steady_clock::now();
-        auto batch = te::encode(*enc_i8, std::span<const te::Picture>{}, std::span(&clip, 1), std::nullopt, stream, false);
+        auto batch = model::prompt_format::encode(*enc_i8, std::span<const te::Picture>{}, std::span(&clip, 1),
+                                                  std::nullopt, stream, false);
         sum_enc += std::chrono::duration<double>(std::chrono::steady_clock::now() - te0).count();
         oracle_text.push_back(std::move(batch.prompts[0]));
       }
-      auto mm_batch = te::encode(*enc_i8, eval_sheet, std::span(&eval_mm_clip, 1), std::nullopt, stream, false);
+      auto mm_batch =
+          model::prompt_format::encode(*enc_i8, eval_sheet, std::span(&eval_mm_clip, 1), std::nullopt, stream, false);
       oracle_mm = std::move(mm_batch.prompts[0]);
       std::printf("ORACLE INT8: size=%.2f GB load_s=%.2f mean_enc_s=%.2f\n",
                   double(fs::file_size(int8_path)) / 1e9, load_s, sum_enc / double(clips.size()));

@@ -6,7 +6,7 @@
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
-#include "layout/layout.h"
+#include "models/h3/layout.h"
 #include "lora/lora.h"
 #include "lora/ref_branch.h"
 #include "models/common/sampler.h"
@@ -277,9 +277,10 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
 Block rebase_block(const Block& src, std::uintptr_t old_base, std::uintptr_t new_base);
 
 void run_block(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
-               const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream);
+               const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
+               const layout::Layout* h3_layout = nullptr);
 void run_block(Model& model, const plan::Position& at, const Modulation& mod, const plan::Settings& attention,
-               __nv_bfloat16* h, cudaStream_t stream);
+               __nv_bfloat16* h, cudaStream_t stream, const layout::Layout* h3_layout = nullptr);
 
 void evaluate(Model& model, const Request& request, int step, const plan::Settings& attention, const float* x_in,
               float* denoised, cudaStream_t stream);

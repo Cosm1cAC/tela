@@ -1,6 +1,7 @@
 #include "check.h"
-#include "engine/options.h"
-#include "engine/stages.h"
+#include "core/safetensors.h"
+#include "models/h3/options.h"
+#include "models/h3/stages.h"
 #include "serve.h"
 
 #include <atomic>
@@ -17,9 +18,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-engine::Options parse_opts(std::initializer_list<std::string_view> pairs, engine::Options base = {}) {
+model::Options parse_opts(std::initializer_list<std::string_view> pairs, model::Options base = {}) {
   std::vector<std::string_view> v(pairs);
-  return engine::parse(v, std::move(base));
+  return model::parse(v, std::move(base));
 }
 
 void expect_err(const std::function<void()>& fn, std::string_view needle, const std::string& label) {
@@ -59,14 +60,69 @@ struct TempDirGuard {
   }
 };
 
+void write_stub_safetensors(const fs::path& path, std::initializer_list<std::string_view> keys, std::size_t elems = 4) {
+  std::vector<std::uint16_t> w(elems, 0x3f80);
+  const TensorView tv{Dtype::bf16, {1, static_cast<std::int64_t>(elems)},
+                      reinterpret_cast<const std::byte*>(w.data()), w.size() * 2};
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  tensors.reserve(keys.size());
+  for (std::string_view k : keys) tensors.emplace_back(std::string(k), tv);
+  write_safetensors(path, tensors);
+}
+
+void test_serve_option_isolation() {
+  cli::ServeOptionPolicy policy;
+  const std::vector<std::string> startup_opts = {
+      "checkpoint=/models/a_h3.safetensors",
+      "vram-budget=12gb",
+      "spark=on",
+      "quant=vae-video-dec=int8",
+      "lora=ref_opsd.safetensors:0.5:ref",
+  };
+  cli::partition_startup_options(startup_opts, policy);
+  policy.startup_checkpoint = "/models/a_h3.safetensors";
+  policy.startup_family = "h3";
+
+  const std::vector<std::string> eff_a1 =
+      cli::build_effective_options(policy, policy.startup_checkpoint, "h3", {});
+  const auto has = [](const std::vector<std::string>& v, std::string_view needle) {
+    return std::find(v.begin(), v.end(), needle) != v.end();
+  };
+  check::require(has(eff_a1, "preload-codecs=on") && has(eff_a1, "vram-budget=12gb") &&
+                     has(eff_a1, "checkpoint=/models/a_h3.safetensors") && has(eff_a1, "spark=on") &&
+                     has(eff_a1, "quant=vae-video-dec=int8") &&
+                     has(eff_a1, "lora=ref_opsd.safetensors:0.5:ref"),
+                 "request A keeps global options and startup family options");
+
+  const std::vector<std::string> job_b_opts = {"checkpoint=b_mock.safetensors", "steps=20"};
+  const std::vector<std::string> eff_b =
+      cli::build_effective_options(policy, "/models/b_mock.safetensors", "mock_image", job_b_opts);
+  check::require(has(eff_b, "vram-budget=12gb") && has(eff_b, "checkpoint=/models/b_mock.safetensors") &&
+                     has(eff_b, "steps=20") && !has(eff_b, "spark=on") &&
+                     !has(eff_b, "quant=vae-video-dec=int8") &&
+                     !has(eff_b, "lora=ref_opsd.safetensors:0.5:ref") &&
+                     !has(eff_b, "checkpoint=b_mock.safetensors"),
+                 "request B gets global options + resolved checkpoint B with zero leaked H3 startup options");
+
+  const std::vector<std::string> eff_a2 =
+      cli::build_effective_options(policy, policy.startup_checkpoint, "h3", {});
+  check::require(eff_a2 == eff_a1 && eff_a2 != eff_b,
+                 "returning to default A restores spark=on and differs from B last_options");
+}
+
 void test_openai_router() {
   TempDirGuard tmp("tela_test_serve");
   const fs::path models_dir = tmp.dir / "models";
   const fs::path diff_dir = models_dir / "diffusion_models";
   fs::create_directories(diff_dir);
-  cli::write_binary_file(diff_dir / "minimax-h3-ref2va-int4.safetensors", "abcd");
-  cli::write_binary_file(diff_dir / "viggle_remake_swap_pruned_int8_convrot.safetensors", "efghij");
-  cli::write_binary_file(diff_dir / "unrelated_flux_dev.safetensors", "ignored");
+  write_stub_safetensors(diff_dir / "minimax-h3-ref2va-int4.safetensors",
+                         {"blocks.0.attn.qkv_proj.weight", "audio_patch_proj.weight"}, 4);
+  write_stub_safetensors(diff_dir / "minimax-h3-image-only-bf16.safetensors",
+                         {"blocks.0.attn.qkv_proj.weight"}, 4);
+  write_stub_safetensors(diff_dir / "viggle_remake_swap_pruned_int8_convrot.safetensors",
+                         {"blocks.0.attn.qkv_proj.weight", "audio_patch_proj.weight"}, 6);
+  write_stub_safetensors(diff_dir / "unrelated_flux_dev.safetensors",
+                         {"flux_double_blocks.0.weight"}, 4);
 
   const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0d" "IHDR", 16);
   const std::string fake_mp4("\x00\x00\x00\x18" "ftypmp42\x00\x00\x00\x00mp42", 20);
@@ -152,19 +208,43 @@ void test_openai_router() {
     const cli::HttpResponse res = router.dispatch(make_req("GET", "/v1/models"));
     check::require(res.status == 200, "GET /v1/models status 200");
     const auto j = nlohmann::json::parse(res.body);
-    check::require(j["object"] == "list" && j["data"].size() == 2, "GET /v1/models filters H3/Viggle checkpoints");
-    check::require(j["data"][0]["id"] == "minimax-h3-ref2va-int4.safetensors" && j["data"][0]["format"] == "INT4" &&
-                       j["data"][0]["bytes"] == 4,
-                   "GET /v1/models first entry");
-    check::require(j["data"][1]["id"] == "viggle_remake_swap_pruned_int8_convrot.safetensors" &&
-                       j["data"][1]["format"] == "INT8",
-                   "GET /v1/models second entry");
+    check::require(j["object"] == "list" && j["data"].size() == 3,
+                   "GET /v1/models probes supported checkpoints and ignores unrelated flux");
+    check::require(j["data"][0]["id"] == "minimax-h3-image-only-bf16.safetensors" &&
+                       j["data"][0]["family"] == "h3" && j["data"][0]["format"] == "BF16" &&
+                       j["data"][0]["capabilities"]["image"] == true &&
+                       j["data"][0]["capabilities"]["video"] == false &&
+                       j["data"][0]["capabilities"]["audio"] == false &&
+                       j["data"][0]["default_fps"] == 0.0,
+                   "GET /v1/models image-only entry reports capabilities");
+    check::require(j["data"][1]["id"] == "minimax-h3-ref2va-int4.safetensors" &&
+                       j["data"][1]["family"] == "h3" && j["data"][1]["format"] == "INT4" &&
+                       j["data"][1]["bytes"].get<std::uint64_t>() > 0 &&
+                       j["data"][1]["capabilities"]["video"] == true &&
+                       j["data"][1]["capabilities"]["audio"] == true &&
+                       j["data"][1]["default_fps"] == 24.0,
+                   "GET /v1/models H3 video entry");
+    check::require(j["data"][2]["id"] == "viggle_remake_swap_pruned_int8_convrot.safetensors" &&
+                       j["data"][2]["family"] == "h3" && j["data"][2]["format"] == "INT8",
+                   "GET /v1/models Viggle entry");
 
     const cli::HttpResponse one = router.dispatch(make_req("GET", "/v1/models/minimax-h3-ref2va-int4.safetensors"));
     check::require(one.status == 200 && nlohmann::json::parse(one.body)["object"] == "model", "GET /v1/models/{id} ok");
     const cli::HttpResponse miss = router.dispatch(make_req("GET", "/v1/models/does-not-exist"));
     check::require(miss.status == 404 && nlohmann::json::parse(miss.body)["error"]["type"] == "not_found_error",
                    "GET /v1/models/{id} 404");
+
+    const int calls_before_img_only = backend_calls.load();
+    const cli::HttpResponse no_vid = router.dispatch(make_req(
+        "POST", "/v1/videos",
+        R"({"prompt":"waves","model":"minimax-h3-image-only-bf16.safetensors","frames":22})"));
+    check::require(no_vid.status == 400 && nlohmann::json::parse(no_vid.body)["error"]["param"] == "model",
+                   "POST /v1/videos on image-only model returns synchronous HTTP 400 with param=model");
+    check::require(backend_calls.load() == calls_before_img_only,
+                   "sync HTTP 400 on image-only model never invokes backend.render");
+    const cli::HttpResponse empty_vids = router.dispatch(make_req("GET", "/v1/videos"));
+    check::require(nlohmann::json::parse(empty_vids.body)["data"].empty(),
+                   "sync HTTP 400 on image-only model never enqueues a video job");
   }
 
   {
@@ -208,8 +288,10 @@ void test_openai_router() {
 
     const cli::HttpResponse bad_n = router.dispatch(make_req("POST", "/v1/images/generations", R"({"prompt":"x","n":2})"));
     check::require(bad_n.status == 400 && nlohmann::json::parse(bad_n.body)["error"]["param"] == "n", "n!=1 rejected");
-    const cli::HttpResponse bad_sz = router.dispatch(make_req("POST", "/v1/images/generations", R"({"prompt":"x","size":"100x100"})"));
-    check::require(bad_sz.status == 400 && nlohmann::json::parse(bad_sz.body)["error"]["param"] == "size", "non-32 size rejected");
+    const cli::HttpResponse ok_16 = router.dispatch(make_req("POST", "/v1/images/generations", R"({"prompt":"x","size":"1008x1008"})"));
+    check::require(ok_16.status == 200 && last_job.size == "1008x1008", "non-32 positive size accepted at HTTP layer");
+    const cli::HttpResponse bad_sz = router.dispatch(make_req("POST", "/v1/images/generations", R"({"prompt":"x","size":"0x100"})"));
+    check::require(bad_sz.status == 400 && nlohmann::json::parse(bad_sz.body)["error"]["param"] == "size", "non-positive size rejected");
     const cli::HttpResponse bad_gl = router.dispatch(make_req("POST", "/v1/images/generations", R"({"prompt":"x","gpu_limit":5})"));
     check::require(bad_gl.status == 400 && nlohmann::json::parse(bad_gl.body)["error"]["param"] == "gpu_limit", "gpu_limit<10 rejected with 400");
     const cli::HttpResponse bad_gl2 = router.dispatch(make_req("POST", "/v1/videos", R"({"prompt":"x","gpu_limit":"bogus"})"));
@@ -318,11 +400,6 @@ void test_openai_router() {
     check::require(del.status == 200 && nlohmann::json::parse(del.body)["deleted"] == true && !fs::exists(mp4_on_disk),
                    "DELETE /v1/videos/{id} removes job and deletes temp MP4");
 
-    const cli::HttpResponse bad_wb = router.dispatch(make_req(
-        "POST", "/v1/videos", R"({"prompt":"waves","frames":22,"window_blend":"warmup:0"})"));
-    check::require(bad_wb.status == 400 && nlohmann::json::parse(bad_wb.body)["error"]["param"] == "window_blend",
-                   "POST /v1/videos returns HTTP 400 BadRequest on invalid window_blend");
-
     const cli::HttpResponse mv_json = router.dispatch(make_req(
         "POST", "/v1/videos",
         R"({"prompt":"Blend <Picture 1>, <Video 1>, and <Video 2>","refs":["v1.mp4","v2.mp4:0.5mp","sheet.png"],"frames":22})"));
@@ -406,8 +483,8 @@ void test_openai_router() {
     check::require(router.dispatch(make_req("DELETE", "/v1/videos/" + fid)).status == 200,
                    "DELETE removes failed video job");
 
-    check::require(router.dispatch(make_req("POST", "/v1/videos", R"({"prompt":"bad","frames":2})")).status == 400,
-                   "POST /v1/videos rejects frames < 5 synchronously");
+    check::require(router.dispatch(make_req("POST", "/v1/videos", R"({"prompt":"bad","frames":1})")).status == 400,
+                   "POST /v1/videos rejects frames < 2 synchronously");
   }
 
   {
@@ -439,9 +516,13 @@ void test_openai_router() {
     const fs::path comfy_m = tmp.dir / "mr_comfy";
     fs::create_directories(tela_m / "diffusion_models");
     fs::create_directories(comfy_m / "diffusion_models");
-    cli::write_binary_file(tela_m / "diffusion_models" / "minimax-h3-shared-int4.safetensors", "12345");
-    cli::write_binary_file(comfy_m / "diffusion_models" / "minimax-h3-shared-int4.safetensors", "123456789");
-    cli::write_binary_file(comfy_m / "diffusion_models" / "minimax-h3-comfy-int8.safetensors", "abcdef");
+    const fs::path tela_shared = tela_m / "diffusion_models" / "minimax-h3-shared-int4.safetensors";
+    write_stub_safetensors(tela_shared, {"blocks.0.attn.qkv_proj.weight", "audio_patch_proj.weight"}, 4);
+    const std::uint64_t tela_shared_bytes = fs::file_size(tela_shared);
+    write_stub_safetensors(comfy_m / "diffusion_models" / "minimax-h3-shared-int4.safetensors",
+                           {"blocks.0.attn.qkv_proj.weight", "audio_patch_proj.weight"}, 16);
+    write_stub_safetensors(comfy_m / "diffusion_models" / "minimax-h3-comfy-int8.safetensors",
+                           {"blocks.0.attn.qkv_proj.weight", "audio_patch_proj.weight"}, 4);
 
     cli::RenderJob captured;
     cli::RenderBackend mb;
@@ -466,7 +547,7 @@ void test_openai_router() {
                        mj["data"][0]["source"] == "comfyui",
                    "GET /v1/models lists comfyui fallback model with source");
     check::require(mj["data"][1]["id"] == "minimax-h3-shared-int4.safetensors" &&
-                       mj["data"][1]["source"] == "tela" && mj["data"][1]["bytes"] == 5,
+                       mj["data"][1]["source"] == "tela" && mj["data"][1]["bytes"] == tela_shared_bytes,
                    "GET /v1/models first root wins on collision");
 
     const cli::HttpResponse ok_comfy = mr_router.dispatch(make_req(
@@ -507,31 +588,31 @@ void test_openai_router() {
 int main() {
   return check::run("engine_serve", [] {
     const fs::path preset = fs::path(__FILE__).parent_path() / "../../presets/default.txt";
-    const engine::Options def{};
+    const model::Options def{};
     check::require(def.pack.audio_mode == engine::AudioMode::forced, "default audio_mode must be forced");
     check::require(!def.is_preload_codecs, "default preload_codecs must be false");
 
-    const engine::Options gen = parse_opts({"audio=generate", "preload_codecs=on"});
+    const model::Options gen = parse_opts({"audio=generate", "preload_codecs=on"});
     check::require(gen.pack.audio_mode == engine::AudioMode::generate && gen.is_preload_codecs, "audio=generate + preload_codecs");
 
-    const engine::Options none = parse_opts({"audio=NONE"});
+    const model::Options none = parse_opts({"audio=NONE"});
     check::require(none.pack.audio_mode == engine::AudioMode::none, "audio=NONE case-insensitive");
 
-    const engine::Options forced = parse_opts({"audio=none", "audio=forced"});
+    const model::Options forced = parse_opts({"audio=none", "audio=forced"});
     check::require(forced.pack.audio_mode == engine::AudioMode::forced, "audio=forced overrides none");
     expect_err([] { (void)parse_opts({"audio=invalid"}); }, "audio", "bad audio mode");
 
-    const engine::Options with_preset = parse_opts({"preset=" + preset.string()});
+    const model::Options with_preset = parse_opts({"preset=" + preset.string()});
     check::require(with_preset.loras.size() == 1, "preset has 1 lora");
-    const engine::Options cleared = parse_opts({"preset=" + preset.string(), "lora=none"});
+    const model::Options cleared = parse_opts({"preset=" + preset.string(), "lora=none"});
     check::require(cleared.loras.empty(), "--lora none must clear preset loras");
-    const engine::Options cleared_then_added = parse_opts({"preset=" + preset.string(), "lora=none", "lora=custom.safetensors:0.8"});
+    const model::Options cleared_then_added = parse_opts({"preset=" + preset.string(), "lora=none", "lora=custom.safetensors:0.8"});
     check::require(cleared_then_added.loras.size() == 1 && cleared_then_added.loras[0].path == "custom.safetensors" &&
                        cleared_then_added.loras[0].strength == 0.8f,
                    "--lora none followed by --lora keeps only new lora");
 
-    const engine::Options dirty = parse_opts({"audio=none", "megapixels=0.5"}, with_preset);
-    const engine::Options reset_back = parse_opts({"reset=on", "preset=" + preset.string()}, dirty);
+    const model::Options dirty = parse_opts({"audio=none", "megapixels=0.5"}, with_preset);
+    const model::Options reset_back = parse_opts({"reset=on", "preset=" + preset.string()}, dirty);
     check::require(reset_back.pack.audio_mode == engine::AudioMode::forced && reset_back.pack.megapixels == with_preset.pack.megapixels,
                    "reset=on must clear sticky per-request options");
     expect_err([] { (void)cli::parse_http_request("POST /render HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"); },
@@ -661,7 +742,12 @@ int main() {
       expect_err([] { (void)cli::parse_render_json(R"({"refs":["/a.png"],"prompt":"","out":"/o.mp4"})"); }, "prompt", "empty prompt");
       expect_err([] { (void)cli::parse_render_json(R"({"refs":["/a.png"],"prompt":"x","out":""})"); }, "out", "empty out");
       expect_err([] { (void)cli::parse_render_json(R"({"refs":["/a.png"],"prompt":"x","out":"/o.mp4","audio":"bogus"})"); }, "audio", "bad audio in JSON");
-      expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","sampler":"bogus"})"); }, "sampler", "unknown sampler in JSON");
+      expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","sampler":""})"); }, "sampler", "empty sampler in JSON");
+      {
+        const cli::RenderJob fm = cli::parse_render_json(R"({"prompt":"x","out":"/o.png","sampler":"FlowMatch"})");
+        check::require(fm.sampler == "flowmatch" && fm.options.size() == 1 && fm.options[0] == "sampler=flowmatch",
+                       "serve JSON forwards family-validated sampler identifiers");
+      }
 
       expect_err([] { (void)cli::parse_http_request("POST /render HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"); },
                  "duplicate Content-Length", "reject duplicate Content-Length");
@@ -705,10 +791,6 @@ int main() {
             R"({"prompt":"long","out":"/o.mp4","window_blend":"pin:22"})");
         check::require(wb2.options.size() == 1 && wb2.options[0] == "window_blend=pin:22",
                        "serve JSON forwards window_blend pin:22");
-        expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","window_blend":"warmup:0"})"); },
-                   "window-blend", "invalid window_blend warmup:0 rejected");
-        expect_err([] { (void)cli::parse_render_json(R"({"prompt":"x","out":"/o.mp4","window_blend":"pin:3"})"); },
-                   "window-blend", "invalid window_blend pin:3 rejected");
       }
       {
         const cli::RenderJob enc = cli::parse_render_json(
@@ -776,6 +858,7 @@ int main() {
       }
     }
 
+    test_serve_option_isolation();
     test_openai_router();
   });
 }

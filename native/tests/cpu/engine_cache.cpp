@@ -1,8 +1,8 @@
 #include "check.h"
-#include "engine/cache.h"
 #include "engine/media.h"
-#include "engine/request.h"
-#include "engine/stages.h"
+#include "models/h3/cache.h"
+#include "models/h3/request.h"
+#include "models/h3/stages.h"
 
 
 #ifdef _WIN32

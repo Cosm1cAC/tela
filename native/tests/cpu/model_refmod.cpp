@@ -1,8 +1,8 @@
 #include "check.h"
 #include "core/os.h"
 #include "core/safetensors.h"
-#include "engine/options.h"
-#include "engine/pack.h"
+#include "models/h3/options.h"
+#include "models/h3/pack.h"
 #include "models/h3/refmod.h"
 
 #include <nlohmann/json.hpp>
@@ -283,11 +283,11 @@ void test_resolve_options_and_pack(const fs::path& dir) {
   require(!check::error_of([] { (void)refmod::parse_spec("hero:0.5:11"); }).empty(), "copies > 10 rejected");
 
   const std::array<std::string_view, 2> refmod_pairs = {"refmod=hero:0.8:2", "refmod=style:0.5"};
-  const engine::Options opts = engine::parse(refmod_pairs);
+  const model::Options opts = model::parse(refmod_pairs);
   require(opts.refmods.size() == 2 && opts.refmods[0].copies == 2 && std::abs(opts.refmods[1].strength - 0.5f) < 1e-6f,
-          "engine::parse repeatable refmod");
+          "model::parse repeatable refmod");
   const std::array<std::string_view, 1> clear_pairs = {"refmod=none"};
-  const engine::Options cleared = engine::parse(clear_pairs, opts);
+  const model::Options cleared = model::parse(clear_pairs, opts);
   require(cleared.refmods.empty(), "refmod=none clears");
 
   engine::PackSettings ps;

@@ -1,6 +1,6 @@
 # Tela C++20 / CUDA Coding Style
 
-Tela is a pure C++20/CUDA inference engine (`core/`, `layout/`, `kernels/`, `gpu/`, `plan/`, `lora/`, `nn/`, `models/`, `engine/`).
+Tela is a pure C++20/CUDA inference engine (`core/`, `kernels/`, `gpu/`, `plan/`, `lora/`, `nn/`, `models/`, `engine/`) with a thin subcommand CLI (`apps/tela/`).
 This guide distills proven systems discipline from **TigerBeetle `TIGER_STYLE`** (explicit bounds, assertions, units), **Go / Rust / Abseil** (zero-stutter naming), and **FlashInfer / llama.cpp / vLLM** (RAII GPU resources, zero hot-loop stalls).
 
 ---
@@ -10,9 +10,9 @@ This guide distills proven systems discipline from **TigerBeetle `TIGER_STYLE`**
 **Acyclic five-layer dependency graph (`native/src/`):**
 
 ```text
-core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/
+core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> apps/tela/
   |         |                  ^
-  +-> layout/ -> plan/ --------+ (via models/common)
+  +-> plan/ -------------------+ (via models/common)
   +-> gpu/ --------------------+
 ```
 
@@ -21,24 +21,28 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/
   2. `kernels/` — Hand-tuned CUDA/PTX primitives (`linear/`, `flash/`, `attn/`, `norm/`, `conv/`, `embed/`). Never includes `nn/` or `models/`.
   3. `lora/` — LoRA factor math and `:branch` fusion kernels. Never hardcodes model dimensions.
   4. `nn/` — Model-agnostic PyTorch-style building blocks. **One primitive per file pair** (`tensor.h`, `ctx.h`, `norm.{h,cpp}`, `linear.{h,cpp}`, `mlp.{h,cpp}`, `flash.h`) — never dump primitives into a kitchen-sink `nn.cpp`. Keep headers NVCC-free and zero-`virtual`.
-  5. `models/` —
-     - `models/common/` — Shared, 100% model-agnostic runtime orchestration (`graph`, `sampler`, `quantize`, `hessian`, `tokenizer`, `fit`, `tile`, `resample`). **Never** includes `models/<family>/`.
-     - `models/<family>/` — **One self-contained folder per model family, one file per model** (`models/h3/{dit,video_vae,image_vae,audio_vae,dwd_head}.cpp`, `models/qwen3vl/qwen3vl.cpp`, future `models/<family>/`). Family-specific `.cu`/`.cuh` kernels live inside `models/<family>/kernels/`.
-  6. `engine/` — Top-level pipeline, CLI/C API, media codecs, and caching.
+  5. `models/` (**Rule of Two:** code used by 1 model lives inside `models/<family>/`; once 2+ models need it, promote it to `models/common/` or a shared encoder folder `models/<encoder>/`):
+     - `models/common/` — Shared, 100% model-agnostic runtime (`graph`, `sampler`, `quantize`, `hessian`, `tokenizer` with `Tokenizer::special_id()`, `fit`, `tile`, `resample`). **Never** includes `models/<family>/`.
+     - `models/<encoder>/` — Shared encoders reused across families (e.g. `models/qwen3vl/` with `Config::load(const Safetensors&)` deriving layer counts, dims, and prefixes directly from the checkpoint).
+     - `models/<family>/` — **One self-contained folder per model family, one file per component** (`models/h3/{pipeline,options,prompt_format,layout,dit,dwd_head,video_vae,image_vae,audio_vae,refmod,refmod_build}.cpp`). Family-specific `.cu`/`.cuh` kernels live inside `models/<family>/kernels/`.
+  6. `engine/` — Family-agnostic runtime facade: `pipeline.h` (`Family`, `Pipeline`, `ModelSpec`), `options.{h,cpp}` (shared `engine::Options` base + flat config structs like `RefModBuild`), `c_api.cpp`, `media.{h,cpp}`, `inpaint.{h,cpp}`, `banner.{h,cpp}`. **Only `engine/registry.cpp` includes `models/<family>/` headers.** **Zero `argc`/`argv` parsing anywhere in `native/src/`.**
+  7. `apps/tela/` — Thin CLI & warm HTTP server, **one file per subcommand** (`main.cpp` dispatcher, `render.cpp`, `quantize.cpp`, `refmod.cpp`, `serve.{h,cpp}`, `doctor.h`, `preview.{h,cpp}`, `output_name.h`, `cli.h`). Zero `models/<family>/` includes; passes plain value structs or C ABI options into `engine/`.
 - **Single source of truth for model definitions — zero hardcoded dimensions:**
-  - Every model family owns ONE config header (`models/<family>/config.h`) as its single source of truth for layer counts, dims, heads, channels, and defaults.
-  - Shared layers (`core/`, `kernels/`, `nn/`, `lora/`, `plan/`, `models/common/`) NEVER hardcode model dimensions or include a family's config — pass dims via small value structs or explicit parameters (`heads`, `blocks`, `Dims`), and derive byte budgets from `Placer` / `nn::Ctx::measure()` instead of magic byte literals.
+  - Every model family owns ONE config header (`models/<family>/config.h`) or `Config::load(const Safetensors&)` probe (like `qwen3vl::Config::load`) as its single source of truth for layer counts, dims, heads, channels, and defaults.
+  - Family-specific options live in `models/<family>/options.{h,cpp}` extending `engine::Options` via `extra`; prompt templates live in per-family `models/<family>/prompt_format.{h,cpp}` calling `Tokenizer::special_id()`.
+  - Shared layers (`core/`, `kernels/`, `nn/`, `lora/`, `plan/`, `models/common/`, `engine/`, `apps/tela/`) NEVER hardcode model dimensions or include a family's config — pass dims via small value structs or explicit parameters (`heads`, `blocks`, `Dims`), query `ModelSpec`, and derive byte budgets from `Placer` / `nn::Ctx::measure()` instead of magic byte literals.
   ```cpp
-  // BAD (real Pass 2 violations: model dimensions leaked into shared layers & magic byte literals)
+  // BAD (real violations: model dimensions leaked into shared layers & magic byte literals)
   // core/config.h:          constexpr int block_count = 50, hidden = 5376;
   // plan/make.cpp:          begin_block(int heads, ...) { ... model::heads ... }
   // lora/ref_branch.h:      constexpr int k_ffn = model::ffn;
   // models/common/hessian.h: constexpr int k_max_dim = 14336;
-  // apps/h3/doctor.h:       constexpr int64_t block_bytes = 212ll * mib; // 50 blocks hardcoded
+  // apps/tela/doctor.h:     constexpr int64_t block_bytes = 212ll * mib; // 50 blocks hardcoded
   // models/qwen3vl/qwen3vl.cpp: constexpr size_t k_w4_layer_slot_bytes = 274600000ULL;
 
-  // GOOD (single source of truth in models/<family>/config.h, explicit dims, Placer-measured bytes)
+  // GOOD (single source of truth via Config::load / config.h, ModelSpec, explicit dims, Placer bytes)
   // models/h3/config.h:     constexpr int k_block_count = 50, k_hidden = 5376;
+  // models/qwen3vl/:        Config cfg = Config::load(st); // shapes probed from safetensors
   // plan/make.cpp:          begin_block(int heads, ...) { ... heads ... }
   // lora/ref_branch.h:      struct Dims { int hidden, ffn; }; // passed by caller
   // models/common/hessian.h: size buffers from layer.cols at init (no hardcoded k_max_dim)

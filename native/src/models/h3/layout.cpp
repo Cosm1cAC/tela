@@ -1,4 +1,4 @@
-#include "layout/layout.h"
+#include "models/h3/layout.h"
 
 #include <algorithm>
 #include <array>
@@ -119,6 +119,22 @@ Layout regroup(std::span<const Segment> segments, std::span<const double> positi
       std::copy_n(positions.begin() + std::size_t(row) * 3, 3, layout.positions.begin() + std::size_t(to) * 3);
     }
   }
+
+  layout.plan.rows = layout.rows;
+  layout.plan.engine_row = layout.engine_row;
+  layout.plan.segments.reserve(layout.segments.size());
+  bool has_cond = false;
+  for (const Segment& s : layout.segments) {
+    layout.plan.segments.push_back(
+        {s.begin, s.end, s.kind == Kind::video || (s.kind == Kind::ref_img && s.t > 1)});
+    if (s.kind == Kind::cond || s.kind == Kind::cond_audio) has_cond = true;
+  }
+  int plan_tail = layout.reusable_begin;
+  if (!has_cond) {
+    for (const Segment& s : layout.segments)
+      if (s.kind == Kind::ref_img && s.t > 1) plan_tail = std::min(plan_tail, int(layout.engine_row[s.begin]));
+  }
+  layout.plan.reusable_begin = plan_tail;
   return layout;
 }
 

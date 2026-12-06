@@ -31,6 +31,8 @@ size_t h3_inputs_bytes(void) { return sizeof(h3_inputs); }
 size_t h3_outputs_bytes(void) { return sizeof(h3_outputs); }
 size_t h3_picture_bytes(void) { return sizeof(h3_picture); }
 size_t h3_video_bytes(void) { return sizeof(h3_video); }
+size_t h3_output_spec_bytes(void) { return sizeof(h3_output_spec); }
+size_t h3_progress_event_bytes(void) { return sizeof(h3_progress_event); }
 
 h3_engine* h3_open_ex(const char* const* options, int count, h3_progress_fn fn, void* ctx) {
   h3_engine* engine = nullptr;
@@ -76,6 +78,14 @@ int h3_free_vram(h3_engine* engine) {
 int h3_quantize_checkpoint(const char* const* options, int count, const char* out_path,
                            h3_progress_fn fn, void* ctx) {
   return guarded(open_error, [&] { h3::engine::detail::quantize_checkpoint(options, count, out_path, fn, ctx); });
+}
+
+int h3_get_output_spec(const h3_engine* engine, h3_output_spec* spec) {
+  if (!engine || !spec) {
+    return guarded(open_error, [] { throw std::runtime_error("h3_get_output_spec: engine and spec must not be NULL"); });
+  }
+  *spec = engine->last_spec;
+  return 0;
 }
 
 }

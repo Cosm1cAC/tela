@@ -1,11 +1,13 @@
 #pragma once
 
 #include "kernels/attn/attn.h"
-#include "layout/layout.h"
+#include "plan/layout.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -14,6 +16,16 @@
 #include <vector>
 
 namespace h3::plan {
+
+inline constexpr int k_reuse_auto = -1;
+inline constexpr double k_default_reuse_ratio = 0.60;
+inline constexpr double k_adaptive_step1_ratio = 0.48;
+inline constexpr double k_adaptive_step2_ratio = 0.60;
+inline constexpr double k_adaptive_max_ratio = 0.72;
+
+inline int scaled_blocks(double ratio, int blocks) noexcept {
+  return blocks > 0 ? std::clamp(int(std::lround(ratio * double(blocks))), 0, blocks) : 0;
+}
 
 class ReuseCache;
 class ReblockCache;
@@ -55,7 +67,7 @@ struct ModelDims {
 
 struct Position {
   int step = 0, steps = 0, block = 0, blocks = 0;
-  const layout::Layout* layout = nullptr;
+  const plan::Layout* layout = nullptr;
 };
 
 struct StepCacheState {
@@ -83,16 +95,16 @@ void close(Resources& resources);
 void release_caches(Resources& resources);
 void sync(const Resources& resources);
 
-int reusable_begin(const layout::Layout& layout);
+int reusable_begin(const plan::Layout& layout);
 
-bool ref_cache_active(const Settings& settings, const layout::Layout& layout);
+bool ref_cache_active(const Settings& settings, const plan::Layout& layout);
 std::string ref_cache_steps_label(const Settings& settings, int steps);
 std::string ref_cache_mode_label(const Settings& settings);
-void record_ref_cache_perf(const Settings& settings, const layout::Layout& layout, int steps,
+void record_ref_cache_perf(const Settings& settings, const plan::Layout& layout, int steps,
                            const Resources& resources);
 
 int reuse_max_blocks(const Settings& settings, int blocks);
-int reuse_max_blocks(const Settings& settings, const layout::Layout& layout, int blocks);
+int reuse_max_blocks(const Settings& settings, const plan::Layout& layout, int blocks);
 
 int reuse_blocks_for_step(const Settings& settings, int step, int steps, int blocks);
 int reuse_blocks_for_step(const Settings& settings, const Position& at);
@@ -102,10 +114,10 @@ attn::Rows decide_rows(const Settings& settings, const Position& at);
 bool should_skip_step(const Settings& settings, int step, int steps, float last_rel_l1, bool have_metric,
                       bool have_prev2, int consec_skips, float last_audio_rel_l1 = 0.f, bool check_audio = false);
 
-std::size_t state_bytes(const Settings& settings, const layout::Layout& layout, const ModelDims& dims);
-std::size_t scratch_bytes(const Settings& settings, const layout::Layout& layout, int heads);
+std::size_t state_bytes(const Settings& settings, const plan::Layout& layout, const ModelDims& dims);
+std::size_t scratch_bytes(const Settings& settings, const plan::Layout& layout, int heads);
 
-void begin(const Settings& settings, const layout::Layout& layout, const ModelDims& dims, Resources& resources,
+void begin(const Settings& settings, const plan::Layout& layout, const ModelDims& dims, Resources& resources,
            void* state, cudaStream_t stream, bool prepare_reblock = true);
 
 attn::Rows begin_block(const Settings& settings, const Position& at, Resources& resources, void* state,
@@ -122,7 +134,7 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
 int warmup_steps(const Settings& settings, int steps);
 
 namespace dense {
-std::vector<std::int32_t> order(const layout::Layout& layout, int heads);
+std::vector<std::int32_t> order(const plan::Layout& layout, int heads);
 attn::Plan make(const Position& at, const attn::Args& args, void* state);
 }
 
@@ -138,18 +150,18 @@ struct SparkTables {
 };
 
 namespace spark {
-int sparse_rows(const layout::Layout& layout);
-SparkOrder order(const layout::Layout& layout);
-std::size_t state_bytes(const layout::Layout& layout, int heads);
-std::size_t scratch_bytes(const layout::Layout& layout, int heads);
-void begin(const layout::Layout& layout, int heads, void* state, cudaStream_t stream,
+int sparse_rows(const plan::Layout& layout);
+SparkOrder order(const plan::Layout& layout);
+std::size_t state_bytes(const plan::Layout& layout, int heads);
+std::size_t scratch_bytes(const plan::Layout& layout, int heads);
+void begin(const plan::Layout& layout, int heads, void* state, cudaStream_t stream,
            bool active_samples_only = false);
-SparkTables tables(const layout::Layout& layout, int heads, const void* spark_state);
+SparkTables tables(const plan::Layout& layout, int heads, const void* spark_state);
 attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& rows, const attn::Args& args,
                 ReblockCache* reblock_cache, void* state, void* scratch, cudaStream_t stream);
 }
 
 bool is_dense_step(const Settings& settings, const Position& at);
-std::size_t dense_state_bytes(const layout::Layout& layout, int heads);
+std::size_t dense_state_bytes(const plan::Layout& layout, int heads);
 
 }

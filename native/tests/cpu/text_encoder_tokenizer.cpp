@@ -1,6 +1,6 @@
 #include "check.h"
 #include "models/common/tokenizer.h"
-#include "models/qwen3vl/qwen3vl_tokens.h"
+#include "models/h3/prompt_format.h"
 
 #include <nlohmann/json.hpp>
 
@@ -30,19 +30,31 @@ void check_case(const h3::text_encoder::Tokenizer& tok, const std::string& label
   check::require(got == want, label + ": got " + format_ids(got) + " != want " + format_ids(want));
 }
 
-}  // namespace
+}
 
 int main() {
   return check::run("text_encoder_tokenizer", [] {
     const std::filesystem::path asset_dir = check::repo("native/assets/qwen2-tokenizer");
     {
       const h3::text_encoder::Tokenizer base_tok(asset_dir);
-      const h3::text_encoder::Tokenizer h3_tok(asset_dir, h3::text_encoder::h3_added_tokens());
+      const auto h3_tokens = h3::model::prompt_format::added_tokens();
+      check::require(h3_tokens.size() == 7, "H3 prompt_format::added_tokens must return 7 tokens");
+      const h3::text_encoder::Tokenizer h3_tok(asset_dir, h3_tokens);
+
+      check::require(base_tok.special_id("<|vision_start|>") == 151652, "special_id <|vision_start|> mismatch");
+      check::require(base_tok.special_id("<|vision_end|>") == 151653, "special_id <|vision_end|> mismatch");
+      check::require(base_tok.special_id("<|image_pad|>") == 151655, "special_id <|image_pad|> mismatch");
+      check::require(base_tok.special_id("<|im_start|>") == 151644, "special_id <|im_start|> mismatch");
+      check::require(!base_tok.find_special_id("<|does_not_exist|>").has_value(), "missing special token must return nullopt");
+      check::require(!check::error_of([&] { (void)base_tok.special_id("<|does_not_exist|>"); }).empty(),
+                     "missing special_id must throw");
+      check::require(!base_tok.find_special_id("<d>").has_value(), "base Tokenizer must not define H3 <d>");
       check::require(base_tok.encode("<d>") != std::vector<std::int32_t>{151669},
                      "base Tokenizer must not hardcode H3 added tokens");
-      for (const auto& [text, id] : h3::text_encoder::h3_added_tokens()) {
+      for (const auto& [text, id] : h3_tokens) {
+        check::require(h3_tok.special_id(text) == id, "special_id mismatch for " + std::string(text));
         check::require(h3_tok.encode(text) == std::vector<std::int32_t>{id},
-                       "h3_added_tokens entry mismatch for " + std::string(text));
+                       "added_tokens encode mismatch for " + std::string(text));
       }
     }
     const std::filesystem::path golden_path = check::repo("results/R3-TE/tokenizer-goldens.json");
@@ -52,21 +64,23 @@ int main() {
     const auto goldens = nlohmann::json::parse(in);
 
     const std::string crush_text = goldens.at("eval_prompts").at("crush-prompt.txt").at("text").get<std::string>();
-    const auto crush_want = goldens.at("eval_prompts").at("crush-prompt.txt").at("ids").get<std::vector<std::int32_t>>();
+    const auto crush_want =
+        goldens.at("eval_prompts").at("crush-prompt.txt").at("ids").get<std::vector<std::int32_t>>();
 
     const auto t0 = std::chrono::steady_clock::now();
-    const h3::text_encoder::Tokenizer tok(asset_dir, h3::text_encoder::h3_added_tokens());
+    const h3::text_encoder::Tokenizer tok(asset_dir, h3::model::prompt_format::added_tokens());
     const auto t1 = std::chrono::steady_clock::now();
     const std::vector<std::int32_t> crush_got = tok.encode(crush_text);
     const auto t2 = std::chrono::steady_clock::now();
     const double open_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     const double encode_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
-    std::printf("text_encoder_tokenizer: open=%.2f ms, encode(crush)=%.2f ms, total=%.2f ms\n",
-                open_ms, encode_ms, open_ms + encode_ms);
+    std::printf("text_encoder_tokenizer: open=%.2f ms, encode(crush)=%.2f ms, total=%.2f ms\n", open_ms, encode_ms,
+                open_ms + encode_ms);
     check::require(crush_got == crush_want, "crush-prompt.txt: ids differ from reference");
 
     for (const auto& [name, entry] : goldens.at("eval_prompts").items()) {
-      check_case(tok, "eval/" + name, entry.at("text").get<std::string>(), entry.at("ids").get<std::vector<std::int32_t>>());
+      check_case(tok, "eval/" + name, entry.at("text").get<std::string>(),
+                 entry.at("ids").get<std::vector<std::int32_t>>());
     }
     for (const auto& entry : goldens.at("h3_labels")) {
       const std::string text = entry.at("text").get<std::string>();
@@ -79,7 +93,8 @@ int main() {
                  stress[i].at("ids").get<std::vector<std::int32_t>>());
     }
 
-    const std::string err = check::error_of([&] { h3::text_encoder::Tokenizer bad(check::repo("native/assets/does-not-exist")); });
+    const std::string err =
+        check::error_of([&] { h3::text_encoder::Tokenizer bad(check::repo("native/assets/does-not-exist")); });
     check::require(!err.empty(), "missing tokenizer directory did not throw");
     std::printf("text_encoder_tokenizer: %zu eval, %zu labels, %zu stress all exact\n",
                 goldens.at("eval_prompts").size(), goldens.at("h3_labels").size(), stress.size());

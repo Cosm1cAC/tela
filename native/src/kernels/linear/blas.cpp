@@ -4,9 +4,11 @@
 
 #include <cuda_fp16.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -77,10 +79,11 @@ struct CachedEntry {
 
 constexpr std::size_t k_max_cached_algos = 1024;
 constexpr int k_max_heuristics = 16;
+constexpr int k_max_devices = 64;
 
 int device_sm(int dev) {
-  static std::atomic<int> cache[64]{};
-  if (dev >= 0 && dev < 64) {
+  static std::atomic<int> cache[k_max_devices]{};
+  if (dev >= 0 && dev < k_max_devices) {
     const int hit = cache[dev].load(std::memory_order_relaxed);
     if (hit != 0) return hit;
   }
@@ -88,7 +91,7 @@ int device_sm(int dev) {
   CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
   CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
   const int sm = major * 10 + minor;
-  if (dev >= 0 && dev < 64) cache[dev].store(sm, std::memory_order_relaxed);
+  if (dev >= 0 && dev < k_max_devices) cache[dev].store(sm, std::memory_order_relaxed);
   return sm;
 }
 
@@ -129,16 +132,27 @@ void check_lt(cublasStatus_t status, const char* what) {
     throw std::runtime_error(std::string(what) + " failed with status " + std::to_string(int(status)));
 }
 
-cublasLtHandle_t lt_handle() {
-  struct Handle {
-    cublasLtHandle_t value = nullptr;
-    Handle() { check_lt(cublasLtCreate(&value), "cublasLtCreate"); }
-    ~Handle() {
-      if (value) cublasLtDestroy(value);
-    }
-  };
-  static const Handle shared;
-  return shared.value;
+cublasLtHandle_t lt_handle(int device) {
+  if (device < 0 || device >= k_max_devices)
+    throw std::runtime_error("lt_handle: CUDA device out of range: " + std::to_string(device));
+  static std::array<std::atomic<cublasLtHandle_t>, k_max_devices> table{};
+  if (cublasLtHandle_t h = table[device].load(std::memory_order_acquire)) return h;
+  static std::mutex init_mu;
+  std::lock_guard<std::mutex> lock(init_mu);
+  if (cublasLtHandle_t h = table[device].load(std::memory_order_relaxed)) return h;
+  int prev = -1;
+  const bool switched = (cudaGetDevice(&prev) == cudaSuccess && prev != device);
+  if (switched) CUDA_CHECK(cudaSetDevice(device));
+  cublasLtHandle_t created = nullptr;
+  try {
+    check_lt(cublasLtCreate(&created), "cublasLtCreate");
+  } catch (...) {
+    if (switched) (void)cudaSetDevice(prev);
+    throw;
+  }
+  if (switched) CUDA_CHECK(cudaSetDevice(prev));
+  table[device].store(created, std::memory_order_release);
+  return created;
 }
 
 bool select_algo(cublasLtHandle_t lt, int sm, const DenseGemm& g, const Descs& d, std::size_t ws_bytes,
@@ -197,15 +211,15 @@ bool select_algo(cublasLtHandle_t lt, int sm, const DenseGemm& g, const Descs& d
 
 std::size_t device_l2_bytes(int dev) {
   if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
-  static std::atomic<std::size_t> cache[64]{};
-  if (dev >= 0 && dev < 64) {
+  static std::atomic<std::size_t> cache[k_max_devices]{};
+  if (dev >= 0 && dev < k_max_devices) {
     const std::size_t hit = cache[dev].load(std::memory_order_relaxed);
     if (hit != 0) return hit;
   }
   int l2 = 0;
   if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
   const std::size_t bytes = l2 > 0 ? std::size_t(l2) : 0;
-  if (dev >= 0 && dev < 64) cache[dev].store(bytes, std::memory_order_relaxed);
+  if (dev >= 0 && dev < k_max_devices) cache[dev].store(bytes, std::memory_order_relaxed);
   return bytes;
 }
 
@@ -222,6 +236,7 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
 
   int device = 0;
   CUDA_CHECK(cudaGetDevice(&device));
+  const cublasLtHandle_t lt = lt_handle(device);
   const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
   const AlgoKey key{device, g.m, g.n, g.k, g.batches, ldw, ldx, ldy, g.stride_x, g.stride_y, int(g.ab_type),
                     int(g.cd_type), int(g.compute), g.min_align, ws_bytes, g.trans_w, g.trans_x, g.bias != nullptr,
@@ -272,7 +287,7 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
     make_layout(&d.x, g.ab_type, x_rows, x_cols, ldx, g.stride_x);
     make_layout(&d.y, g.cd_type, g.n, g.m, ldy, g.stride_y);
 
-    created->found = select_algo(lt_handle(), sm, g, d, ws_bytes, created->algo);
+    created->found = select_algo(lt, sm, g, d, ws_bytes, created->algo);
     if (algo_cache.size() >= k_max_cached_algos) algo_cache.clear();
     entry = created.get();
     algo_cache.emplace(key, std::move(created));
@@ -290,7 +305,7 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
                                                             : static_cast<const void*>(&g.alpha);
   const void* beta_ptr = (g.compute == CUBLAS_COMPUTE_16F) ? static_cast<const void*>(&beta_h)
                                                            : static_cast<const void*>(&g.beta);
-  check_lt(cublasLtMatmul(lt_handle(), entry->d.op, alpha_ptr, g.w, entry->d.w, g.x, entry->d.x, beta_ptr, g.y,
+  check_lt(cublasLtMatmul(lt, entry->d.op, alpha_ptr, g.w, entry->d.w, g.x, entry->d.x, beta_ptr, g.y,
                           entry->d.y, g.y, entry->d.y, &entry->algo, g.workspace, ws_bytes, stream),
            "cublasLtMatmul");
   return true;

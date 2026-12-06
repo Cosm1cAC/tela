@@ -814,7 +814,7 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
 }
 
 Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pipe_stdout, bool merge_stderr) {
-  if (args.empty()) throw std::invalid_argument("os::Process: empty argv");
+  if (args.empty()) throw std::invalid_argument("os::Process: empty args");
   name_ = args[0];
 #ifdef _WIN32
   std::wstring cmdline;
@@ -870,10 +870,10 @@ Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pip
     close_pipes();
     throw std::runtime_error(name_ + ": pipe failed");
   }
-  std::vector<char*> argv;
-  argv.reserve(args.size() + 1);
-  for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-  argv.push_back(nullptr);
+  std::vector<char*> c_args;
+  c_args.reserve(args.size() + 1);
+  for (const std::string& a : args) c_args.push_back(const_cast<char*>(a.c_str()));
+  c_args.push_back(nullptr);
 
   posix_spawn_file_actions_t actions;
   if (posix_spawn_file_actions_init(&actions) != 0) {
@@ -892,7 +892,7 @@ Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pip
     posix_spawn_file_actions_addclose(&actions, out[1]);
   }
   pid_t child = -1;
-  const int rc = ::posix_spawnp(&child, argv[0], &actions, nullptr, argv.data(), environ);
+  const int rc = ::posix_spawnp(&child, c_args[0], &actions, nullptr, c_args.data(), environ);
   posix_spawn_file_actions_destroy(&actions);
   if (rc != 0) {
     close_pipes();

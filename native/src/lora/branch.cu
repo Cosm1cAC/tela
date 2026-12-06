@@ -136,19 +136,25 @@ __global__ void __launch_bounds__(256)
     rank1_outer_kernel(const __nv_bfloat16* __restrict__ mid, const __nv_bfloat16* __restrict__ b,
                        uint4* __restrict__ dst, const float* __restrict__ gate, int stride,
                        const norm::Range* __restrict__ ranges, int range_count,
-                       const std::int32_t* __restrict__ row_mod, int row_begin, int rows, int out_rows, float scale) {
+                       const std::int32_t* __restrict__ row_mod, int row_begin, int rows, int out_rows, int row_offset,
+                       int ldy, float scale) {
   const std::size_t vecs = std::size_t(out_rows) >> 3;
+  const std::size_t dst_vecs = std::size_t(ldy) >> 3;
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= std::size_t(rows) * vecs) return;
   const int local = int(idx / vecs), vcol = int(idx % vecs);
+  const int vcol_dst = (row_offset >> 3) + vcol;
   const float m_sc = __bfloat162float(mid[local]) * scale;
   float bv[8], yv[8];
   linear::unpack_bf16(reinterpret_cast<const uint4*>(b)[vcol], bv);
-  const std::size_t dst_idx = Gated ? (std::size_t(row_begin + local) * vecs + vcol) : idx;
+  const std::size_t dst_idx = Gated ? (std::size_t(row_begin + local) * dst_vecs + vcol_dst)
+                                    : (std::size_t(local) * dst_vecs + vcol_dst);
   if constexpr (Gated) {
     float gv[8];
     linear::unpack_bf16(dst[dst_idx], yv);
-    load_f8(gate + std::size_t(norm::find_mod(ranges, range_count, row_mod, row_begin + local)) * stride + vcol * 8, gv);
+    load_f8(gate + std::size_t(norm::find_mod(ranges, range_count, row_mod, row_begin + local)) * stride +
+                vcol_dst * 8,
+            gv);
 #pragma unroll
     for (int j = 0; j < 8; ++j) yv[j] = fmaf(m_sc * bv[j], gv[j], yv[j]);
   } else if constexpr (Accum) {
@@ -178,35 +184,42 @@ __global__ void __launch_bounds__(256)
   dst = __float2bfloat16_rn(val);
 }
 
-void apply_factor(const Factors& f, const __nv_bfloat16* x, int m, int cols, __nv_bfloat16* y, float beta,
-                  const linear::Gate* gate, int gate_row, __nv_bfloat16* mid_buf, void* blas_ws, cudaStream_t stream) {
+void apply_factor(const Factors& f, const __nv_bfloat16* x, int m, int cols, __nv_bfloat16* y, std::int64_t ldy,
+                  float beta, const linear::Gate* gate, int gate_row, __nv_bfloat16* mid_buf, void* blas_ws,
+                  cudaStream_t stream) {
   if (!f.a || !f.b) throw std::runtime_error("lora branch: null factor pointer");
   if (f.out_rows <= 0) throw std::runtime_error("lora branch: factor out_rows must be positive");
-  if (f.rank == 1 && (cols % 8 == 0) && (f.out_rows % 8 == 0)) {
+  if (f.row_offset < 0 || std::int64_t(f.row_offset) + f.out_rows > ldy)
+    throw std::out_of_range("lora branch: factor row slice exceeds output width");
+  if (f.rank == 1 && (cols % 8 == 0) && (f.row_offset % 8 == 0) && (f.out_rows % 8 == 0) && (ldy % 8 == 0)) {
     rank1_dot_kernel<<<blocks_for(std::size_t(m) * 32, 256), 256, 0, stream>>>(x, f.a, mid_buf, m, cols);
     CUDA_CHECK(cudaGetLastError());
     const unsigned blocks = blocks_for(std::size_t(m) * (f.out_rows >> 3), 256);
     if (gate)
       rank1_outer_kernel<true, true><<<blocks, 256, 0, stream>>>(
           mid_buf, f.b, reinterpret_cast<uint4*>(gate->h), gate->table, gate->stride, gate->ranges, gate->count,
-          gate->row_mod, gate_row, m, f.out_rows, f.scale);
+          gate->row_mod, gate_row, m, f.out_rows, f.row_offset, int(ldy), f.scale);
     else if (beta != 0.f)
       rank1_outer_kernel<true, false><<<blocks, 256, 0, stream>>>(
-          mid_buf, f.b, reinterpret_cast<uint4*>(y), nullptr, 0, nullptr, 0, nullptr, 0, m, f.out_rows, f.scale);
+          mid_buf, f.b, reinterpret_cast<uint4*>(y), nullptr, 0, nullptr, 0, nullptr, 0, m, f.out_rows, f.row_offset,
+          int(ldy), f.scale);
     else
       rank1_outer_kernel<false, false><<<blocks, 256, 0, stream>>>(
-          mid_buf, f.b, reinterpret_cast<uint4*>(y), nullptr, 0, nullptr, 0, nullptr, 0, m, f.out_rows, f.scale);
+          mid_buf, f.b, reinterpret_cast<uint4*>(y), nullptr, 0, nullptr, 0, nullptr, 0, m, f.out_rows, f.row_offset,
+          int(ldy), f.scale);
     CUDA_CHECK(cudaGetLastError());
     return;
   }
   detail::bf16_gemm(x, f.a, mid_buf, m, f.rank, cols, cols, f.rank, 1.f, 0.f, blas_ws, detail::kBlasWsBytes, stream);
-  detail::bf16_gemm(mid_buf, f.b, y, m, f.out_rows, f.rank, f.rank, f.out_rows, f.scale, beta, blas_ws,
+  detail::bf16_gemm(mid_buf, f.b, y + f.row_offset, m, f.out_rows, f.rank, f.rank, ldy, f.scale, beta, blas_ws,
                     detail::kBlasWsBytes, stream);
 }
 
 struct BranchLayout {
   int max_rank = 0;
-  int out_rows = 0;
+  int max_end = 0;
+  int ldy = 0;
+  bool any_sliced = false;
   bool all_rank1 = false;
   bool direct_gate_rank1 = false;
   bool need_delta = false;
@@ -215,21 +228,29 @@ struct BranchLayout {
   std::size_t mid_bytes = 0;
 };
 
-BranchLayout plan(std::span<const Factors> factors, int rows, int cols, linear::Input input, bool gated) {
+BranchLayout plan(std::span<const Factors> factors, int rows, int cols, linear::Input input, bool gated, int out_cols) {
   BranchLayout l{};
   if (factors.empty() || rows <= 0) return l;
-  l.all_rank1 = (cols > 0 && cols % 8 == 0);
   for (const Factors& f : factors) {
     if (f.rank <= 0 || f.scale == 0.f) continue;
+    if (f.row_offset < 0 || f.out_rows <= 0) throw std::invalid_argument("lora branch: invalid factor row slice");
     l.max_rank = std::max(l.max_rank, f.rank);
-    l.out_rows = std::max(l.out_rows, f.out_rows);
-    if (f.rank != 1 || (f.out_rows % 8 != 0)) l.all_rank1 = false;
+    l.max_end = std::max(l.max_end, f.row_offset + f.out_rows);
   }
   if (l.max_rank <= 0) return l;
+  if (out_cols > 0 && l.max_end > out_cols)
+    throw std::out_of_range("lora branch: factor row slice exceeds out_cols");
+  l.ldy = out_cols > 0 ? out_cols : l.max_end;
+  l.all_rank1 = (cols > 0 && cols % 8 == 0 && l.ldy > 0 && l.ldy % 8 == 0);
+  for (const Factors& f : factors) {
+    if (f.rank <= 0 || f.scale == 0.f) continue;
+    if (f.row_offset != 0 || f.out_rows != l.ldy) l.any_sliced = true;
+    if (f.rank != 1 || (f.row_offset % 8 != 0) || (f.out_rows % 8 != 0)) l.all_rank1 = false;
+  }
   const bool is_swiglu = (input == linear::Input::swiglu);
   l.direct_gate_rank1 = (gated && l.all_rank1);
   l.need_delta = (gated && !l.direct_gate_rank1);
-  l.per_row_elems = (is_swiglu ? std::size_t(cols) : 0) + (l.need_delta ? std::size_t(l.out_rows) : 0);
+  l.per_row_elems = (is_swiglu ? std::size_t(cols) : 0) + (l.need_delta ? std::size_t(l.ldy) : 0);
   l.act_bytes = l.per_row_elems > 0
                     ? round_up(std::size_t(std::min(rows, kSwigluStrip)) * l.per_row_elems * sizeof(__nv_bfloat16),
                                detail::kAlign)
@@ -240,8 +261,8 @@ BranchLayout plan(std::span<const Factors> factors, int rows, int cols, linear::
 }
 
 void run_branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
-                __nv_bfloat16* y, const linear::Gate* gate, void* scratch, cudaStream_t stream) {
-  const BranchLayout l = plan(factors, rows, cols, input, gate != nullptr);
+                __nv_bfloat16* y, const linear::Gate* gate, void* scratch, cudaStream_t stream, int out_cols) {
+  const BranchLayout l = plan(factors, rows, cols, input, gate != nullptr, out_cols);
   if (l.max_rank <= 0) return;
   if (!scratch) throw std::runtime_error("lora branch: scratch buffer is null");
   const bool is_swiglu = (input == linear::Input::swiglu);
@@ -254,7 +275,7 @@ void run_branch(std::span<const Factors> factors, linear::Input input, const __n
 
   const bool direct_gate_rank1 = l.direct_gate_rank1;
   const bool need_delta = l.need_delta;
-  const int out_rows = l.out_rows;
+  const int ldy = l.ldy;
   const int strip = l.per_row_elems > 0
                         ? std::min({rows, kPlainStrip, std::max(1, int(l.act_bytes / (l.per_row_elems * sizeof(__nv_bfloat16))))})
                         : std::min(rows, kPlainStrip);
@@ -264,18 +285,20 @@ void run_branch(std::span<const Factors> factors, linear::Input input, const __n
     const __nv_bfloat16* in = x + std::size_t(r0) * cols;
     if (is_swiglu) { swiglu_strip(x, r0, m, cols, act, stream); in = act; }
     __nv_bfloat16* delta = is_swiglu ? (act + std::size_t(m) * cols) : act;
+    if (need_delta && l.any_sliced)
+      CUDA_CHECK(cudaMemsetAsync(delta, 0, std::size_t(m) * std::size_t(ldy) * sizeof(__nv_bfloat16), stream));
     bool first = true;
     for (const Factors& f : factors) {
       if (f.rank <= 0 || f.scale == 0.f) continue;
       if (direct_gate_rank1)
-        apply_factor(f, in, m, cols, nullptr, 1.f, gate, gate->begin + r0, mid, blas_ws, stream);
+        apply_factor(f, in, m, cols, nullptr, ldy, 1.f, gate, gate->begin + r0, mid, blas_ws, stream);
       else if (need_delta)
-        apply_factor(f, in, m, cols, delta, first ? 0.f : 1.f, nullptr, 0, mid, blas_ws, stream);
+        apply_factor(f, in, m, cols, delta, ldy, (l.any_sliced || !first) ? 1.f : 0.f, nullptr, 0, mid, blas_ws, stream);
       else
-        apply_factor(f, in, m, cols, y + std::size_t(r0) * f.out_rows, 1.f, nullptr, 0, mid, blas_ws, stream);
+        apply_factor(f, in, m, cols, y + std::size_t(r0) * std::size_t(ldy), ldy, 1.f, nullptr, 0, mid, blas_ws, stream);
       first = false;
     }
-    if (need_delta && !first) gate_slice(*gate, delta, gate->begin + r0, m, out_rows, stream);
+    if (need_delta && !first) gate_slice(*gate, delta, gate->begin + r0, m, ldy, stream);
   }
 }
 
@@ -319,7 +342,8 @@ void bf16_gemm(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y,
                std::int64_t ldx, std::int64_t ldy, float alpha, float beta, void* ws, std::size_t ws_bytes,
                cudaStream_t stream) {
   if (m == 0 || n == 0 || k == 0) return;
-  const bool aligned16 = ((k * 2) % 16 == 0) && ((ldx * 2) % 16 == 0) && ((ldy * 2) % 16 == 0);
+  const bool aligned16 = ((k * 2) % 16 == 0) && ((ldx * 2) % 16 == 0) && ((ldy * 2) % 16 == 0) &&
+                         ((reinterpret_cast<std::uintptr_t>(y) % 16) == 0);
   const linear::DenseGemm g{
       .w = w, .x = x, .y = y, .m = m, .n = n, .k = k,
       .ab_type = CUDA_R_16BF, .cd_type = CUDA_R_16BF, .compute = CUBLAS_COMPUTE_32F,
@@ -335,8 +359,8 @@ void bf16_gemm(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y,
 }
 
 std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int cols, linear::Input input,
-                                 bool gated) {
-  const BranchLayout l = plan(factors, rows, cols, input, gated);
+                                 bool gated, int out_cols) {
+  const BranchLayout l = plan(factors, rows, cols, input, gated, out_cols);
   if (l.max_rank <= 0) return 0;
   return l.act_bytes + l.mid_bytes + detail::kBlasWsBytes;
 }
@@ -358,6 +382,8 @@ int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int ro
   int count = 0;
   for (const Factors& f : factors) {
     if (f.rank <= 0 || f.scale == 0.f) continue;
+    if (f.row_offset != 0)
+      throw std::invalid_argument("lora branch_down: sliced factor (row_offset != 0) is not supported");
     if (count >= max_out) throw std::runtime_error("lora branch_down: factor count exceeds limit");
     auto* mid = reinterpret_cast<__nv_bfloat16*>(base + off);
     off += round_up(std::size_t(rows) * std::size_t(f.rank) * sizeof(__nv_bfloat16), detail::kAlign);
@@ -368,13 +394,13 @@ int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int ro
 }
 
 void branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
-            __nv_bfloat16* y, void* scratch, cudaStream_t stream) {
-  run_branch(factors, input, x, rows, cols, y, nullptr, scratch, stream);
+            __nv_bfloat16* y, void* scratch, cudaStream_t stream, int out_cols) {
+  run_branch(factors, input, x, rows, cols, y, nullptr, scratch, stream, out_cols);
 }
 
 void branch_gate(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
-                 const linear::Gate& gate, void* scratch, cudaStream_t stream) {
-  run_branch(factors, input, x, rows, cols, nullptr, &gate, scratch, stream);
+                 const linear::Gate& gate, void* scratch, cudaStream_t stream, int out_cols) {
+  run_branch(factors, input, x, rows, cols, nullptr, &gate, scratch, stream, out_cols);
 }
 
 }

@@ -1,11 +1,11 @@
 #include "check.h"
 #include "core/safetensors.h"
-#include "engine/options.h"
-#include "engine/stages.h"
 #include "lora/lora.h"
-#include "engine/engine_internal.h"
 #include "models/h3/dit.h"
 #include "models/h3/dit_weights_internal.h"
+#include "models/h3/lora_policy.h"
+#include "models/h3/options.h"
+#include "models/h3/stages.h"
 #include <unordered_set>
 
 #include <cuda_fp16.h>
@@ -70,7 +70,7 @@ int main() {
     check::require(st.has("blocks.0.attn.out_proj.lora_A.weight"), "Safetensors::has finds existing key");
     check::require(!st.has("does_not_exist"), "Safetensors::has rejects missing key");
 
-    const lora::Stack stack = lora::open(std::vector<lora::File>{{synth, 1.f, lora::Apply::fold}}, linears);
+    const lora::Stack stack = lora::open(std::vector<lora::File>{{synth, 1.f, lora::Apply::fold}}, linears, model::lora_policy());
     const std::size_t expected_bytes =
         ((std::size_t(rank) * out_cols * 2 + 255) & ~std::size_t(255)) +
         ((std::size_t(out_rows) * rank * 2 + 255) & ~std::size_t(255));
@@ -83,13 +83,13 @@ int main() {
     const std::filesystem::path bad = check::scratch("pih3_adapter_bad.safetensors");
     const Tensors bad_tensors{{"totally_foreign_tensor.weight", view_of(Dtype::f16, {16}, adaln_w)}};
     write_safetensors(bad, bad_tensors);
-    const std::string err = check::error_of([&] { lora::open(std::vector<lora::File>{{bad, 1.f}}, linears); });
+    const std::string err = check::error_of([&] { lora::open(std::vector<lora::File>{{bad, 1.f}}, linears, model::lora_policy()); });
     std::filesystem::remove(bad);
     check::require(err.find("totally_foreign_tensor.weight") != std::string::npos,
                    "foreign non-adapter tensor must still be refused, got: " + err);
 
     const std::vector<std::string_view> p8{"sampler=piflow", "steps=8", "shift=12/3"};
-    const engine::Options opts = engine::parse(p8);
+    const model::Options opts = model::parse(p8);
     check::require(opts.steps == 8 && opts.pack.knots.empty() && opts.pack.shift_video == 12.f,
                    "steps=8 sets options.steps and clears explicit knots");
     const std::vector<float> s8 = engine::piflow_sigmas(8, 12.f);
@@ -109,7 +109,7 @@ int main() {
 
       const Safetensors ms(meta_st);
       check::require(ms.metadata().at("lora_alpha") == "16", "Safetensors::metadata exposes __metadata__");
-      const lora::Stack f32_stack = lora::open(std::vector<lora::File>{{meta_st, 1.f, lora::Apply::fold}}, linears);
+      const lora::Stack f32_stack = lora::open(std::vector<lora::File>{{meta_st, 1.f, lora::Apply::fold}}, linears, model::lora_policy());
       check::require(lora::factor_bytes(f32_stack, lora::Apply::fold, "diffusion_model.blocks.0.attn.out_proj") ==
                          expected_bytes,
                      "model.diffusion_model F32 LoRA converts to BF16 factor bytes");
@@ -122,13 +122,13 @@ int main() {
       pf << "sampler=lcm\nknots=1,0.5,0\n";
       pf.close();
       const std::string p_arg = "preset=" + preset.string();
-      const auto switched = engine::parse(std::vector<std::string_view>{p_arg, "sampler=piflow"});
+      const auto switched = model::parse(std::vector<std::string_view>{p_arg, "sampler=piflow"});
       check::require(switched.pack.knots.empty(), "sampler= clears stale preset knots");
-      const auto shifted = engine::parse(std::vector<std::string_view>{p_arg, "shift=10/2"});
+      const auto shifted = model::parse(std::vector<std::string_view>{p_arg, "shift=10/2"});
       check::require(shifted.pack.knots.empty(), "shift= clears stale preset knots");
-      const auto kept = engine::parse(std::vector<std::string_view>{p_arg, "knots=1,0.4,0", "shift=10/2"});
+      const auto kept = model::parse(std::vector<std::string_view>{p_arg, "knots=1,0.4,0", "shift=10/2"});
       check::require(kept.pack.knots.size() == 3, "explicit knots= in same batch survives shift=");
-      const auto piflow_custom = engine::parse(
+      const auto piflow_custom = model::parse(
           std::vector<std::string_view>{"sampler=piflow", "knots=0.99654,0.97188,0.91634,0.74295,0.0"});
       check::require(piflow_custom.pack.sampler == model::Sampler::piflow &&
                          piflow_custom.pack.knots.size() == 5 &&
@@ -143,7 +143,7 @@ int main() {
              models_dir.empty() ? std::filesystem::path{} : (models_dir / "loras/pi_h3_4step_dwd_adapter_int8_convrot.safetensors"),
          }) {
       if (!std::filesystem::exists(real_adapter)) continue;
-      const lora::Stack real_stack = lora::open(std::vector<lora::File>{{real_adapter, 1.f, lora::Apply::fold}}, linears);
+      const lora::Stack real_stack = lora::open(std::vector<lora::File>{{real_adapter, 1.f, lora::Apply::fold}}, linears, model::lora_policy());
       check::require(lora::factor_bytes(real_stack, lora::Apply::fold, "diffusion_model.blocks.0.attn.out_proj") ==
                          std::size_t(64 * 7168 + 5376 * 64) * 2,
                      "real pi-H3 block 0 out_proj rank-64 factor bytes");
@@ -192,7 +192,7 @@ int main() {
                                        {"dwd_norm_out.linear.weight", view_of(Dtype::f32, {16}, dummy_f32)},
                                    });
 
-      const lora::Stack diff_stack = lora::open(std::vector<lora::File>{{diff_vae, 1.f, lora::Apply::fold}}, linears);
+      const lora::Stack diff_stack = lora::open(std::vector<lora::File>{{diff_vae, 1.f, lora::Apply::fold}}, linears, model::lora_policy());
       check::require(lora::factor_bytes(diff_stack, lora::Apply::fold, "diffusion_model.blocks.0.attn.out_proj") ==
                          expected_bytes,
                      "Diffusers pi-H3 Video VAE adapter opens cleanly and maps block 0 out_proj LoRA");
@@ -227,35 +227,35 @@ int main() {
                          fc1_ov->swap_row_halves,
                      "Diffusers full-weight ff.net.0.proj overlay flags swap_row_halves");
 
-      check::require(engine::detail::has_dit_overlay_tensors(diff_vae), "Diffusers pi-H3 adapter detected as DiT overlay");
-      check::require(engine::detail::has_dit_overlay_tensors(comfy_dwd), "ComfyUI DWD adapter detected as DiT overlay");
-      check::require(!engine::detail::has_dit_overlay_tensors(plain_lora), "normal LoRA must NOT trigger DiT overlay");
-      check::require(!engine::detail::has_dit_overlay_tensors(dwd_only), "dwd-only head must NOT trigger DiT overlay");
+      check::require(model::has_dit_overlay_tensors(diff_vae), "Diffusers pi-H3 adapter detected as DiT overlay");
+      check::require(model::has_dit_overlay_tensors(comfy_dwd), "ComfyUI DWD adapter detected as DiT overlay");
+      check::require(!model::has_dit_overlay_tensors(plain_lora), "normal LoRA must NOT trigger DiT overlay");
+      check::require(!model::has_dit_overlay_tensors(dwd_only), "dwd-only head must NOT trigger DiT overlay");
 
-      engine::Options vae_opts;
+      model::Options vae_opts;
       vae_opts.loras = {{plain_lora, 0.8f, lora::Apply::branch}, {diff_vae, 1.f, lora::Apply::fold}};
-      check::require(engine::detail::resolve_adapter_overlay(vae_opts) == diff_vae,
+      check::require(model::resolve_adapter_overlay(vae_opts) == diff_vae,
                      "--lora pi-H3 adapter resolves adapter_overlay in Video VAE mode");
 
-      engine::Options dwd_via_lora;
+      model::Options dwd_via_lora;
       dwd_via_lora.loras = {{comfy_dwd, 1.f, lora::Apply::fold}};
-      check::require(engine::detail::resolve_adapter_overlay(dwd_via_lora) == comfy_dwd,
+      check::require(model::resolve_adapter_overlay(dwd_via_lora) == comfy_dwd,
                      "--lora DWD adapter resolves adapter_overlay without enabling dwd_head");
 
-      engine::Options same_both;
+      model::Options same_both;
       same_both.dwd_adapter = comfy_dwd;
       same_both.loras = {{comfy_dwd, 1.f, lora::Apply::fold}};
-      check::require(engine::detail::resolve_adapter_overlay(same_both) == comfy_dwd,
+      check::require(model::resolve_adapter_overlay(same_both) == comfy_dwd,
                      "same file in --dwd-adapter and --lora does not conflict");
 
-      engine::Options branch_err;
+      model::Options branch_err;
       branch_err.loras = {{diff_vae, 1.f, lora::Apply::branch}};
-      check::require(!check::error_of([&] { (void)engine::detail::resolve_adapter_overlay(branch_err); }).empty(),
+      check::require(!check::error_of([&] { (void)model::resolve_adapter_overlay(branch_err); }).empty(),
                      ":branch LoRA with DiT overlay must throw");
 
-      engine::Options conflict_err;
+      model::Options conflict_err;
       conflict_err.loras = {{diff_vae, 1.f, lora::Apply::fold}, {comfy_dwd, 1.f, lora::Apply::fold}};
-      check::require(check::error_of([&] { (void)engine::detail::resolve_adapter_overlay(conflict_err); })
+      check::require(check::error_of([&] { (void)model::resolve_adapter_overlay(conflict_err); })
                              .find("conflicting") != std::string::npos,
                      "multiple distinct DiT overlay files must throw");
 
@@ -271,9 +271,9 @@ int main() {
                                 : (models_dir / "loras/pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors"),
          }) {
       if (real_vae_adapter.empty() || !std::filesystem::exists(real_vae_adapter)) continue;
-      check::require(engine::detail::has_dit_overlay_tensors(real_vae_adapter),
+      check::require(model::has_dit_overlay_tensors(real_vae_adapter),
                      "real pi-H3 1.5 Video VAE adapter detected as DiT overlay");
-      const lora::Stack vae_stack = lora::open(std::vector<lora::File>{{real_vae_adapter, 1.f, lora::Apply::fold}}, linears);
+      const lora::Stack vae_stack = lora::open(std::vector<lora::File>{{real_vae_adapter, 1.f, lora::Apply::fold}}, linears, model::lora_policy());
       for (int i = 0; i < model::block_count; ++i) {
         const std::string pfx = "diffusion_model.blocks." + std::to_string(i);
         check::require(lora::factor_bytes(vae_stack, lora::Apply::fold, pfx + ".attn.out_proj") ==

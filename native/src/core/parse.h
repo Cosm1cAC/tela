@@ -62,6 +62,90 @@ inline std::string ascii_lower(std::string_view text) {
   return out;
 }
 
+inline std::string_view trim(std::string_view text) noexcept {
+  constexpr std::string_view k_blanks = " \t\r\n";
+  const std::size_t first = text.find_first_not_of(k_blanks);
+  return first == std::string_view::npos ? "" : text.substr(first, text.find_last_not_of(k_blanks) - first + 1);
+}
+
+inline std::vector<std::string_view> split(std::string_view text, char separator) {
+  std::vector<std::string_view> pieces;
+  for (std::size_t from = 0;;) {
+    const std::size_t at = text.find(separator, from);
+    pieces.push_back(text.substr(from, at == std::string_view::npos ? at : at - from));
+    if (at == std::string_view::npos) return pieces;
+    from = at + 1;
+  }
+}
+
+inline bool toggle(std::string_view key, std::string_view value, bool allow_true_false = true) {
+  if (value.empty() || value == "on" || value == "1" || (allow_true_false && value == "true")) return true;
+  if (value == "off" || value == "0" || (allow_true_false && value == "false")) return false;
+  fail(key, value, "on or off");
+}
+
+template <class T = float>
+inline T positive(std::string_view key, std::string_view value, std::string_view text) {
+  const T parsed = number<T>(key, value, text);
+  if (parsed <= T(0)) fail(key, value, "must be positive");
+  return parsed;
+}
+
+inline void set_path(std::filesystem::path& target, std::string_view key, std::string_view value) {
+  if (value.empty()) fail(key, value, "is empty");
+  target = value;
+}
+
+inline void set_opt_path(std::filesystem::path& target, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(value);
+  if (low == "off" || low == "none") target.clear();
+  else set_path(target, key, value);
+}
+
+struct OptionPair {
+  std::string key;
+  std::string_view value;
+  bool has_eq = false;
+};
+
+inline OptionPair split_pair(std::string_view raw, bool lower_key = false) {
+  const std::size_t eq = raw.find('=');
+  const std::string_view ksv = raw.substr(0, eq);
+  std::string key = lower_key ? ascii_lower(ksv) : std::string(ksv);
+  std::replace(key.begin(), key.end(), '_', '-');
+  return {std::move(key), eq == std::string_view::npos ? std::string_view{} : raw.substr(eq + 1),
+          eq != std::string_view::npos};
+}
+
+inline std::size_t vram_budget_bytes(std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(value);
+  if (low == "auto" || low == "0" || low == "off" || low == "none") return 0;
+  std::size_t unit = 0;
+  std::string_view num;
+  if (low.ends_with("gib")) {
+    unit = std::size_t(1) << 30;
+    num = std::string_view(low).substr(0, low.size() - 3);
+  } else if (low.ends_with("gb")) {
+    unit = std::size_t(1) << 30;
+    num = std::string_view(low).substr(0, low.size() - 2);
+  } else if (low.ends_with("mib")) {
+    unit = std::size_t(1) << 20;
+    num = std::string_view(low).substr(0, low.size() - 3);
+  } else if (low.ends_with("mb")) {
+    unit = std::size_t(1) << 20;
+    num = std::string_view(low).substr(0, low.size() - 2);
+  } else {
+    fail(key, value, "wanted auto, <MiB>mb, or <GiB>gb (e.g. 8gb, 12gb, 16gb, 7230mb)");
+  }
+  if (num.empty()) fail(key, value, "missing numeric amount before unit");
+  const double amount = number<double>(key, value, num);
+  if (amount <= 0.0) fail(key, value, "must be positive");
+  const double bytes = amount * double(unit);
+  if (!(bytes > 0.0 && bytes <= double(std::size_t(1024) << 30)))
+    fail(key, value, "budget out of range (must be <= 1024 GiB)");
+  return static_cast<std::size_t>(std::llround(bytes));
+}
+
 inline std::size_t byte_env(const char* name) {
   const std::string s = ascii_lower(os::env_var(name));
   if (s.empty()) return 0;
@@ -203,6 +287,19 @@ inline std::filesystem::path resolve_model(const std::filesystem::path& spec, st
   if (!required) return roots.empty() ? spec : roots.front().dir / folder / spec;
   throw std::runtime_error(std::string(role) + " '" + spec.string() + "' not found" +
                            (tried.empty() ? " (set TELA_MODELS or pass --models)" : " (searched: " + tried + ")"));
+}
+
+inline std::filesystem::path find_first_file(std::span<const ModelRoot> roots, std::string_view folder,
+                                             std::span<const std::string_view> names) {
+  std::error_code ec;
+  for (const std::string_view name : names) {
+    for (const ModelRoot& rt : roots) {
+      if (rt.dir.empty()) continue;
+      const std::filesystem::path cand = rt.dir / folder / name;
+      if (std::filesystem::is_regular_file(cand, ec) && !ec) return cand;
+    }
+  }
+  return {};
 }
 
 inline std::filesystem::path resolve_models_dir(const std::filesystem::path& explicit_dir = {}) {

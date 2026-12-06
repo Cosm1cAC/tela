@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/stages.h"
+#include "models/h3/stages.h"
 
 #include <array>
 #include <cstdint>
@@ -15,6 +15,8 @@ struct Encoders {
   std::function<void(const h3_inputs&, const Geometry&, bool need_prompt, bool need_sheet, bool need_guide,
                      bool need_sound, bool need_keyframes)>
       prepare;
+  std::function<bool()> should_overlap;
+  std::function<void(bool)> set_overlap;
   std::function<Prompt(const h3_inputs&, const Geometry&)> prompt;
   std::function<std::vector<Sheet>(const h3_inputs&, const Geometry&)> sheets;
   std::function<std::vector<Guide>(const h3_inputs&, const Geometry&)> guides;

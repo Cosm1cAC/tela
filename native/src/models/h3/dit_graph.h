@@ -67,11 +67,7 @@ struct GraphPerfSnapshot {
 
 using GraphEntry = GraphCacheEntry<GraphKey, GraphPerfSnapshot>;
 
-struct DitGraphCache : GraphCache<GraphKey, GraphPerfSnapshot, k_max_graph_entries> {
-  std::vector<WarmShapeKey> warmed_shapes;
-
-  bool is_warmed(const WarmShapeKey& shape) const;
-  void mark_warmed(const WarmShapeKey& shape);
+struct DitGraphCache : GraphCache<GraphKey, GraphPerfSnapshot, k_max_graph_entries, WarmShapeKey> {
   void evict_branch(int cfg_branch) noexcept;
 };
 

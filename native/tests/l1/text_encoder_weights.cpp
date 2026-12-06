@@ -55,11 +55,11 @@ void check_layer(const Compare& c, const Layer& l, int layer) {
   c.parts(l.k_norm, {a + "k_norm.weight"});
 }
 
-void check_vision(const Compare (&c)[3], const Vision& v) {
+void check_vision(const Compare (&c)[3], const Vision& v, const Config& cfg) {
   c[0].parts(v.patch.codes, {"visual.patch_embed.proj.weight"});
   c[0].parts(v.patch.bias, {"visual.patch_embed.proj.bias"});
   c[0].parts(v.pos, {"visual.pos_embed.weight"});
-  for (int b = 0; b < vision_blocks; ++b) {
+  for (int b = 0; b < cfg.vision_blocks; ++b) {
     const Compare& s = c[b <= 8 ? 0 : b <= 16 ? 1 : 2];
     const std::string p = "visual.blocks." + std::to_string(b) + ".";
     const VisionBlock& block = v.blocks[b];
@@ -105,9 +105,10 @@ int main() {
     const std::filesystem::path file = find_checkpoint();
     if (!std::filesystem::exists(file)) throw check::Skip{"no text encoder at " + file.string()};
     const Safetensors checkpoint(file);
+    const Config cfg = Config::load(checkpoint);
 
     auto start = std::chrono::steady_clock::now();
-    const Host host = load(checkpoint);
+    const Host host = load(checkpoint, cfg);
     std::size_t total = 0;
     for (const auto& copies : host.pieces.copies)
       for (const Copy& c : copies) total += c.bytes;
@@ -115,9 +116,9 @@ int main() {
     std::printf("load: %.2f s, pinned %.2f GB for %.2f GB of pieces, resident %.2f GB (%zu B), slot %.1f MB, %zu pieces\n",
                 seconds_since(start), (host.region ? host.region->size() : 0) / 1e9, total / 1e9, rss / 1e9, rss,
                 host.pieces.slot_bytes / 1e6, host.pieces.copies.size());
-    require(int(host.pieces.copies.size()) == vision_pieces + layers, "53 pieces");
+    require(int(host.pieces.copies.size()) == vision_pieces + cfg.layers, "53 pieces");
 
-    const Layer shape = layer_at(host.pieces.copies[vision_pieces][0].host);
+    const Layer shape = layer_at(host.pieces.copies[vision_pieces][0].host, cfg);
     require(shape.qkv.rows == 10240 && shape.gate_up.rows == 51200 && shape.down.cols == 25600, "layer view shapes");
 
     std::byte* device;
@@ -139,15 +140,15 @@ int main() {
       };
       const Fetched v[3] = {fetch(0, back[0]), fetch(1, back[1]), fetch(2, back[2])};
       const Compare c[3] = {{checkpoint, v[0]}, {checkpoint, v[1]}, {checkpoint, v[2]}};
-      check_vision(c, vision_at(v[0].device, v[1].device, v[2].device));
+      check_vision(c, vision_at(v[0].device, v[1].device, v[2].device, cfg), cfg);
       for (int piece = 0; piece < vision_pieces; ++piece) ring.release(piece);
-      for (int layer = 0; layer < layers; ++layer) {
+      for (int layer = 0; layer < cfg.layers; ++layer) {
         const Fetched f = fetch(vision_pieces + layer, back[0]);
-        check_layer({checkpoint, f}, layer_at(f.device), layer);
+        check_layer({checkpoint, f}, layer_at(f.device, cfg), layer);
         ring.release(vision_pieces + layer);
       }
     }
-    std::printf("bytes: all %d pieces equal the checkpoint\n", vision_pieces + layers);
+    std::printf("bytes: all %d pieces equal the checkpoint\n", vision_pieces + cfg.layers);
 
     const auto plain = [&] {
       CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -163,7 +164,7 @@ int main() {
       const auto t = std::chrono::steady_clock::now();
       {
         Ring ring(host.pieces, slots, device, stream);
-        for (int piece = 0; piece < vision_pieces + layers; ++piece) {
+        for (int piece = 0; piece < vision_pieces + cfg.layers; ++piece) {
           ring.acquire(piece);
           ring.release(piece);
         }

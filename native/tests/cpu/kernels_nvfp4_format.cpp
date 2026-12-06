@@ -1,6 +1,6 @@
 #include "check.h"
 #include "core/safetensors.h"
-#include "engine/options.h"
+#include "models/h3/options.h"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "models/h3/dit.h"
@@ -222,42 +222,42 @@ void test_quant_dequant_and_sf_layout() {
 
 void test_options() {
   const std::vector<std::string_view> q_nv = {"quant=dit=nvfp4", "format=nvfp4"};
-  const engine::Options o1 = engine::parse(q_nv);
+  const model::Options o1 = model::parse(q_nv);
   require(o1.overrides.weights == linear::Format::nvfp4 && o1.overrides.linear == linear::Path::base &&
               o1.quantize_format == linear::Format::nvfp4 && !o1.is_nvfp4_hadamard,
           "options parse dit=nvfp4, format=nvfp4, default hadamard=false (4/6-only)");
   {
     const std::vector<std::string_view> q_a8 = {"quant=dit=nvfp4a8"};
-    const engine::Options oa8 = engine::parse(q_a8);
+    const model::Options oa8 = model::parse(q_a8);
     require(oa8.overrides.weights == linear::Format::nvfp4 && oa8.overrides.linear == linear::Path::w4a8,
             "options must parse quant=dit=nvfp4a8 to nvfp4 + w4a8");
   }
   for (const std::string_view bad : {"quant=dit=fp4", "quant=dit=fp4a8", "quant=dit=nvfp4-a8"}) {
-    require(!error_of([&] { (void)engine::parse(std::vector<std::string_view>{bad}); }).empty(),
+    require(!error_of([&] { (void)model::parse(std::vector<std::string_view>{bad}); }).empty(),
             std::string("legacy alias must throw: ") + std::string(bad));
   }
   const std::vector<std::string_view> q_hnone = {"format=nvfp4", "hadamard=none"};
-  require(!engine::parse(q_hnone).is_nvfp4_hadamard, "hadamard=none disables H_16");
+  require(!model::parse(q_hnone).is_nvfp4_hadamard, "hadamard=none disables H_16");
   const std::vector<std::string_view> q_h16 = {"format=nvfp4", "hadamard=16", "lora=pika_ref2va.safetensors:1.0"};
-  const engine::Options o_h16 = engine::parse(q_h16);
+  const model::Options o_h16 = model::parse(q_h16);
   require(o_h16.is_nvfp4_hadamard && o_h16.loras.size() == 1 && o_h16.loras[0].apply == lora::Apply::fold &&
               o_h16.loras[0].strength == 1.0f,
           "hadamard=16 and default :fold LoRA parsed cleanly for quantize");
   const std::vector<std::string_view> q_bad = {"format=fp3"};
-  require(!error_of([&] { engine::parse(q_bad); }).empty(), "invalid format must throw");
+  require(!error_of([&] { model::parse(q_bad); }).empty(), "invalid format must throw");
   const std::vector<std::string_view> q_badh = {"hadamard=32"};
-  require(!error_of([&] { engine::parse(q_badh); }).empty(), "invalid hadamard must throw");
+  require(!error_of([&] { model::parse(q_badh); }).empty(), "invalid hadamard must throw");
 }
 
 void test_act_scales_option() {
   const std::vector<std::string_view> q_dash = {"format=nvfp4", "act-scales=/tmp/my-scales.safetensors"};
-  require(engine::parse(q_dash).act_scales == "/tmp/my-scales.safetensors", "act-scales must populate opts.act_scales");
+  require(model::parse(q_dash).act_scales == "/tmp/my-scales.safetensors", "act-scales must populate opts.act_scales");
 
   const std::vector<std::string_view> q_under = {"format=nvfp4", "act_scales=/tmp/my-scales.safetensors"};
-  require(engine::parse(q_under).act_scales == "/tmp/my-scales.safetensors", "act_scales must populate opts.act_scales");
+  require(model::parse(q_under).act_scales == "/tmp/my-scales.safetensors", "act_scales must populate opts.act_scales");
 
   const std::vector<std::string_view> q_empty = {"act-scales="};
-  require(!error_of([&] { engine::parse(q_empty); }).empty(), "empty act-scales must throw");
+  require(!error_of([&] { model::parse(q_empty); }).empty(), "empty act-scales must throw");
 }
 
 void test_choose_sf_weighted() {

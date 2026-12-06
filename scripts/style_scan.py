@@ -69,7 +69,7 @@ def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
         (
             "3_core_engine_cli",
             (
-                f"{pfx}src/core/", f"{pfx}src/gpu/", f"{pfx}src/layout/",
+                f"{pfx}src/core/", f"{pfx}src/gpu/",
                 f"{pfx}src/engine/", f"{pfx}apps/", f"{pfx}include/",
             ),
         ),

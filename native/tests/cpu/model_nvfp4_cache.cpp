@@ -1,7 +1,7 @@
 #include "check.h"
 #include "core/os.h"
 #include "core/safetensors.h"
-#include "engine/options.h"
+#include "models/h3/options.h"
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/nvfp4_format.h"
@@ -21,13 +21,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-
-namespace h3::engine::detail {
-const char* quant_label(const gpu::Precision& p);
-bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next, const gpu::Precision& cur_precision,
-                         const gpu::Precision& next_precision, const std::vector<lora::File>& cur_eff,
-                         const std::vector<lora::File>& next_eff);
-}
 
 namespace {
 
@@ -346,9 +339,9 @@ void test_concurrent_stream_writer(const fs::path& dir) {
 }
 
 void test_reload_and_guards() {
-  using engine::Options;
-  using engine::detail::needs_weight_reload;
-  using engine::detail::quant_label;
+  using model::Options;
+  using model::needs_weight_reload;
+  using model::quant_label;
 
   Options cur;
   cur.checkpoint = "base.safetensors";

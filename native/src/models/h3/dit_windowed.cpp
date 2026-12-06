@@ -488,7 +488,7 @@ void activate_window(Model& model, std::span<const ContextWindow> windows, Windo
     upload(b.positions, win.layout.positions, stream);
     embed::build_rope(b.positions, win.layout.rows, model.weights.inv_freq, b.rope, stream);
     if (!same_layout_plan(win.layout, prev.layout))
-      plan::begin(ctx.win_attn, win.layout, k_plan_dims, model.plan, b.plan_state, stream, false);
+      plan::begin(ctx.win_attn, win.layout.plan, k_plan_dims, model.plan, b.plan_state, stream, false);
   }
   upload(b.curve_t, ctx.win_curve_t[wi], stream);
   embed::sample_curve(model.weights.curve_table, b.curve_t, int(ctx.win_curve_t[wi].size()), b.curve, stream);
@@ -535,7 +535,7 @@ WindowContext prepare_window_tables(Model& model, const Request& base, std::span
 
   reset_device_masks(b, ctx, true, stream);
   detail::init_render_tables(model, ctx.win_reqs[0], ctx.win_attn, stream);
-  ctx.phase1_reblock_sparse = plan::spark::sparse_rows(w0.layout);
+  ctx.phase1_reblock_sparse = plan::spark::sparse_rows(w0.layout.plan);
   restore_reblock.phase1 = std::move(model.plan.reblock_cache);
 
   std::size_t max_cond_v = 0;
@@ -734,7 +734,7 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
     activate_window(model, windows, ctx, wi, stream, true);
     upload_phase1_window(b, base, windows, ctx, wi, st, prev_mask_sig, lcm_noises, stream);
 
-    const bool win_can_reblock = use_p1_reblock && plan::spark::sparse_rows(win.layout) == ctx.phase1_reblock_sparse;
+    const bool win_can_reblock = use_p1_reblock && plan::spark::sparse_rows(win.layout.plan) == ctx.phase1_reblock_sparse;
     if (win_can_reblock) model.plan.reblock_cache = std::move(restore_reblock.phase1);
     run_phase1_steps(model, base, ctx, wi, windows.size(), win_can_reblock, wp, marks, result, stream);
     if (win_can_reblock) {
@@ -814,7 +814,7 @@ void prepare_phase2_state(Model& model, const Request& base, std::span<const Con
   if (ctx.win_attn.variant == plan::Variant::spark && p2_spark_steps >= 2) {
     std::size_t total_bytes = 0;
     for (const ContextWindow& w : windows) {
-      const int sp = plan::spark::sparse_rows(w.layout);
+      const int sp = plan::spark::sparse_rows(w.layout.plan);
       total_bytes += std::size_t(block_count) * round_up(std::size_t(heads) * sp * sizeof(std::int32_t), std::size_t(256));
     }
     const std::size_t owned = restore_reblock.phase1 ? restore_reblock.phase1->host_bytes() : 0;
@@ -826,11 +826,11 @@ void prepare_phase2_state(Model& model, const Request& base, std::span<const Con
         restore_reblock.per_win[0] = std::move(restore_reblock.phase1);
       } else {
         restore_reblock.per_win[0] = std::make_unique<plan::ReblockCache>();
-        restore_reblock.per_win[0]->prepare(block_count, plan::spark::sparse_rows(windows[0].layout), heads, true);
+        restore_reblock.per_win[0]->prepare(block_count, plan::spark::sparse_rows(windows[0].layout.plan), heads, true);
       }
       for (std::size_t wi = 1; wi < windows.size(); ++wi) {
         restore_reblock.per_win[wi] = std::make_unique<plan::ReblockCache>();
-        restore_reblock.per_win[wi]->prepare(block_count, plan::spark::sparse_rows(windows[wi].layout), heads, false);
+        restore_reblock.per_win[wi]->prepare(block_count, plan::spark::sparse_rows(windows[wi].layout.plan), heads, false);
       }
       return;
     }

@@ -3,6 +3,7 @@
 #include "gpu/profile.h"
 #include "int8_oracle.h"
 #include "lora/lora.h"
+#include "models/h3/lora_policy.h"
 #include "models/h3/dit.h"
 
 #include <algorithm>
@@ -267,8 +268,8 @@ int main() {
     model::Model model;
     model.profile = gpu::pick(gpu::read(0), gpu::Overrides{.weights = linear::Format::int8});
     const std::vector<lora::Linear> linears = model::linears();
-    const lora::Stack none = lora::open(std::vector<lora::File>{}, linears);
-    const lora::Stack chain = lora::open(std::vector<lora::File>{{pika, 1.f}, {slider, 1.5f}}, linears);
+    const lora::Stack none = lora::open(std::vector<lora::File>{}, linears, model::lora_policy());
+    const lora::Stack chain = lora::open(std::vector<lora::File>{{pika, 1.f}, {slider, 1.5f}}, linears, model::lora_policy());
 
     for (const lora::Stack* stack : {&none, &chain}) std::printf("%s, first load: %.1f s\n", stack == &none ? "no LoRA" : render_set, timed_load(model, file, *stack, stream).seconds);
     const Cost plain = timed_load(model, file, none, stream);

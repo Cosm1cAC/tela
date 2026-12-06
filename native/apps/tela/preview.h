@@ -50,7 +50,7 @@ struct HudSnapshot {
   bool is_spark = true, has_decode = true;
   float spark_topk = 0.2f;
   std::size_t vram_used_bytes = 0, vram_total_bytes = 0, vram_budget_bytes = 0, stream_bytes = 0;
-  double elapsed_s = 0.0, stage_elapsed_s = 0.0, last_step_ms = 0.0;
+  double elapsed_s = 0.0, stage_elapsed_s = 0.0, last_step_ms = 0.0, step_tflops = 0.0;
   int last_step_idx = -1;
   double encode_ms = -1.0, dit_ms = -1.0, decode_ms = -1.0;
 };
@@ -95,11 +95,13 @@ class PreviewHud {
 
   void set_output_name(std::string output_name);
   void finish();
+  HudSnapshot snapshot() const;
+  bool has_decoded_preview() const;
   static void callback(void* ctx, const h3_progress_event* event);
 
  private:
   struct BlockTick { PreviewHud* hud; int step, steps, block, blocks; };
-  struct StepReady { PreviewHud* hud; int buf_idx, step, steps, num_frames, video_h, video_w; double step_ms, dit_ms; };
+  struct StepReady { PreviewHud* hud; int buf_idx, step, steps, num_frames, video_h, video_w; double step_ms, dit_ms, step_tflops; };
 
   void on_event(const h3_progress_event& ev);
   void apply_common_locked(const h3_progress_event& ev);
@@ -125,7 +127,7 @@ class PreviewHud {
   void write_tty(std::string_view data);
   void restore_terminal();
 
-  std::mutex mu_;
+  mutable std::mutex mu_;
   std::condition_variable cv_;
   std::thread worker_;
   bool running_ = false, dirty_ = false, is_finished_ = false, has_drawn_ = false, has_cal_line_ = false;

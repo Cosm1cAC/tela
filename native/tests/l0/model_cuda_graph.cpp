@@ -9,7 +9,7 @@
 #include "core/sha256.h"
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
-#include "layout/layout.h"
+#include "models/h3/layout.h"
 #include "lora/ref_branch.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit.h"

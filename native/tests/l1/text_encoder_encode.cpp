@@ -1,6 +1,7 @@
 #include "test_gpu_utils.h"
 #include "../text_encoder_test.h"
 #include "core/check.h"
+#include "models/h3/prompt_format.h"
 #include "models/qwen3vl/qwen3vl.h"
 
 #include <algorithm>
@@ -94,7 +95,8 @@ void run_case(const char* name, Encoder& encoder, cudaStream_t stream) {
   Clip b{.prompt = text_of(check::repo("eval/clips/aqm-prompt.txt")),
          .videos = {{.frames = {a.videos[0].frames.rbegin(), a.videos[0].frames.rend()}, .has_soundtrack = true}}};
 
-  const Batch single = encode(encoder, sheet, std::span(&a, 1), std::nullopt, stream);
+  const int hidden = config(encoder).hidden;
+  const Batch single = model::prompt_format::encode(encoder, sheet, std::span(&a, 1), std::nullopt, stream);
   const Prompt& got = single.prompts[0];
   check::require(got.tags == check::read<std::uint8_t>(dump, "Prompt.tags"), std::string(name) + ": tags differ from the reference's");
 
@@ -119,11 +121,11 @@ void run_case(const char* name, Encoder& encoder, cudaStream_t stream) {
   }
 
   const Clip pair[] = {a, b};
-  const Batch batch = encode(encoder, sheet, pair, std::nullopt, stream);
+  const Batch batch = model::prompt_format::encode(encoder, sheet, pair, std::nullopt, stream);
   check::require(batch.prompts[0].states.size() == got.states.size() &&
                      std::memcmp(batch.prompts[0].states.data(), got.states.data(), got.states.size() * 2) == 0,
                  std::string(name) + ": clip A differs between alone and in a batch");
-  const Batch cached = encode(encoder, sheet, std::span(&b, 1), batch.prefix, stream);
+  const Batch cached = model::prompt_format::encode(encoder, sheet, std::span(&b, 1), batch.prefix, stream);
   check::require(cached.prompts[0].states.size() == batch.prompts[1].states.size() &&
                      std::memcmp(cached.prompts[0].states.data(), batch.prompts[1].states.data(), cached.prompts[0].states.size() * 2) == 0,
                  std::string(name) + ": clip B differs between a fresh and a cached prefix");
@@ -131,9 +133,12 @@ void run_case(const char* name, Encoder& encoder, cudaStream_t stream) {
 
   std::vector<double> one, two, four;
   const Clip quad[] = {a, b, a, b};
-  for (int i = 0; i < 5; ++i) one.push_back(seconds([&] { encode(encoder, sheet, std::span(&a, 1), std::nullopt, stream); }));
-  for (int i = 0; i < 3; ++i) two.push_back(seconds([&] { encode(encoder, sheet, pair, std::nullopt, stream); }));
-  for (int i = 0; i < 3; ++i) four.push_back(seconds([&] { encode(encoder, sheet, quad, std::nullopt, stream); }));
+  for (int i = 0; i < 5; ++i)
+    one.push_back(seconds([&] { model::prompt_format::encode(encoder, sheet, std::span(&a, 1), std::nullopt, stream); }));
+  for (int i = 0; i < 3; ++i)
+    two.push_back(seconds([&] { model::prompt_format::encode(encoder, sheet, pair, std::nullopt, stream); }));
+  for (int i = 0; i < 3; ++i)
+    four.push_back(seconds([&] { model::prompt_format::encode(encoder, sheet, quad, std::nullopt, stream); }));
   std::sort(one.begin(), one.end());
   std::sort(two.begin(), two.end());
   std::sort(four.begin(), four.end());
@@ -148,7 +153,8 @@ void run_case(const char* name, Encoder& encoder, cudaStream_t stream) {
 
 int main() {
   return test_gpu::run("text_encoder_encode", [] {
-    auto encoder = open(te_test::checkpoint(), check::repo("native/assets/qwen2-tokenizer"));
+    OpenOptions opts{.added_tokens = model::prompt_format::added_tokens()};
+    auto encoder = open(te_test::checkpoint(), check::repo("native/assets/qwen2-tokenizer"), opts);
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     for (const char* name : te_test::cases) run_case(name, *encoder, stream);

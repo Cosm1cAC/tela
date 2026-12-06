@@ -55,7 +55,8 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
       fc1.path == fc2.path && (fc2.in_features() % 128 == 0) &&
       (fc1.format == linear::Format::int8 || fc1.w.bias == nullptr);
   constexpr int k_max_fused_branches = 4;
-  auto branch_fusable = [](std::span<const lora::Factors> br) noexcept {
+  auto branch_fusable = [&](std::span<const lora::Factors> br) noexcept {
+    if (!lora::can_branch_down(br, fc1.out_features())) return false;
     int n_active = 0;
     for (const lora::Factors& f : br) {
       if (f.rank <= 0 || f.scale == 0.f) continue;
@@ -125,7 +126,8 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
         fc1.has_branch()
             ? c.alloc_ws((use_fused_sq || (use_fused_swiglu && nvfp4_br_swiglu))
                              ? lora::down_scratch_bytes(fc1.branch, n)
-                             : lora::branch_scratch_bytes(fc1.branch, n, in_cols, linear::Input::plain, false))
+                             : lora::branch_scratch_bytes(fc1.branch, n, in_cols, linear::Input::plain, false,
+                                                          fc1.out_features()))
             : Workspace{};
     auto fc1_out = (!use_fused_swiglu) ? c.alloc<__nv_bfloat16>(n, fc1.out_features()) : Tensor<__nv_bfloat16>{};
     auto act_buf = ((use_fused_swiglu && !use_fused_sq) || sq_emit_act || need_sw_strip)
@@ -142,7 +144,8 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
     auto fc2_y_tmp = need_y_tmp ? c.alloc<__nv_bfloat16>(n, fc2.out_features()) : Tensor<__nv_bfloat16>{};
     auto fc2_br_ws =
         fc2.has_branch()
-            ? c.alloc_ws(lora::branch_scratch_bytes(fc2.branch, n, fc2.in_features(), fc2_in_kind, fuse_fc2_gate))
+            ? c.alloc_ws(lora::branch_scratch_bytes(fc2.branch, n, fc2.in_features(), fc2_in_kind, fuse_fc2_gate,
+                                                    fc2.out_features()))
             : Workspace{};
     if (c.is_measuring()) continue;
 
@@ -197,8 +200,8 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
       }
       linear::multiply(fc1.format, fc1.path, fc1_in.coded, fc1.w, fc1_out.data, c.stream);
       if (fc1.has_branch())
-        lora::branch(fc1.branch, linear::Input::plain, fc1_in.plain.data, n, in_cols, fc1_out.data,
-                     fc1_br_ws.data, c.stream);
+        lora::branch(fc1.branch, linear::Input::plain, fc1_in.plain.data, n, in_cols, fc1_out.data, fc1_br_ws.data,
+                     c.stream, fc1.out_features());
       if (chunk_post_fc1)
         detail::emit_post(hooks.post_fc1_pre_act, hooks.post_ctx, hooks.post_begin, hooks.post_end,
                           chunk_r0, n, fc1_out, nullptr, fc1_in.plain, linear::Input::plain, c.stream);

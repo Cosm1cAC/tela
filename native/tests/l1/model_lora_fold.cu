@@ -4,6 +4,7 @@
 #include "int8_oracle.h"
 #include "kernels/linear/linear.h"
 #include "lora/lora.h"
+#include "models/h3/lora_policy.h"
 #include "models/h3/dit.h"
 
 #include <algorithm>
@@ -194,7 +195,7 @@ void check_alpha(const Safetensors& pika_file, cudaStream_t stream) {
   const TensorView alpha_view{Dtype::f32, {}, reinterpret_cast<const std::byte*>(&alpha), sizeof alpha};
   const std::filesystem::path file = std::filesystem::temp_directory_path() / "p10_alpha.safetensors";
   write_safetensors(file, std::vector<std::pair<std::string, TensorView>>{{key + ".lora_A.weight", a}, {key + ".lora_B.weight", b}, {key + ".alpha", alpha_view}});
-  const lora::Stack stack = lora::open(std::vector<lora::File>{{file, 2.f}}, model::linears());
+  const lora::Stack stack = lora::open(std::vector<lora::File>{{file, 2.f}}, model::linears(), model::lora_policy());
   require(lora::factor_bytes(stack, lora::Apply::branch, key) == 0, "a fold file counted for the branch list");
   Buffer<std::uint8_t> memory(lora::factor_bytes(stack, lora::Apply::fold, key));
   const std::vector<lora::Factors> factors = lora::read_factors(stack, lora::Apply::fold, key, memory.pointer, stream);
@@ -224,7 +225,7 @@ int main() {
     const std::vector<Set> all = sets();
     const std::vector<lora::Linear> model_linears = model::linears();
     std::vector<lora::Stack> stacks;
-    for (const Set& set : all) stacks.push_back(lora::open(set.files, model_linears));
+    for (const Set& set : all) stacks.push_back(lora::open(set.files, model_linears, model::lora_policy()));
     check_alpha(Safetensors(pika), stream);
 
     std::string failures;

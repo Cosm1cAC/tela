@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace h3::embed {
 namespace {
@@ -208,6 +209,24 @@ __global__ void denoise_audio_kernel(const float* rows, int audio_t, const float
   out[i] = __fadd_rn(x_src, __fmul_rn(-sigma_v, vel));
 }
 
+struct PddWeights {
+  float w[64];
+  int count;
+};
+
+template <class T>
+__global__ void blend_pdd_kernel(const T* bank, std::size_t stride, int start, PddWeights pw, T* out) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= stride) return;
+  float acc = 0.f;
+  for (int k = 0; k < pw.count; ++k) {
+    const T v = bank[std::size_t(start + k) * stride + i];
+    acc += pw.w[k] * (std::is_same_v<T, __nv_bfloat16> ? __bfloat162float(v) : float(v));
+  }
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) out[i] = __float2bfloat16_rn(acc);
+  else out[i] = acc;
+}
+
 }
 
 void patchify(const float* latent, int t, int h, int w, float* rows, cudaStream_t stream) {
@@ -267,6 +286,19 @@ void denoise_audio(const float* rows, int audio_t, const float* x_audio, float s
   require(audio_t > 0, "denoise_audio needs a positive audio length");
   denoise_audio_kernel<<<blocks_for(std::size_t(audio_in) * 2 * audio_t, k_block), k_block, 0, stream>>>(
       rows, audio_t, x_audio, sigma_v, sigma_a, audio_scale, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void blend_pdd_head_gpu(const __nv_bfloat16* head_bank, const float* bias_bank, std::size_t one_w, std::size_t one_b,
+                        int start, int count, const float* host_weights, __nv_bfloat16* out_w, float* out_b,
+                        cudaStream_t stream) {
+  if (count <= 0 || count > 64) throw std::runtime_error("blend_pdd_head_gpu: span count out of range [1, 64]");
+  PddWeights pw{};
+  pw.count = count;
+  for (int k = 0; k < count; ++k) pw.w[k] = host_weights[k];
+  blend_pdd_kernel<<<blocks_for(one_w, 256), 256, 0, stream>>>(head_bank, one_w, start, pw, out_w);
+  CUDA_CHECK(cudaGetLastError());
+  blend_pdd_kernel<<<blocks_for(one_b, 256), 256, 0, stream>>>(bias_bank, one_b, start, pw, out_b);
   CUDA_CHECK(cudaGetLastError());
 }
 

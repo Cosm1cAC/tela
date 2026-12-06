@@ -496,7 +496,11 @@ std::array<std::string, 5> format_hud_lines(const HudSnapshot& s) {
                                   sep, pal::smoke300, s.resident_blocks, s.total_blocks, sep, pal::smoke500, ring, pal::reset);
 
   const bool active_dense = !s.is_spark || (s.phase == HudPhase::sample && s.step < 2);
-  const double tops = effective_tops(s.packed_rows, s.last_step_ms, !s.is_spark || (s.last_step_idx >= 0 && s.last_step_idx < 2), s.spark_topk);
+  const double tops = (s.step_tflops > 0.0 && s.last_step_ms > 0.0)
+                          ? (s.step_tflops / (s.last_step_ms / 1000.0))
+                          : effective_tops(s.packed_rows, s.last_step_ms,
+                                           !s.is_spark || (s.last_step_idx >= 0 && s.last_step_idx < 2),
+                                           s.spark_topk);
   std::string line4 = std::format("{}{:<10}{} {}{}{}{}{}{}{}{}{}", pal::smoke500, "compute", pal::reset, pal::bone100,
                                   active_dense ? "dense" : std::format("spark {:.0f}%", s.spark_topk * 100.0f), sep,
                                   pal::smoke300, s.last_step_ms > 0.0 ? std::format("{:.1f} s/step", s.last_step_ms / 1000.0) : "-- s/step",
@@ -548,6 +552,16 @@ void install_cli_signal_handlers() {
 void PreviewHud::set_output_name(std::string output_name) {
   std::lock_guard<std::mutex> lock(mu_);
   snap_.output_name = output_name.empty() ? "out.mp4" : std::move(output_name);
+}
+
+HudSnapshot PreviewHud::snapshot() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return snap_;
+}
+
+bool PreviewHud::has_decoded_preview() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return has_decoded_rgb_;
 }
 
 PreviewHud::PreviewHud(std::string output_name) {
@@ -680,6 +694,7 @@ void PreviewHud::on_step_ready_host(const StepReady& r) {
     snap_.step = snap_.last_step_idx = r.step, snap_.block = snap_.blocks, snap_.last_step_ms = r.step_ms;
     if (r.steps > 0) snap_.steps = r.steps;
     if (r.dit_ms >= 0.0) snap_.dit_ms = r.dit_ms;
+    if (r.step_tflops > 0.0) snap_.step_tflops = r.step_tflops;
     dirty_ = true;
   }
   cv_.notify_one();
@@ -689,20 +704,24 @@ void PreviewHud::apply_common_locked(const h3_progress_event& ev) {
   if (ev.gpu_name) snap_.gpu_name = ev.gpu_name;
   if (ev.quant) snap_.quant = ev.quant;
   snap_.cc = ev.cc, snap_.frames = ev.frames, snap_.width = ev.width, snap_.height = ev.height;
-  snap_.steps = ev.steps > 0 ? ev.steps : 6, snap_.blocks = ev.blocks > 0 ? ev.blocks : 50;
-  snap_.resident_blocks = ev.resident_blocks, snap_.total_blocks = ev.total_blocks > 0 ? ev.total_blocks : 50;
+  if (ev.steps > 0) snap_.steps = ev.steps;
+  if (ev.blocks > 0) snap_.blocks = ev.blocks;
+  snap_.resident_blocks = ev.resident_blocks;
+  if (ev.total_blocks > 0) snap_.total_blocks = ev.total_blocks;
   snap_.is_spark = ev.is_spark != 0, snap_.spark_topk = ev.spark_topk, snap_.vram_budget_bytes = ev.vram_budget;
   if (ev.packed_rows > 0) snap_.packed_rows = ev.packed_rows;
   if (ev.stream_bytes > 0) snap_.stream_bytes = ev.stream_bytes;
   if (ev.encode_ms >= 0.0) snap_.encode_ms = ev.encode_ms;
   if (ev.dit_ms >= 0.0) snap_.dit_ms = ev.dit_ms;
   if (ev.decode_ms >= 0.0) snap_.decode_ms = ev.decode_ms;
+  if (ev.step_tflops > 0.0) snap_.step_tflops = ev.step_tflops;
 }
 
 void PreviewHud::on_calibrate(const h3_progress_event& ev) {
   std::lock_guard<std::mutex> lock(mu_);
   apply_common_locked(ev);
-  snap_.phase = HudPhase::calibrate, snap_.block = ev.block, snap_.blocks = ev.blocks > 0 ? ev.blocks : 50;
+  snap_.phase = HudPhase::calibrate, snap_.block = ev.block;
+  if (ev.blocks > 0) snap_.blocks = ev.blocks;
   snap_.calibrate_label = ev.label ? ev.label : "";
   snap_.stage_elapsed_s = ev.stage_ms > 0.0 ? ev.stage_ms / 1000.0 : elapsed_sec(render_t0_);
   std::string line = format_calibrate_line(snap_.block, snap_.blocks, snap_.stage_elapsed_s, snap_.calibrate_label, true, 24);
@@ -713,7 +732,7 @@ void PreviewHud::on_calibrate(const h3_progress_event& ev) {
 
 void PreviewHud::on_stage_start(const h3_progress_event& ev, bool is_encode) {
   clear_cal_line();
-  if (!is_encode) ensure_buffers(ev.video_h, ev.video_w);
+  if (!is_encode && (ev.latent_channels == 0 || ev.latent_channels == 24)) ensure_buffers(ev.video_h, ev.video_w);
   refresh_vram();
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -722,7 +741,7 @@ void PreviewHud::on_stage_start(const h3_progress_event& ev, bool is_encode) {
     snap_.step = snap_.block = 0;
     if (is_encode || !running_) {
       snap_.has_decode = is_encode;
-      reset_grid_locked(ev.video_w, ev.video_h);
+      reset_grid_locked(ev.video_w > 0 ? ev.video_w : ev.width, ev.video_h > 0 ? ev.video_h : ev.height);
       render_t0_ = Clock::now();
     }
     stage_t0_ = Clock::now(), dirty_ = true;
@@ -732,37 +751,82 @@ void PreviewHud::on_stage_start(const h3_progress_event& ev, bool is_encode) {
 }
 
 void PreviewHud::on_step_x0(const h3_progress_event& ev) {
-  if (!ev.denoised || ev.video_h <= 0 || ev.video_w <= 0 || ev.video_t <= 0) return;
-  const std::vector<int> kfs = select_keyframe_indices(ev.video_t);
-  const int nframes = int(kfs.size());
-  ensure_buffers(ev.video_h, ev.video_w, nframes);
-  const std::size_t hw = std::size_t(ev.video_h) * std::size_t(ev.video_w), frame_floats = 24u * hw;
-  const int wi = next_write_buf_;
-  float* dst = pinned_ptr(wi);
-  if (!dst || pinned_floats_ < std::size_t(nframes) * frame_floats) return;
-  next_write_buf_ = 1 - wi;
-  const StepReady ready{this, wi, ev.step, ev.steps, nframes, ev.video_h, ev.video_w, ev.stage_ms, ev.dit_ms};
-  if (ev.is_device) {
-    const std::size_t hw_bytes = hw * sizeof(float);
-    auto stream = static_cast<cudaStream_t>(ev.cuda_stream);
-    for (int fi = 0; fi < nframes; ++fi) {
-      CUDA_CHECK(cudaMemcpy2DAsync(dst + std::size_t(fi) * frame_floats, hw_bytes,
-                                   ev.denoised + std::size_t(kfs[std::size_t(fi)]) * hw,
-                                   std::size_t(ev.video_t) * hw_bytes, hw_bytes, 24, cudaMemcpyDeviceToHost, stream));
-    }
-    last_stream_ = ev.cuda_stream, has_stream_work_ = true;
-    launch_host_event<StepReady, &PreviewHud::on_step_ready_host>(stream, ready);
-  } else {
-    const std::size_t stride = std::size_t(ev.video_t) * hw;
+  auto update_timing_locked = [&] {
+    snap_.step = snap_.last_step_idx = ev.step;
+    snap_.block = snap_.blocks;
+    snap_.last_step_ms = ev.stage_ms;
+    if (ev.steps > 0) snap_.steps = ev.steps;
+    if (ev.dit_ms >= 0.0) snap_.dit_ms = ev.dit_ms;
+    if (ev.step_tflops > 0.0) snap_.step_tflops = ev.step_tflops;
+    dirty_ = true;
+  };
+
+  if (ev.decoded_rgb && ev.decoded_w > 0 && ev.decoded_h > 0) {
+    PreviewGrid g;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      for (int fi = 0; fi < nframes; ++fi)
-        for (int c = 0; c < 24; ++c)
-          std::memcpy(dst + std::size_t(fi) * frame_floats + std::size_t(c) * hw,
-                      ev.denoised + std::size_t(c) * stride + std::size_t(kfs[std::size_t(fi)]) * hw, hw * sizeof(float));
+      if (!has_grid_) {
+        grid_ = fit_preview_grid(ev.decoded_w, ev.decoded_h, term_cols_, term_rows_);
+        has_grid_ = true;
+      }
+      g = grid_;
     }
-    on_step_ready_host(ready);
+    std::vector<std::uint8_t> sharp(std::size_t(g.px_w()) * std::size_t(g.px_h()) * 3);
+    downsample_rgb_box(ev.decoded_rgb, ev.decoded_w, ev.decoded_h, sharp.data(), g.px_w(), g.px_h());
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      decoded_preview_rgb_ = std::move(sharp);
+      has_decoded_rgb_ = true;
+      update_timing_locked();
+    }
+    cv_.notify_one();
+    return;
   }
+
+  const bool is_24ch = (ev.latent_channels == 0 || ev.latent_channels == 24);
+  if (is_24ch && ev.denoised && ev.video_h > 0 && ev.video_w > 0 && ev.video_t > 0) {
+    const std::vector<int> kfs = select_keyframe_indices(ev.video_t);
+    const int nframes = int(kfs.size());
+    ensure_buffers(ev.video_h, ev.video_w, nframes);
+    const std::size_t hw = std::size_t(ev.video_h) * std::size_t(ev.video_w), frame_floats = 24u * hw;
+    const int wi = next_write_buf_;
+    float* dst = pinned_ptr(wi);
+    if (dst && pinned_floats_ >= std::size_t(nframes) * frame_floats) {
+      next_write_buf_ = 1 - wi;
+      const StepReady ready{this, wi, ev.step, ev.steps, nframes, ev.video_h, ev.video_w,
+                            ev.stage_ms, ev.dit_ms, ev.step_tflops};
+      if (ev.is_device) {
+        const std::size_t hw_bytes = hw * sizeof(float);
+        auto stream = static_cast<cudaStream_t>(ev.cuda_stream);
+        for (int fi = 0; fi < nframes; ++fi) {
+          CUDA_CHECK(cudaMemcpy2DAsync(dst + std::size_t(fi) * frame_floats, hw_bytes,
+                                       ev.denoised + std::size_t(kfs[std::size_t(fi)]) * hw,
+                                       std::size_t(ev.video_t) * hw_bytes, hw_bytes, 24,
+                                       cudaMemcpyDeviceToHost, stream));
+        }
+        last_stream_ = ev.cuda_stream, has_stream_work_ = true;
+        launch_host_event<StepReady, &PreviewHud::on_step_ready_host>(stream, ready);
+      } else {
+        const std::size_t stride = std::size_t(ev.video_t) * hw;
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          for (int fi = 0; fi < nframes; ++fi)
+            for (int c = 0; c < 24; ++c)
+              std::memcpy(dst + std::size_t(fi) * frame_floats + std::size_t(c) * hw,
+                          ev.denoised + std::size_t(c) * stride + std::size_t(kfs[std::size_t(fi)]) * hw,
+                          hw * sizeof(float));
+        }
+        on_step_ready_host(ready);
+      }
+      return;
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    update_timing_locked();
+  }
+  cv_.notify_one();
 }
 
 void PreviewHud::on_decode_done(const h3_progress_event& ev) {
@@ -841,10 +905,15 @@ void PreviewHud::on_event(const h3_progress_event& ev) {
       break;
     }
     case H3_STAGE_BLOCK: {
+      int steps = ev.steps, blocks = ev.blocks;
+      if (steps <= 0 || blocks <= 0) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (steps <= 0) steps = snap_.steps;
+        if (blocks <= 0) blocks = snap_.blocks;
+      }
       last_stream_ = ev.cuda_stream, has_stream_work_ = true;
       launch_host_event<BlockTick, &PreviewHud::on_block_host>(
-          static_cast<cudaStream_t>(ev.cuda_stream),
-          {this, ev.step, ev.steps > 0 ? ev.steps : 6, ev.block, ev.blocks > 0 ? ev.blocks : 50});
+          static_cast<cudaStream_t>(ev.cuda_stream), {this, ev.step, steps, ev.block, blocks});
       break;
     }
     case H3_STAGE_STEP_X0: on_step_x0(ev); break;

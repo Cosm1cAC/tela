@@ -1,5 +1,4 @@
-#include "engine/codecs.h"
-#include "engine/stages.h"
+#include "models/h3/stages.h"
 
 #include "core/check.h"
 #include "core/duty.h"
@@ -10,6 +9,7 @@
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/h3/audio_vae.h"
 #include "models/h3/image_vae.h"
+#include "models/h3/prompt_format.h"
 #include "models/h3/video_vae.h"
 
 #include <algorithm>
@@ -28,11 +28,6 @@
 
 namespace h3::engine {
 namespace {
-
-std::atomic<int> g_encode_overlap_count{0};
-std::atomic<int> g_resident_text_count{0};
-std::atomic<std::size_t> g_active_vram_budget{0};
-std::atomic<std::size_t> g_overlap_need_bytes{0};
 
 namespace fs = std::filesystem;
 
@@ -136,15 +131,13 @@ const char* vae_dec_label(vae::DecodePrecision prec) {
 
 }
 
-void check_file(const fs::path& file, const char* what) {
-  if (!fs::exists(file)) throw std::runtime_error(std::string(what) + " not found: " + file.string());
-}
-
 struct Codecs::Impl {
   CodecPaths paths;
   fs::path tokenizer_dir;
   std::size_t vram_budget = 0;
   bool is_preload_codecs = false;
+  std::atomic<int> encode_overlap_count{0};
+  mutable std::atomic<std::size_t> overlap_need_bytes{0};
 
   mutable std::mutex state_mu;
   cudaStream_t prompt_stream = nullptr;
@@ -202,7 +195,7 @@ struct Codecs::Impl {
     cancel_and_drain();
     drain_future(prep_guides_rgb);
     drain_future(prep_sound_waves);
-    set_text(nullptr);
+    text.reset();
     if (prompt_stream) cudaStreamDestroy(prompt_stream);
   }
 
@@ -249,10 +242,9 @@ struct Codecs::Impl {
     return dec;
   }
 
-  void set_text(std::unique_ptr<text_encoder::Encoder, text_encoder::Close> next) {
-    if (bool(text) != bool(next))
-      g_resident_text_count.fetch_add(next ? 1 : -1, std::memory_order_acq_rel);
-    text = std::move(next);
+  bool has_resident_text() const noexcept {
+    std::lock_guard<std::mutex> lock(state_mu);
+    return text != nullptr;
   }
 
   cudaStream_t ensure_prompt_stream() {
@@ -303,10 +295,17 @@ struct Codecs::Impl {
       std::lock_guard<std::mutex> lock(state_mu);
       if (text) return *text;
     }
-    auto loaded = text_encoder::open(paths.text_encoder, tokenizer_dir, paths.text_precision, can_keep_resident());
-    text_encoder::set_vram_budget(*loaded, vram_budget);
+    const text_encoder::OpenOptions opts{
+        .precision = paths.text_precision,
+        .allow_pin = can_keep_resident(),
+        .load_vision = true,
+        .vram_budget_bytes = vram_budget,
+        .added_tokens = model::prompt_format::added_tokens(),
+        .saliency_layers = {24, 40},
+    };
+    auto loaded = text_encoder::open(paths.text_encoder, tokenizer_dir, opts);
     std::lock_guard<std::mutex> lock(state_mu);
-    if (!text) set_text(std::move(loaded));
+    if (!text) text = std::move(loaded);
     return *text;
   }
 
@@ -369,7 +368,7 @@ struct Codecs::Impl {
   }
 
   void release_text_scratch() const {
-    if (g_encode_overlap_count.load(std::memory_order_acquire) > 0) return;
+    if (encode_overlap_count.load(std::memory_order_acquire) > 0) return;
     std::lock_guard<std::mutex> lock(state_mu);
     if (text) text_encoder::release_scratch(*text);
   }
@@ -396,7 +395,7 @@ struct Codecs::Impl {
       preload_all();
     } else {
       std::lock_guard<std::mutex> lock(state_mu);
-      set_text(nullptr);
+      text.reset();
       video_enc.reset();
       video_dec.reset();
       image_dec.reset();
@@ -406,34 +405,32 @@ struct Codecs::Impl {
   }
 };
 
-bool should_overlap_encode() {
+bool Codecs::should_overlap_encode() const {
   if (gpu::is_paced()) return false;
-  if (g_resident_text_count.load(std::memory_order_acquire) <= 0) return false;
-  const std::size_t budget = g_active_vram_budget.load(std::memory_order_acquire);
+  if (!impl_->has_resident_text()) return false;
+  const std::size_t budget = impl_->vram_budget;
   if (budget > 0 && budget < ResidencyPolicy::k_overlap_min_vram) return false;
   std::size_t free_b = 0, total_b = 0;
   if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-  const std::size_t need = std::max(ResidencyPolicy::k_overlap_min_free,
-                                    g_overlap_need_bytes.load(std::memory_order_acquire));
+  const std::size_t need =
+      std::max(ResidencyPolicy::k_overlap_min_free, impl_->overlap_need_bytes.load(std::memory_order_acquire));
   return total_b >= ResidencyPolicy::k_overlap_min_vram && free_b >= need;
 }
 
-void set_encode_overlap(bool active) {
-  if (active) g_encode_overlap_count.fetch_add(1, std::memory_order_acq_rel);
-  else g_encode_overlap_count.fetch_sub(1, std::memory_order_acq_rel);
+void Codecs::set_encode_overlap(bool active) noexcept {
+  if (active) impl_->encode_overlap_count.fetch_add(1, std::memory_order_acq_rel);
+  else impl_->encode_overlap_count.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 Codecs::Codecs(const CodecPaths& paths) {
   if (!paths.text_encoder.empty()) check_file(paths.text_encoder, "text encoder");
   if (!paths.image_vae.empty()) check_file(paths.image_vae, "image VAE");
   impl_ = std::make_unique<Impl>(paths);
-  g_active_vram_budget.store(impl_->vram_budget, std::memory_order_release);
 }
 
 Codecs::~Codecs() = default;
 
 void Codecs::configure(std::size_t vram_budget, bool is_preload_codecs) {
-  g_active_vram_budget.store(vram_budget, std::memory_order_release);
   impl_->apply_budget(vram_budget, is_preload_codecs);
 }
 
@@ -486,7 +483,7 @@ void Codecs::finish_encode() {
   if (!impl_->can_keep_resident()) {
     std::lock_guard<std::mutex> lock(impl_->state_mu);
     const bool had_text = impl_->text != nullptr;
-    impl_->set_text(nullptr);
+    impl_->text.reset();
     impl_->video_enc.reset();
     impl_->audio.reset();
     if (had_text) {
@@ -541,7 +538,7 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
                              bool use_prefix_cache, const GazeSet* gazes, bool capture_saliency,
                              std::string_view picture_label, const KeyframeInputs* keyframes) {
 
-  const bool overlapped = g_encode_overlap_count.load(std::memory_order_acquire) > 0;
+  const bool overlapped = impl_->encode_overlap_count.load(std::memory_order_acquire) > 0;
   if (!overlapped) arena.release();
   cudaStream_t run_stream = overlapped ? impl_->ensure_prompt_stream() : stream;
 
@@ -554,8 +551,8 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     log("text_encoder", "mode=remake_text_only");
     text_encoder::Encoder& enc = impl_->ensure_text();
     text_encoder::Batch batch =
-        text_encoder::encode(enc, std::span<const text_encoder::Picture>{}, std::span(&clip, 1), std::nullopt,
-                             run_stream, false, picture_label);
+        model::prompt_format::encode(enc, std::span<const text_encoder::Picture>{}, std::span(&clip, 1), std::nullopt,
+                                     run_stream, false, picture_label);
     return Prompt{std::move(batch.prompts[0].states), std::move(batch.prompts[0].tags)};
   }
   std::vector<Impl::PrefixSheet> fitted;
@@ -638,8 +635,8 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
     sheet_pics.push_back({fitted[i].rgb.data(), fitted[i].height, fitted[i].width, gazes ? cur_vkeep[i] : std::vector<std::uint8_t>{}});
 
   text_encoder::Encoder& enc = impl_->ensure_text();
-  text_encoder::Batch batch =
-      text_encoder::encode(enc, sheet_pics, std::span(&clip, 1), std::move(cached), run_stream, use_prefix_cache, picture_label);
+  text_encoder::Batch batch = model::prompt_format::encode(enc, sheet_pics, std::span(&clip, 1), std::move(cached),
+                                                           run_stream, use_prefix_cache, picture_label);
   if (use_prefix_cache) {
     impl_->prefix = std::move(batch.prefix);
     impl_->prefix_sheets = std::move(fitted);
@@ -914,7 +911,7 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
     }
   }
 
-  g_overlap_need_bytes.store(
+  impl_->overlap_need_bytes.store(
       (need_prompt && vae_need > 0) ? (vae_need + text_need + ResidencyPolicy::k_overlap_headroom) : 0,
       std::memory_order_release);
   return std::max(vae_need, text_need);

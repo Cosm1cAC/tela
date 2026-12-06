@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/stages.h"
+#include "models/h3/stages.h"
 #include "models/h3/dit_sampler.h"
 
 #include <cstddef>

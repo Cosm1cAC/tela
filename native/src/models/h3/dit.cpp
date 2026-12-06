@@ -355,7 +355,7 @@ std::pair<const __nv_bfloat16*, const float*> select_video_head(const Weights& w
   }
   if (!(dt_sum > 0.f)) throw std::runtime_error("select_video_head: non-positive dt span");
   for (int k = 0; k < count && k < 64; ++k) weights[k] /= dt_sum;
-  plan::blend_pdd_head_gpu(w.video_head, w.video_head_bias, one_w, one_b, span.start, count, weights, w.video_head_dyn,
+  embed::blend_pdd_head_gpu(w.video_head, w.video_head_bias, one_w, one_b, span.start, count, weights, w.video_head_dyn,
                            w.video_head_dyn_bias, stream);
   return {w.video_head_dyn, w.video_head_dyn_bias};
 }
@@ -420,14 +420,14 @@ void run_dit_blocks_eager(Model& model, const Request& request, int step, const 
   }
   gpu::PaceWindow pace_window;
   for (int block = 0; block < block_count; ++block) {
-    const plan::Position at{.step = step, .steps = steps, .block = block, .blocks = block_count, .layout = &layout};
+    const plan::Position at{.step = step, .steps = steps, .block = block, .blocks = block_count, .layout = &layout.plan};
     if (block < model.resident_blocks) {
-      run_block(model, w.blocks[block], at, mod, attention, b.h, stream);
+      run_block(model, w.blocks[block], at, mod, attention, b.h, stream, &layout);
     } else {
       auto guard = ring->lease(block - model.resident_blocks);
       const Block local =
           rebase_block(w.blocks[block], model.heap.base_address() + w.block_offset[block], std::uintptr_t(guard.ptr));
-      run_block(model, local, at, mod, attention, b.h, stream);
+      run_block(model, local, at, mod, attention, b.h, stream, &layout);
     }
     gpu::pace(stream);
     if (allow_block_progress && model.progress && model.progress->on_block &&
@@ -533,8 +533,8 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
     out.attn_ws = attn::chunked::dense_workspace_bytes(precision.dense, rows, heads);
     if (attention.variant == plan::Variant::spark) {
       const int sparse_n = layout_uncond
-                               ? std::max(plan::spark::sparse_rows(layout), plan::spark::sparse_rows(*layout_uncond))
-                               : plan::spark::sparse_rows(layout);
+                               ? std::max(plan::spark::sparse_rows(layout.plan), plan::spark::sparse_rows(layout_uncond->plan))
+                               : plan::spark::sparse_rows(layout.plan);
       out.attn_ws = std::max(out.attn_ws, attn::chunked::spark_workspace_bytes(rows, sparse_n, heads));
     }
   } else {
@@ -799,14 +799,16 @@ Block rebase_block(const Block& src, std::uintptr_t old_base, std::uintptr_t new
 }
 
 void run_block(Model& model, const Block& block, const plan::Position& at, const Modulation& mod,
-               const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream) {
+               const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
+               const layout::Layout* h3_layout) {
   Buffers& b = model.buffers;
   const gpu::Precision& precision = model.profile.precision;
   const attn::Rows rows = plan::begin_block(attention, at, model.plan, b.plan_state, h, stream);
   const int n = rows.active_rows;
   const int count = b.use_step_staging ? b.range_count : count_ranges(mod, n);
   const int num_timesteps = b.use_step_staging ? b.timesteps : int(mod.timesteps.size());
-  const int ref_begin = at.layout->ref_video_begin, ref_end = std::min(at.layout->ref_video_end, n);
+  const int ref_begin = h3_layout ? h3_layout->ref_video_begin : 0;
+  const int ref_end = h3_layout ? std::min(h3_layout->ref_video_end, n) : 0;
   const bool ref_active = model.ref_lora != nullptr && ref_end > ref_begin && model.ref_lora->has_block(at.block);
   const lora::RefBlock ref_blk =
       ref_active ? model.ref_lora->acquire(at.block, b.ref_branch_scratch, stream) : lora::RefBlock{};
@@ -838,7 +840,7 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
     }
     nn::Tap tap(int slot_base) noexcept { return (capture && layout) ? nn::Tap{&emit, this, slot_base} : nn::Tap{}; }
   };
-  LayoutTap htap{model.hessian_capture, at.layout};
+  LayoutTap htap{model.hessian_capture, h3_layout};
   const nn::Tap block_tap = htap.tap(at.block * 4);
   RefPostCtx ref_post{model.ref_lora.get(), &ref_blk, &norm1, h, b.ref_branch_scratch};
 
@@ -892,8 +894,8 @@ void run_block(Model& model, const Block& block, const plan::Position& at, const
 }
 
 void run_block(Model& model, const plan::Position& at, const Modulation& mod, const plan::Settings& attention,
-               __nv_bfloat16* h, cudaStream_t stream) {
-  run_block(model, model.weights.blocks[at.block], at, mod, attention, h, stream);
+               __nv_bfloat16* h, cudaStream_t stream, const layout::Layout* h3_layout) {
+  run_block(model, model.weights.blocks[at.block], at, mod, attention, h, stream, h3_layout);
 }
 
 void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream) {

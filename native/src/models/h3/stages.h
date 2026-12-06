@@ -1,8 +1,10 @@
 #pragma once
 
 #include "core/arena.h"
-#include "engine/codecopsd.h"
+#include "engine/inpaint.h"
+#include "engine/media.h"
 #include "h3/engine.h"
+#include "models/h3/codecopsd.h"
 #include "models/h3/config.h"
 #include "models/h3/dit.h"
 #include "models/h3/refmod.h"
@@ -114,15 +116,6 @@ struct WindowBlend {
   bool operator==(const WindowBlend&) const = default;
 };
 
-struct MaskSpec {
-  std::filesystem::path path;
-  bool invert = false;
-  int grow_px = 0;
-  int feather_px = 0;
-  bool empty() const noexcept { return path.empty(); }
-  bool operator==(const MaskSpec&) const = default;
-};
-
 struct PackSettings {
   model::Sampler sampler = model::Sampler::lcm;
   std::vector<float> knots;
@@ -202,13 +195,10 @@ int latent_frames(int frames);
 
 int round_up_frames(int frames);
 
-inline std::string_view trim(std::string_view text) {
-  constexpr std::string_view k_blanks = " \t\r\n";
-  const std::size_t first = text.find_first_not_of(k_blanks);
-  return first == std::string_view::npos ? "" : text.substr(first, text.find_last_not_of(k_blanks) - first + 1);
+inline inpaint::MaskGrid h3_mask_grid(int frames, std::vector<int>& starts) {
+  starts = (frames == 1) ? std::vector<int>{0} : frame_groups(frames);
+  return {model::latent_channels, 16, 32, 1, starts};
 }
-
-void check_file(const std::filesystem::path& file, const char* what);
 
 struct Decoded {
   std::vector<std::uint8_t> frames;
@@ -266,6 +256,8 @@ class Codecs {
 
   void configure(std::size_t vram_budget, bool is_preload_codecs);
   void check_required(bool need_video_enc, bool need_video_dec, bool need_image_dec, bool need_audio) const;
+  bool should_overlap_encode() const;
+  void set_encode_overlap(bool active) noexcept;
 
   GazeSet gaze(const h3_inputs& inputs, const Geometry& geometry, const CodecOpsdSettings& settings) const;
 

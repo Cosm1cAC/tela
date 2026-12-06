@@ -1,7 +1,7 @@
 #include "check.h"
 #include "core/math.h"
 #include "core/safetensors.h"
-#include "engine/options.h"
+#include "models/h3/options.h"
 #include "gpu/profile.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "models/qwen3vl/qwen3vl.h"
@@ -66,9 +66,10 @@ void write_probe_ckpt(const fs::path& file, ProbeKind kind) {
 }
 
 void test_nvfp4_layout() {
-  const std::size_t int8_slot = te::layer_slot_bytes(te::WeightPrecision::int8);
-  const std::size_t nvfp4_slot = te::layer_slot_bytes(te::WeightPrecision::nvfp4);
-  const std::size_t nvfp4a8_slot = te::layer_slot_bytes(te::WeightPrecision::nvfp4a8);
+  const te::Config cfg = te::Config::qwen3vl_32b();
+  const std::size_t int8_slot = te::layer_slot_bytes(te::WeightPrecision::int8, cfg);
+  const std::size_t nvfp4_slot = te::layer_slot_bytes(te::WeightPrecision::nvfp4, cfg);
+  const std::size_t nvfp4a8_slot = te::layer_slot_bytes(te::WeightPrecision::nvfp4a8, cfg);
   require(nvfp4_slot == nvfp4a8_slot, "nvfp4 and nvfp4a8 must share identical weight slot layout");
   require(nvfp4_slot > 0 && nvfp4_slot < int8_slot, "nvfp4 slot must be strictly smaller than int8 slot");
 
@@ -79,18 +80,18 @@ void test_nvfp4_layout() {
            round_up(sizeof(float), k_align);
   };
   const std::size_t expected_slot =
-      proj_bytes(te::qkv_rows, te::hidden) + proj_bytes(te::hidden, te::q_heads * te::head_dim) +
-      proj_bytes(2 * te::ffn, te::hidden) + proj_bytes(te::hidden, te::ffn) +
-      round_up(std::size_t(te::hidden) * 2, k_align) + round_up(std::size_t(te::hidden) * 2, k_align) +
-      round_up(std::size_t(te::head_dim) * 2, k_align) + std::size_t(te::head_dim) * 2;
+      proj_bytes(cfg.qkv_rows(), cfg.hidden) + proj_bytes(cfg.hidden, cfg.q_dim()) +
+      proj_bytes(2 * cfg.ffn, cfg.hidden) + proj_bytes(cfg.hidden, cfg.ffn) +
+      round_up(std::size_t(cfg.hidden) * 2, k_align) + round_up(std::size_t(cfg.hidden) * 2, k_align) +
+      round_up(std::size_t(cfg.head_dim) * 2, k_align) + std::size_t(cfg.head_dim) * 2;
   require(nvfp4_slot == expected_slot, "Placer nvfp4 slot bytes mismatch");
 
   alignas(256) std::byte dummy_base[256]{};
-  const te::LayerNvfp4 l = te::layer_nvfp4_at(dummy_base, linear::nvfp4::k_block_elems, false);
-  require(l.qkv.rows == te::qkv_rows && l.qkv.cols == te::hidden, "qkv shape");
-  require(l.o.rows == te::hidden && l.o.cols == te::q_heads * te::head_dim, "o shape");
-  require(l.gate_up.rows == 2 * te::ffn && l.gate_up.cols == te::hidden, "gate_up shape");
-  require(l.down.rows == te::hidden && l.down.cols == te::ffn, "down shape");
+  const te::LayerNvfp4 l = te::layer_nvfp4_at(dummy_base, linear::nvfp4::k_block_elems, false, false, cfg);
+  require(l.qkv.rows == cfg.qkv_rows() && l.qkv.cols == cfg.hidden, "qkv shape");
+  require(l.o.rows == cfg.hidden && l.o.cols == cfg.q_dim(), "o shape");
+  require(l.gate_up.rows == 2 * cfg.ffn && l.gate_up.cols == cfg.hidden, "gate_up shape");
+  require(l.down.rows == cfg.hidden && l.down.cols == cfg.ffn, "down shape");
   require(!l.scales_packed, "scales_packed flag must propagate");
   for (const linear::Weight* w : {&l.qkv, &l.o, &l.gate_up, &l.down}) {
     require(w->hadamard == linear::nvfp4::k_block_elems && w->group_size == linear::nvfp4::k_block_elems,
@@ -100,22 +101,21 @@ void test_nvfp4_layout() {
                 reinterpret_cast<std::uintptr_t>(w->scale) % k_align == 0,
             "nvfp4 pointers must be 256-byte aligned");
   }
-  const auto end_ptr = reinterpret_cast<std::uintptr_t>(l.k_norm) + std::size_t(te::head_dim) * 2;
+  const auto end_ptr = reinterpret_cast<std::uintptr_t>(l.k_norm) + std::size_t(cfg.head_dim) * 2;
   const auto base_ptr = reinterpret_cast<std::uintptr_t>(dummy_base);
   require(end_ptr - base_ptr == nvfp4_slot, "layer_nvfp4_at end offset must match layer_slot_bytes");
   require(l.o.smooth_scale == nullptr && l.down.smooth_scale == nullptr, "native layout has null smooth_scale");
 
-  const std::size_t pre_slot = te::layer_slot_bytes(te::WeightPrecision::nvfp4, 0, 0, false, true);
+  const std::size_t pre_slot = te::layer_slot_bytes(te::WeightPrecision::nvfp4, cfg, 0, 0, false, true);
   const std::size_t expected_pre = round_up(nvfp4_slot, k_align) +
-                                   round_up(std::size_t(te::q_heads * te::head_dim) * 2, k_align) +
-                                   std::size_t(te::ffn) * 2;
+                                   round_up(std::size_t(cfg.q_dim()) * 2, k_align) + std::size_t(cfg.ffn) * 2;
   require(pre_slot == expected_pre, "pre_scale nvfp4 slot bytes mismatch");
-  const te::LayerNvfp4 lp = te::layer_nvfp4_at(dummy_base, 0, true, true);
+  const te::LayerNvfp4 lp = te::layer_nvfp4_at(dummy_base, 0, true, true, cfg);
   require(lp.o.smooth_scale != nullptr && lp.down.smooth_scale != nullptr, "comfy layout populates smooth_scale");
   require(reinterpret_cast<std::uintptr_t>(lp.o.smooth_scale) % k_align == 0 &&
               reinterpret_cast<std::uintptr_t>(lp.down.smooth_scale) % k_align == 0,
           "smooth_scale pointers must be 256-byte aligned");
-  const auto pre_end_ptr = reinterpret_cast<std::uintptr_t>(lp.down.smooth_scale) + std::size_t(te::ffn) * 2;
+  const auto pre_end_ptr = reinterpret_cast<std::uintptr_t>(lp.down.smooth_scale) + std::size_t(cfg.ffn) * 2;
   require(pre_end_ptr - base_ptr == pre_slot, "pre_scale layer_nvfp4_at end offset mismatch");
 
   const std::size_t vram_w4 = te::estimate_vram_bytes(te::WeightPrecision::int4, 512, 0, 0, std::size_t(24) << 30, false);
@@ -158,29 +158,30 @@ void test_checkpoint_detection() {
 
 void test_int8_embed_tokens() {
   constexpr int k_vocab = 6;
-  std::vector<__nv_bfloat16> bf16_tbl(std::size_t(k_vocab) * te::hidden);
-  std::vector<std::int8_t> i8_tbl(std::size_t(k_vocab) * te::hidden);
+  constexpr int k_hidden = te::Config::qwen3vl_32b().hidden;
+  std::vector<__nv_bfloat16> bf16_tbl(std::size_t(k_vocab) * k_hidden);
+  std::vector<std::int8_t> i8_tbl(std::size_t(k_vocab) * k_hidden);
   std::vector<float> scales(k_vocab);
   for (int r = 0; r < k_vocab; ++r) {
-    for (int c = 0; c < te::hidden; ++c) {
+    for (int c = 0; c < k_hidden; ++c) {
       const float v = (r == 0) ? 0.0f : (std::sin(float(r * 131 + c) * 0.017f) * (r == 3 ? 2.5f : 0.08f));
-      bf16_tbl[std::size_t(r) * te::hidden + c] = te::detail::f32_to_bf16(v);
+      bf16_tbl[std::size_t(r) * k_hidden + c] = te::detail::f32_to_bf16(v);
     }
-    scales[r] = te::detail::quant_embed_int8(bf16_tbl.data() + std::size_t(r) * te::hidden,
-                                             i8_tbl.data() + std::size_t(r) * te::hidden, te::hidden);
+    scales[r] = te::detail::quant_embed_int8(bf16_tbl.data() + std::size_t(r) * k_hidden,
+                                             i8_tbl.data() + std::size_t(r) * k_hidden, k_hidden);
   }
 
-  std::vector<__nv_bfloat16> deq_row(te::hidden);
+  std::vector<__nv_bfloat16> deq_row(k_hidden);
   for (int r = 0; r < k_vocab; ++r) {
-    te::detail::dequant_embed_int8(i8_tbl.data() + std::size_t(r) * te::hidden, scales[r], deq_row.data(), te::hidden);
+    te::detail::dequant_embed_int8(i8_tbl.data() + std::size_t(r) * k_hidden, scales[r], deq_row.data(), k_hidden);
     if (r == 0) {
-      for (int c = 0; c < te::hidden; ++c)
+      for (int c = 0; c < k_hidden; ++c)
         require(te::detail::bf16_to_f32(deq_row[c]) == 0.0f, "zero embed row must round-trip exactly");
       continue;
     }
     double dot = 0.0, na = 0.0, nb = 0.0;
-    for (int c = 0; c < te::hidden; ++c) {
-      const double a = te::detail::bf16_to_f32(bf16_tbl[std::size_t(r) * te::hidden + c]);
+    for (int c = 0; c < k_hidden; ++c) {
+      const double a = te::detail::bf16_to_f32(bf16_tbl[std::size_t(r) * k_hidden + c]);
       const double b = te::detail::bf16_to_f32(deq_row[c]);
       dot += a * b;
       na += a * a;
@@ -202,37 +203,37 @@ void test_int8_embed_tokens() {
   using TList = std::vector<std::pair<std::string, TensorView>>;
   write_safetensors(p_bf16,
                     TList{{"model.embed_tokens.weight",
-                           {Dtype::bf16, {k_vocab, te::hidden}, reinterpret_cast<const std::byte*>(bf16_tbl.data()),
+                           {Dtype::bf16, {k_vocab, k_hidden}, reinterpret_cast<const std::byte*>(bf16_tbl.data()),
                             bf16_tbl.size() * sizeof(__nv_bfloat16)}}});
   write_safetensors(p_i8_2d,
                     TList{{"model.embed_tokens.weight",
-                           {Dtype::i8, {k_vocab, te::hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
+                           {Dtype::i8, {k_vocab, k_hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
                             i8_tbl.size()}},
                           {"model.embed_tokens.weight_scale",
                            {Dtype::f32, {k_vocab, 1}, reinterpret_cast<const std::byte*>(scales.data()),
                             scales.size() * sizeof(float)}}});
   write_safetensors(p_i8_1d,
                     TList{{"model.embed_tokens.weight",
-                           {Dtype::i8, {k_vocab, te::hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
+                           {Dtype::i8, {k_vocab, k_hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
                             i8_tbl.size()}},
                           {"model.embed_tokens.weight_scale",
                            {Dtype::f32, {k_vocab}, reinterpret_cast<const std::byte*>(scales.data()),
                             scales.size() * sizeof(float)}}});
   write_safetensors(p_i8_0d,
                     TList{{"model.embed_tokens.weight",
-                           {Dtype::i8, {k_vocab, te::hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
+                           {Dtype::i8, {k_vocab, k_hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
                             i8_tbl.size()}},
                           {"model.embed_tokens.weight_scale",
                            {Dtype::f32, {}, reinterpret_cast<const std::byte*>(&scalar_scale), sizeof(float)}}});
   write_safetensors(p_i8_1s,
                     TList{{"model.embed_tokens.weight",
-                           {Dtype::i8, {k_vocab, te::hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
+                           {Dtype::i8, {k_vocab, k_hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
                             i8_tbl.size()}},
                           {"model.embed_tokens.weight_scale",
                            {Dtype::f32, {1}, reinterpret_cast<const std::byte*>(&scalar_scale), sizeof(float)}}});
   write_safetensors(p_bad,
                     TList{{"model.embed_tokens.weight",
-                           {Dtype::i8, {k_vocab, te::hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
+                           {Dtype::i8, {k_vocab, k_hidden}, reinterpret_cast<const std::byte*>(i8_tbl.data()),
                             i8_tbl.size()}},
                           {"model.embed_tokens.weight_scale",
                            {Dtype::f32, {k_vocab - 1, 1}, reinterpret_cast<const std::byte*>(scales.data()),
@@ -345,17 +346,17 @@ void test_sm120_profile_gate() {
 
   for (const std::string_view q : {"quant=text=nvfp4", "quant=text=nvfp4a8"}) {
     const std::string_view pair[1] = {q};
-    const engine::Options opts = engine::parse(pair);
+    const model::Options opts = model::parse(pair);
     for (const gpu::Facts& f : {sm86, sm89}) {
       bool threw = false;
       try {
-        (void)engine::pick_profile(f, opts);
+        (void)model::pick_profile(f, opts);
       } catch (const std::runtime_error&) {
         threw = true;
       }
       require(threw, "text=nvfp4 must be rejected on sm < 120");
     }
-    (void)engine::pick_profile(sm120, opts);
+    (void)model::pick_profile(sm120, opts);
   }
   std::printf("  [PASS] sm_120 gate rejects sm_86/sm_89 and accepts sm_120\n");
 }
@@ -364,80 +365,80 @@ void test_auto_text_encoder_selection() {
   TempDir dir("tela_test_qwen3vl_auto_select");
   const fs::path te_dir = dir.path / "text_encoders";
   fs::create_directories(te_dir);
-  const fs::path p_bf16 = te_dir / engine::k_text_bf16_file;
-  const fs::path p_i8 = te_dir / engine::k_text_int8_file;
-  const fs::path p_w4 = te_dir / engine::k_text_w4a8_file;
-  const fs::path p_fp4 = te_dir / engine::k_text_nvfp4_file;
-  const fs::path p_awq = te_dir / engine::k_text_nvfp4_awq_file;
+  const fs::path p_bf16 = te_dir / model::k_text_bf16_file;
+  const fs::path p_i8 = te_dir / model::k_text_int8_file;
+  const fs::path p_w4 = te_dir / model::k_text_w4a8_file;
+  const fs::path p_fp4 = te_dir / model::k_text_nvfp4_file;
+  const fs::path p_awq = te_dir / model::k_text_nvfp4_awq_file;
 
-  require(engine::find_default_text_encoder(dir.path, true) == engine::k_text_int8_file,
+  require(model::find_default_text_encoder(dir.path, true) == model::k_text_int8_file,
           "empty text_encoders dir falls back to int8 filename");
-  require(engine::find_default_text_encoder(dir.path, false) == engine::k_text_int8_file,
+  require(model::find_default_text_encoder(dir.path, false) == model::k_text_int8_file,
           "empty text_encoders dir falls back to int8 filename on non-Blackwell");
 
   write_probe_ckpt(p_bf16, ProbeKind::int8);
-  require(engine::find_default_text_encoder(dir.path, true) == p_bf16, "sm120 picks bf16 when only bf16 exists");
-  require(engine::find_default_text_encoder(dir.path, false) == p_bf16, "non-sm120 picks bf16 when only bf16 exists");
+  require(model::find_default_text_encoder(dir.path, true) == p_bf16, "sm120 picks bf16 when only bf16 exists");
+  require(model::find_default_text_encoder(dir.path, false) == p_bf16, "non-sm120 picks bf16 when only bf16 exists");
 
   write_probe_ckpt(p_i8, ProbeKind::int8);
-  require(engine::find_default_text_encoder(dir.path, true) == p_i8, "sm120 prefers int8 over bf16");
-  require(engine::find_default_text_encoder(dir.path, false) == p_i8, "non-sm120 prefers int8 over bf16");
+  require(model::find_default_text_encoder(dir.path, true) == p_i8, "sm120 prefers int8 over bf16");
+  require(model::find_default_text_encoder(dir.path, false) == p_i8, "non-sm120 prefers int8 over bf16");
 
   write_probe_ckpt(p_w4, ProbeKind::w4a8);
-  require(engine::find_default_text_encoder(dir.path, true) == p_w4, "sm120 prefers int4/w4a8 over int8");
-  require(engine::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 prefers int4/w4a8 over int8");
+  require(model::find_default_text_encoder(dir.path, true) == p_w4, "sm120 prefers int4/w4a8 over int8");
+  require(model::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 prefers int4/w4a8 over int8");
 
   write_probe_ckpt(p_fp4, ProbeKind::nvfp4_native);
-  require(engine::find_default_text_encoder(dir.path, true) == p_fp4, "sm120 prefers nvfp4 over int4/w4a8");
-  require(engine::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 skips nvfp4");
+  require(model::find_default_text_encoder(dir.path, true) == p_fp4, "sm120 prefers nvfp4 over int4/w4a8");
+  require(model::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 skips nvfp4");
 
   write_probe_ckpt(p_awq, ProbeKind::nvfp4_comfy);
-  require(engine::find_default_text_encoder(dir.path, true) == p_awq, "sm120 prefers nvfp4_awq over nvfp4");
-  require(engine::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 skips nvfp4_awq");
+  require(model::find_default_text_encoder(dir.path, true) == p_awq, "sm120 prefers nvfp4_awq over nvfp4");
+  require(model::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 skips nvfp4_awq");
 
   const fs::path root_tela = dir.path / "root_tela";
   const fs::path root_comfy = dir.path / "root_comfy";
   fs::create_directories(root_tela / "text_encoders");
   fs::create_directories(root_comfy / "text_encoders");
   const parse::ModelRoot roots[2] = {{root_tela, "tela"}, {root_comfy, "comfyui"}};
-  const fs::path tela_fp4 = root_tela / "text_encoders" / engine::k_text_nvfp4_file;
-  const fs::path comfy_awq = root_comfy / "text_encoders" / engine::k_text_nvfp4_awq_file;
-  const fs::path comfy_w4 = root_comfy / "text_encoders" / engine::k_text_w4a8_file;
+  const fs::path tela_fp4 = root_tela / "text_encoders" / model::k_text_nvfp4_file;
+  const fs::path comfy_awq = root_comfy / "text_encoders" / model::k_text_nvfp4_awq_file;
+  const fs::path comfy_w4 = root_comfy / "text_encoders" / model::k_text_w4a8_file;
   write_probe_ckpt(tela_fp4, ProbeKind::nvfp4_native);
   write_probe_ckpt(comfy_w4, ProbeKind::w4a8);
-  require(engine::find_default_text_encoder(roots, true) == tela_fp4, "sm120 multi-root picks nvfp4 over w4a8");
-  require(engine::find_default_text_encoder(roots, false) == comfy_w4, "non-sm120 multi-root skips nvfp4 and picks w4a8");
+  require(model::find_default_text_encoder(roots, true) == tela_fp4, "sm120 multi-root picks nvfp4 over w4a8");
+  require(model::find_default_text_encoder(roots, false) == comfy_w4, "non-sm120 multi-root skips nvfp4 and picks w4a8");
   write_probe_ckpt(comfy_awq, ProbeKind::nvfp4_comfy);
-  require(engine::find_default_text_encoder(roots, true) == comfy_awq,
+  require(model::find_default_text_encoder(roots, true) == comfy_awq,
           "sm120 multi-root prefers nvfp4_awq in comfyui over native nvfp4 in tela");
 
-  engine::Options opts{};
+  model::Options opts{};
   opts.text_encoder = p_awq;
-  require(engine::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4a8,
+  require(model::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4a8,
           "auto-detect comfy nvfp4 on sm120 defaults to nvfp4a8");
   opts.text_encoder = p_fp4;
-  require(engine::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4a8,
+  require(model::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4a8,
           "auto-detect native nvfp4 on sm120 defaults to nvfp4a8");
   bool rejected_non_sm120 = false;
   try {
-    (void)engine::resolve_text_precision(opts, false);
+    (void)model::resolve_text_precision(opts, false);
   } catch (const std::runtime_error&) {
     rejected_non_sm120 = true;
   }
   require(rejected_non_sm120, "auto-detect nvfp4 must reject non-sm120");
   opts.text_encoder = p_w4;
-  require(engine::resolve_text_precision(opts, true) == te::WeightPrecision::w4a8, "auto-detect w4a8 on sm120");
-  require(engine::resolve_text_precision(opts, false) == te::WeightPrecision::w4a8, "auto-detect w4a8 on non-sm120");
+  require(model::resolve_text_precision(opts, true) == te::WeightPrecision::w4a8, "auto-detect w4a8 on sm120");
+  require(model::resolve_text_precision(opts, false) == te::WeightPrecision::w4a8, "auto-detect w4a8 on non-sm120");
   opts.text_encoder = p_i8;
-  require(engine::resolve_text_precision(opts, true) == te::WeightPrecision::int8, "auto-detect int8 on sm120");
+  require(model::resolve_text_precision(opts, true) == te::WeightPrecision::int8, "auto-detect int8 on sm120");
 
   opts.text_precision = te::WeightPrecision::nvfp4;
   opts.has_explicit_text_precision = true;
   opts.text_encoder = p_awq;
-  require(engine::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4,
+  require(model::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4,
           "explicit text=nvfp4 W4A4 preserved");
   opts.text_precision = te::WeightPrecision::nvfp4a8;
-  require(engine::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4a8,
+  require(model::resolve_text_precision(opts, true) == te::WeightPrecision::nvfp4a8,
           "explicit text=nvfp4a8 preserved");
   std::printf("  [PASS] auto text encoder selection & precision detection (Blackwell nvfp4a8 default vs universal w4a8)\n");
 }

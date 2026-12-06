@@ -33,8 +33,7 @@ std::vector<__nv_bfloat16> rms_norm_bf16_ref(const std::vector<float>& h, const 
   return out;
 }
 
-void check_rms_norm_quantize_int8(Rng& rng, int rows) {
-  constexpr int cols = text_encoder::hidden;
+void check_rms_norm_quantize_int8(Rng& rng, int rows, int cols) {
   constexpr float eps = 1e-6f;
   const auto x_host = test_gpu::rand_uniform_f32(rng, sz(rows, cols), 2.0);
   const auto w_host = test_gpu::rand_outlier_rows(rng, 1, cols, 0.5, -1, false);
@@ -48,8 +47,8 @@ void check_rms_norm_quantize_int8(Rng& rng, int rows) {
   const linear::Coded ref =
       linear::quantize(linear::Format::int8, linear::Path::base, linear::Input::plain, d_normed.ptr, rows, cols,
                        d_ref.ptr, 0);
-  const linear::Coded fus = text_encoder::rms_norm_quantize_int8(d_x.ptr, d_w.ptr, rows, eps, d_fus.ptr, 0);
-  text_encoder::rms_norm_quantize_int8(d_x.ptr, d_w.ptr, rows, eps, d_fus2.ptr, 0);
+  const linear::Coded fus = text_encoder::rms_norm_quantize_int8(d_x.ptr, d_w.ptr, rows, cols, eps, d_fus.ptr, 0);
+  text_encoder::rms_norm_quantize_int8(d_x.ptr, d_w.ptr, rows, cols, eps, d_fus2.ptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
 
   require(fus.rows == rows && fus.cols == cols, "rms_norm_quantize_int8 shape mismatch");
@@ -75,13 +74,12 @@ void check_rms_norm_quantize_int8(Rng& rng, int rows) {
     if (d > 0) ++code_diffs;
     max_code_diff = std::max(max_code_diff, d);
   }
-  std::printf("  [PASS] rms_norm_quantize_int8 rows=%-4d det_diffs=%zu code_diffs=%zu/%zu max_d=%d scale_rel=%.3e\n",
-              rows, det_diffs, code_diffs, ref_codes.size(), max_code_diff, max_scale_rel);
+  std::printf("  [PASS] rms_norm_quantize_int8 rows=%-4d cols=%-4d det_diffs=%zu code_diffs=%zu/%zu max_d=%d scale_rel=%.3e\n",
+              rows, cols, det_diffs, code_diffs, ref_codes.size(), max_code_diff, max_scale_rel);
   require(max_code_diff <= 1 && max_scale_rel < 1e-4, "rms_norm_quantize_int8 drifted vs rms_norm_bf16 + quantize");
 }
 
-void check_rms_norm_f32_to_bf16(Rng& rng, int rows) {
-  constexpr int cols = text_encoder::hidden;
+void check_rms_norm_f32_to_bf16(Rng& rng, int rows, int cols) {
   constexpr float eps = 1e-6f;
   const auto x_host = test_gpu::rand_uniform_f32(rng, sz(rows, cols), 2.0);
   const auto w_host = test_gpu::rand_outlier_rows(rng, 1, cols, 0.5, -1, false);
@@ -90,14 +88,14 @@ void check_rms_norm_f32_to_bf16(Rng& rng, int rows) {
   const DeviceBuf<float> d_x(x_host);
   const DeviceBuf<__nv_bfloat16> d_w(w_host);
   DeviceBuf<__nv_bfloat16> d_out(sz(rows, cols));
-  text_encoder::rms_norm_f32_to_bf16(d_x.ptr, d_w.ptr, rows, eps, d_out.ptr, 0);
+  text_encoder::rms_norm_f32_to_bf16(d_x.ptr, d_w.ptr, rows, cols, eps, d_out.ptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
 
   const auto got = d_out.download();
   double max_abs = 0.0;
   for (std::size_t i = 0; i < ref.size(); ++i)
     max_abs = std::max(max_abs, std::abs(double(float(got[i])) - double(float(ref[i]))));
-  std::printf("  [PASS] rms_norm_f32_to_bf16   rows=%-4d max_abs=%.3e\n", rows, max_abs);
+  std::printf("  [PASS] rms_norm_f32_to_bf16   rows=%-4d cols=%-4d max_abs=%.3e\n", rows, cols, max_abs);
   require(max_abs < 0.02, "rms_norm_f32_to_bf16 exceeded BF16 tolerance");
 }
 
@@ -226,12 +224,17 @@ void check_nvfp4_dequant_and_swiglu(Rng& rng) {
 int main() {
   return test_gpu::run("text_encoder_kernels", [] {
     Rng rng(0x51573356ULL);
+    const auto cfg = text_encoder::Config::qwen3vl_32b();
     for (int rows : {1, 17, 128, 300}) {
-      check_rms_norm_quantize_int8(rng, rows);
-      check_rms_norm_f32_to_bf16(rng, rows);
+      check_rms_norm_quantize_int8(rng, rows, cfg.hidden);
+      check_rms_norm_f32_to_bf16(rng, rows, cfg.hidden);
     }
-    check_accumulate_col_sq_bf16(rng, 37, text_encoder::hidden);
-    check_accumulate_col_sq_bf16(rng, 19, text_encoder::ffn);
+    for (int cols : {1536, 2048, 2560, 3584, 4096}) {
+      check_rms_norm_quantize_int8(rng, 17, cols);
+      check_rms_norm_f32_to_bf16(rng, 17, cols);
+    }
+    check_accumulate_col_sq_bf16(rng, 37, cfg.hidden);
+    check_accumulate_col_sq_bf16(rng, 19, cfg.ffn);
     check_nvfp4_dequant_and_swiglu(rng);
   });
 }

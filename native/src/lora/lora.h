@@ -9,9 +9,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -29,12 +31,24 @@ struct File {
   Apply apply = Apply::fold;
 };
 
+struct Alias {
+  std::string target_key;
+  int row_offset = 0;
+  bool swap_up_halves = false;
+};
+
+struct KeyPolicy {
+  std::optional<Alias> (*alias)(std::string_view raw_key) = nullptr;
+  bool (*is_overlay)(std::string_view tensor_name) = nullptr;
+};
+
 struct Factors {
   const __nv_bfloat16* a = nullptr;
   const __nv_bfloat16* b = nullptr;
   int rank = 0;
   int out_rows = 0;
   float scale = 0;
+  int row_offset = 0;
 };
 
 struct HostFactors {
@@ -43,22 +57,42 @@ struct HostFactors {
   int rank = 0;
   int out_rows = 0;
   float scale = 0;
+  int row_offset = 0;
 };
 
 struct Linear {
   std::string key;
-  int rows = 0, cols = 0;
+  int rows = 0;
+  int cols = 0;
+};
+
+struct StackEntry {
+  std::size_t file_idx = 0;
+  std::string stem;
+  std::string_view down_suffix;
+  std::string_view up_suffix;
+  int row_offset = 0;
+  bool swap_up_halves = false;
 };
 
 struct Stack {
   std::vector<File> files;
   std::vector<Safetensors> maps;
+  std::unordered_map<std::string, std::vector<StackEntry>> by_target;
 };
 
-Stack open(std::span<const File> files, std::span<const Linear> linears);
+Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPolicy policy = {});
+
+inline std::string_view strip_prefixes(std::string_view sv) noexcept {
+  for (std::string_view pfx : {"model.", "diffusion_model.", "transformer."}) {
+    if (sv.starts_with(pfx)) sv.remove_prefix(pfx.size());
+  }
+  return sv;
+}
 
 std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key);
-std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key, void* memory, cudaStream_t stream);
+std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key, void* memory,
+                                  cudaStream_t stream);
 std::vector<HostFactors> read_host(const Stack& stack, Apply apply, std::string_view key);
 
 void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream);
@@ -73,14 +107,23 @@ void swiglu_strip(const __nv_bfloat16* fc1, int row_begin, int row_count, int co
 void gate_slice(const linear::Gate& gate, const __nv_bfloat16* delta, int row_begin, int row_count, int width,
                 cudaStream_t stream);
 
+inline bool can_branch_down(std::span<const Factors> factors, int full_out_rows = 0) noexcept {
+  for (const Factors& f : factors) {
+    if (f.rank <= 0 || f.scale == 0.f) continue;
+    if (f.row_offset != 0) return false;
+    if (full_out_rows > 0 && f.out_rows != full_out_rows) return false;
+  }
+  return true;
+}
+
 std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int cols,
-                                 linear::Input input = linear::Input::plain, bool gated = true);
+                                 linear::Input input = linear::Input::plain, bool gated = true, int out_cols = 0);
 std::size_t down_scratch_bytes(std::span<const Factors> factors, int rows);
-int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
-                void* scratch, linear::SwiGLUBranch* out, int max_out, cudaStream_t stream);
+int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols, void* scratch,
+                linear::SwiGLUBranch* out, int max_out, cudaStream_t stream);
 void branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
-            __nv_bfloat16* y, void* scratch, cudaStream_t stream);
+            __nv_bfloat16* y, void* scratch, cudaStream_t stream, int out_cols = 0);
 void branch_gate(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
-                 const linear::Gate& gate, void* scratch, cudaStream_t stream);
+                 const linear::Gate& gate, void* scratch, cudaStream_t stream, int out_cols = 0);
 
 }

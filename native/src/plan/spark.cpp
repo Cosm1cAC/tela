@@ -12,9 +12,9 @@
 namespace h3::plan::spark {
 namespace {
 
-bool is_sparse(const layout::Segment& s) { return s.kind == layout::Kind::video || (s.kind == layout::Kind::ref_img && s.t > 1); }
+bool is_sparse(const plan::Segment& s) { return s.is_sparse; }
 
-std::vector<std::int32_t> samples(const layout::Layout& layout, bool active_only) {
+std::vector<std::int32_t> samples(const plan::Layout& layout, bool active_only) {
   if (active_only) {
     const int tail = reusable_begin(layout);
     if (tail < layout.rows) {
@@ -37,37 +37,37 @@ std::vector<std::int32_t> samples(const layout::Layout& layout, bool active_only
 
 }
 
-int sparse_rows(const layout::Layout& layout) {
+int sparse_rows(const plan::Layout& layout) {
   int n = 0;
-  for (const layout::Segment& s : layout.segments)
+  for (const plan::Segment& s : layout.segments)
     if (is_sparse(s)) n += s.end - s.begin;
   return n;
 }
 
-SparkOrder order(const layout::Layout& layout) {
+SparkOrder order(const plan::Layout& layout) {
   SparkOrder out;
-  for (const layout::Segment& s : layout.segments)
+  for (const plan::Segment& s : layout.segments)
     if (is_sparse(s))
       for (int r = s.begin; r < s.end; ++r) out.rows.push_back(r);
   out.sparse_rows = int(out.rows.size());
-  for (const layout::Segment& s : layout.segments)
+  for (const plan::Segment& s : layout.segments)
     if (!is_sparse(s))
       for (int r = s.begin; r < s.end; ++r) out.rows.push_back(r);
   return out;
 }
 
-std::size_t state_bytes(const layout::Layout& layout, int heads) {
+std::size_t state_bytes(const plan::Layout& layout, int heads) {
   return round_up(std::size_t(heads) * layout.rows * sizeof(std::int32_t), 256) +
          round_up(std::size_t(sparse_rows(layout) / attn::tile) * sizeof(std::int32_t), 256) +
          round_up(std::size_t(layout.rows) * sizeof(std::int32_t), 256);
 }
 
-std::size_t scratch_bytes(const layout::Layout& layout, int heads) {
+std::size_t scratch_bytes(const plan::Layout& layout, int heads) {
   const int sparse = sparse_rows(layout);
   return 2 * round_up(std::size_t(heads) * sparse * sizeof(std::int32_t), 256);
 }
 
-void begin(const layout::Layout& layout, int heads, void* state, cudaStream_t stream, bool active_samples_only) {
+void begin(const plan::Layout& layout, int heads, void* state, cudaStream_t stream, bool active_samples_only) {
   const SparkOrder ord = order(layout);
   std::vector<std::int32_t> table(std::size_t(heads) * layout.rows);
   for (int h = 0; h < heads; ++h)
@@ -88,7 +88,7 @@ void begin(const layout::Layout& layout, int heads, void* state, cudaStream_t st
                              cudaMemcpyHostToDevice, stream));
 }
 
-SparkTables tables(const layout::Layout& layout, int heads, const void* spark_state) {
+SparkTables tables(const plan::Layout& layout, int heads, const void* spark_state) {
   const auto* base = static_cast<const char*>(spark_state);
   const std::size_t t_bytes = round_up(std::size_t(heads) * layout.rows * sizeof(std::int32_t), 256);
   const int sparse = sparse_rows(layout);
@@ -102,7 +102,7 @@ SparkTables tables(const layout::Layout& layout, int heads, const void* spark_st
 
 attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& rows, const attn::Args& args,
                 ReblockCache* reblock_cache, void* state, void* scratch, cudaStream_t stream) {
-  const layout::Layout& layout = *at.layout;
+  const plan::Layout& layout = *at.layout;
   if (args.rows != layout.rows) throw std::runtime_error("spark plan: attention has " + std::to_string(args.rows) + " rows, the layout " + std::to_string(layout.rows));
   const int sparse = sparse_rows(layout), heads = args.heads;
   const std::size_t perm_stride = round_up(std::size_t(heads) * sparse * sizeof(std::int32_t), 256);

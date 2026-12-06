@@ -6,7 +6,7 @@
 
 namespace h3::plan::dense {
 
-std::vector<std::int32_t> order(const layout::Layout& layout, int heads) {
+std::vector<std::int32_t> order(const plan::Layout& layout, int heads) {
   const std::size_t rows = layout.rows;
   if (layout.engine_row.size() != rows) throw std::runtime_error("layout: engine_row has " + std::to_string(layout.engine_row.size()) + " rows, the layout " + std::to_string(rows));
 

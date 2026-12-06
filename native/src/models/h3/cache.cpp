@@ -1,9 +1,8 @@
-#include "engine/cache.h"
+#include "models/h3/cache.h"
 
 #include "core/log.h"
 #include "core/perf.h"
 #include "core/sha256.h"
-#include "engine/codecs.h"
 
 #include <cuda_runtime.h>
 
@@ -177,9 +176,14 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
   int dev = 0;
   const bool has_dev = (cudaGetDevice(&dev) == cudaSuccess);
   struct OverlapGuard {
-    OverlapGuard() { set_encode_overlap(true); }
-    ~OverlapGuard() { set_encode_overlap(false); }
-  } guard;
+    const std::function<void(bool)>& set_overlap;
+    explicit OverlapGuard(const std::function<void(bool)>& fn) : set_overlap(fn) {
+      if (set_overlap) set_overlap(true);
+    }
+    ~OverlapGuard() {
+      if (set_overlap) set_overlap(false);
+    }
+  } guard(encoders_.set_overlap);
 
   double prompt_dur_ms = 0.0;
   auto prompt_fut = std::async(std::launch::async, [&] {
@@ -246,8 +250,8 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
   if ((miss_prompt || miss_sheet || miss_guide || miss_sound || miss_keyframes) && encoders_.prepare)
     encoders_.prepare(in, g, miss_prompt, miss_sheet, miss_guide, miss_sound, miss_keyframes);
 
-  const bool run_overlap =
-      encoders_.prepare && miss_prompt && (miss_sheet || miss_guide || miss_sound || miss_keyframes) && should_overlap_encode();
+  const bool run_overlap = encoders_.prepare && encoders_.should_overlap && miss_prompt &&
+                           (miss_sheet || miss_guide || miss_sound || miss_keyframes) && encoders_.should_overlap();
   const auto piece_ms = load_or_encode_pieces(in, g, kf, need_piece, cached, wanted, is_bypass, run_overlap);
 
   const std::array<const char*, piece_count> names = {"prompt", "sheet", "guide", "sound", "keyframes"};

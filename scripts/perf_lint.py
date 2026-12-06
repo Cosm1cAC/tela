@@ -154,7 +154,7 @@ def scan_file(path: Path) -> list[Finding]:
     in_block = in_encode = False
     is_hot, is_dit, is_pin = rel.startswith(HOT_DIRS), rel.startswith(DIT_PREFIXES), rel.startswith(PIN_DIRS)
     is_layer_core = rel.startswith(LAYER_BOUNDARY_DIRS)
-    is_codecs = rel == "native/src/engine/codecs.cpp"
+    is_codecs = rel == "native/src/models/h3/codecs.cpp"
 
     for idx, raw in enumerate(lines):
         s = raw.strip()
@@ -274,7 +274,7 @@ def scan_tree() -> tuple[list[Finding], dict[str, int]]:
                 counts["hot_files"] += 1
             if rel.startswith(PIN_DIRS):
                 counts["pin_files"] += 1
-            if rel == "native/src/engine/codecs.cpp":
+            if rel == "native/src/models/h3/codecs.cpp":
                 counts["codecs_files"] += 1
             findings.extend(scan_file(path))
     return findings, counts

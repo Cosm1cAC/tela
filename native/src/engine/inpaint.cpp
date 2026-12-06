@@ -1,7 +1,6 @@
 #include "engine/inpaint.h"
 
 #include "core/parse.h"
-#include "engine/codecopsd.h"
 #include "engine/media.h"
 #include "models/common/fit.h"
 #include "models/common/sampler.h"
@@ -17,8 +16,6 @@
 namespace h3::engine::inpaint {
 namespace {
 
-constexpr int k_canvas_multiple = 32;
-constexpr int k_latent_pixels = 16;
 constexpr int k_border_ramp_px = 8;
 constexpr int k_inward_feather_px = 4;
 constexpr float k_bbox_thresh = 0.02f;
@@ -28,10 +25,10 @@ int round_to(double value, int multiple) {
   return int(std::nearbyint(value / double(multiple))) * multiple;
 }
 
-std::pair<int, int> fit_mp_32(int w, int h, double mp) {
+std::pair<int, int> fit_mp_multiple(int w, int h, double mp, int multiple) {
   const double scale = std::sqrt(mp * 1024.0 * 1024.0 / (double(w) * double(h)));
-  return {std::max(k_canvas_multiple, round_to(double(w) * scale, k_canvas_multiple)),
-          std::max(k_canvas_multiple, round_to(double(h) * scale, k_canvas_multiple))};
+  return {std::max(multiple, round_to(double(w) * scale, multiple)),
+          std::max(multiple, round_to(double(h) * scale, multiple))};
 }
 
 void resize_plane_bilinear(const float* src, int sh, int sw, float* dst, int dh, int dw) {
@@ -194,13 +191,13 @@ MaskSpec parse_mask_spec(std::string_view key, std::string_view value) {
   return spec;
 }
 
-CanvasMedia load_canvas(const std::filesystem::path& path, int max_frames) {
+CanvasMedia load_canvas(const std::filesystem::path& path, int max_frames, double target_fps) {
   check_file(path, "canvas");
   if (is_image_path(path)) {
     Picture pic = read_picture(path);
     return {std::move(pic.rgb), 1, pic.width, pic.height, {}, 0, 0};
   }
-  Clip clip = read_clip(path, max_frames);
+  Clip clip = read_clip(path, max_frames, target_fps);
   return {std::move(clip.frames), clip.count, clip.width, clip.height,
           std::move(clip.audio), clip.audio_samples, clip.audio_rate};
 }
@@ -231,13 +228,13 @@ std::vector<float> mask_from_rgb(const std::uint8_t* rgb, int src_frames, int sr
   return out;
 }
 
-std::vector<float> load_mask(const MaskSpec& spec, int dst_frames, int dst_h, int dst_w) {
+std::vector<float> load_mask(const MaskSpec& spec, int dst_frames, int dst_h, int dst_w, double target_fps) {
   check_file(spec.path, "mask");
   if (is_image_path(spec.path)) {
     const Picture pic = read_picture(spec.path);
     return mask_from_rgb(pic.rgb.data(), 1, pic.height, pic.width, dst_frames, dst_h, dst_w, spec);
   }
-  const Clip clip = read_clip(spec.path, dst_frames);
+  const Clip clip = read_clip(spec.path, dst_frames, target_fps);
   return mask_from_rgb(clip.frames.data(), clip.count, clip.height, clip.width, dst_frames, dst_h, dst_w, spec);
 }
 
@@ -247,17 +244,35 @@ bool has_soft_mask(std::span<const float> mask) {
   return false;
 }
 
-std::vector<float> reduce_mask_to_latent(std::span<const float> pixel_mask, int frames, int h, int w) {
-  if (frames <= 0 || h <= 0 || w <= 0 || (h % k_canvas_multiple) != 0 || (w % k_canvas_multiple) != 0)
-    throw std::invalid_argument("inpaint: mask pixel dimensions must be positive multiples of 32");
+std::vector<float> reduce_mask_to_latent(std::span<const float> pixel_mask, int frames, int h, int w,
+                                         const MaskGrid& grid) {
+  if (grid.latent_channels <= 0 || grid.spatial_stride <= 0 || grid.spatial_multiple <= 0 || grid.temporal_stride <= 0)
+    throw std::invalid_argument("inpaint: MaskGrid parameters must be positive");
+  if (frames <= 0 || h <= 0 || w <= 0 || (h % grid.spatial_multiple) != 0 || (w % grid.spatial_multiple) != 0 ||
+      (h % grid.spatial_stride) != 0 || (w % grid.spatial_stride) != 0)
+    throw std::invalid_argument("inpaint: mask pixel dimensions must be positive multiples of spatial_multiple and spatial_stride");
   if (pixel_mask.size() != std::size_t(frames) * h * w)
     throw std::invalid_argument("inpaint: pixel mask size mismatch");
 
-  const std::vector<int> starts = (frames == 1) ? std::vector<int>{0} : frame_groups(frames);
-  const int t_lat = int(starts.size()), h_lat = h / k_latent_pixels, w_lat = w / k_latent_pixels;
-  if (t_lat != latent_frames(frames))
-    throw std::runtime_error("inpaint: latent frame group mismatch");
+  std::vector<int> uniform_starts;
+  std::span<const int> starts = grid.frame_starts;
+  if (!starts.empty()) {
+    if (starts[0] != 0 || starts.back() >= frames)
+      throw std::invalid_argument("inpaint: MaskGrid::frame_starts out of range");
+    for (std::size_t i = 1; i < starts.size(); ++i) {
+      if (starts[i] <= starts[i - 1])
+        throw std::invalid_argument("inpaint: MaskGrid::frame_starts must be strictly increasing");
+    }
+  } else {
+    if (frames == 1) {
+      uniform_starts = {0};
+    } else {
+      for (int f = 0; f < frames; f += grid.temporal_stride) uniform_starts.push_back(f);
+    }
+    starts = uniform_starts;
+  }
 
+  const int t_lat = int(starts.size()), h_lat = h / grid.spatial_stride, w_lat = w / grid.spatial_stride;
   const std::size_t plane_lat = std::size_t(t_lat) * h_lat * w_lat;
   std::vector<float> reduced(plane_lat, 0.f);
   for (int tau = 0; tau < t_lat; ++tau) {
@@ -268,9 +283,9 @@ std::vector<float> reduce_mask_to_latent(std::span<const float> pixel_mask, int 
         float peak = 0.f;
         for (int f = f0; f < f1; ++f) {
           const float* frame = pixel_mask.data() + std::size_t(f) * h * w;
-          for (int dy = 0; dy < k_latent_pixels; ++dy) {
-            const float* row = frame + std::size_t(ly * k_latent_pixels + dy) * w + lx * k_latent_pixels;
-            for (int dx = 0; dx < k_latent_pixels; ++dx) peak = std::max(peak, row[dx]);
+          for (int dy = 0; dy < grid.spatial_stride; ++dy) {
+            const float* row = frame + std::size_t(ly * grid.spatial_stride + dy) * w + lx * grid.spatial_stride;
+            for (int dx = 0; dx < grid.spatial_stride; ++dx) peak = std::max(peak, row[dx]);
           }
         }
         reduced[(std::size_t(tau) * h_lat + ly) * w_lat + lx] = std::clamp(peak, 0.f, 1.f);
@@ -278,8 +293,8 @@ std::vector<float> reduce_mask_to_latent(std::span<const float> pixel_mask, int 
     }
   }
 
-  std::vector<float> out(std::size_t(model::latent_channels) * plane_lat);
-  for (int c = 0; c < model::latent_channels; ++c)
+  std::vector<float> out(std::size_t(grid.latent_channels) * plane_lat);
+  for (int c = 0; c < grid.latent_channels; ++c)
     std::memcpy(out.data() + std::size_t(c) * plane_lat, reduced.data(), plane_lat * sizeof(float));
   return out;
 }
@@ -303,9 +318,13 @@ std::vector<float> denoise_sigmas(std::span<const float> base_knots, float denoi
   return out;
 }
 
-CropPlan plan_facefix_crop(std::span<const float> pixel_mask, int frames, int h, int w, double explicit_mp) {
-  if (frames <= 0 || h <= 0 || w <= 0 || (h % k_canvas_multiple) != 0 || (w % k_canvas_multiple) != 0)
-    throw std::invalid_argument("inpaint: facefix canvas dimensions must be positive multiples of 32");
+CropPlan plan_facefix_crop(std::span<const float> pixel_mask, int frames, int h, int w, double explicit_mp,
+                           int spatial_multiple) {
+  if (spatial_multiple <= 0)
+    throw std::invalid_argument("inpaint: facefix spatial_multiple must be positive");
+  if (frames <= 0 || h <= 0 || w <= 0 || (h % spatial_multiple) != 0 || (w % spatial_multiple) != 0)
+    throw std::invalid_argument("inpaint: facefix canvas dimensions must be positive multiples of " +
+                                std::to_string(spatial_multiple));
   if (pixel_mask.size() != std::size_t(frames) * h * w)
     throw std::invalid_argument("inpaint: facefix mask size mismatch");
 
@@ -332,18 +351,18 @@ CropPlan plan_facefix_crop(std::span<const float> pixel_mask, int frames, int h,
   if (cw * 4 < ch) cw = std::min(w, (ch + 3) / 4);
   if (ch * 4 < cw) ch = std::min(h, (cw + 3) / 4);
 
-  const int min_side = std::min(64, std::min(w, h));
-  cw = std::clamp(((cw + k_canvas_multiple - 1) / k_canvas_multiple) * k_canvas_multiple, std::min(min_side, w), w);
-  ch = std::clamp(((ch + k_canvas_multiple - 1) / k_canvas_multiple) * k_canvas_multiple, std::min(min_side, h), h);
+  const int min_side = std::min(std::max(64, spatial_multiple), std::min(w, h));
+  cw = std::clamp(((cw + spatial_multiple - 1) / spatial_multiple) * spatial_multiple, std::min(min_side, w), w);
+  ch = std::clamp(((ch + spatial_multiple - 1) / spatial_multiple) * spatial_multiple, std::min(min_side, h), h);
   const int x0 = std::clamp(cx - cw / 2, 0, w - cw);
   const int y0 = std::clamp(cy - ch / 2, 0, h - ch);
 
   int rw = cw, rh = ch;
   const double crop_mp = double(cw) * double(ch) / (1024.0 * 1024.0);
   if (explicit_mp > 0.0) {
-    std::tie(rw, rh) = fit_mp_32(cw, ch, explicit_mp);
+    std::tie(rw, rh) = fit_mp_multiple(cw, ch, explicit_mp, spatial_multiple);
   } else if (crop_mp < k_facefix_min_mp) {
-    std::tie(rw, rh) = fit_mp_32(cw, ch, k_facefix_min_mp);
+    std::tie(rw, rh) = fit_mp_multiple(cw, ch, k_facefix_min_mp, spatial_multiple);
   }
   return {x0, y0, cw, ch, rw, rh, w, h, true};
 }

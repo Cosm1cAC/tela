@@ -78,9 +78,11 @@ struct GraphCacheEntry {
   std::uint64_t last_use = 0;
 };
 
-template <class Key, class Payload = std::monostate, std::size_t MaxEntries = k_max_graph_entries>
+template <class Key, class Payload = std::monostate, std::size_t MaxEntries = k_max_graph_entries,
+          class WarmKey = std::monostate, std::size_t MaxWarmShapes = k_max_warm_shapes>
 struct GraphCache {
   std::vector<GraphCacheEntry<Key, Payload>> entries;
+  std::vector<WarmKey> warmed_shapes;
   std::uint64_t clock = 0;
 
   GraphCache() = default;
@@ -113,6 +115,16 @@ struct GraphCache {
     return entries.back();
   }
 
+  bool is_warmed(const WarmKey& shape) const {
+    return std::find(warmed_shapes.begin(), warmed_shapes.end(), shape) != warmed_shapes.end();
+  }
+
+  void mark_warmed(const WarmKey& shape) {
+    if (is_warmed(shape)) return;
+    if (warmed_shapes.size() >= MaxWarmShapes) warmed_shapes.erase(warmed_shapes.begin());
+    warmed_shapes.push_back(shape);
+  }
+
   template <class Pred>
   void evict_if(Pred&& pred) noexcept {
     for (auto it = entries.begin(); it != entries.end();) {
@@ -133,12 +145,16 @@ struct GraphCache {
       }
     }
     entries.clear();
+    warmed_shapes.clear();
+    clock = 0;
   }
 };
 
-template <class Key, class Payload, std::size_t MaxEntries, class RunFn, class MakePayloadFn>
-GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
-                                     cudaStream_t stream, RunFn&& run_capture, MakePayloadFn&& make_payload,
+template <class Key, class Payload, std::size_t MaxEntries, class WarmKey, std::size_t MaxWarmShapes,
+          class RunFn, class MakePayloadFn>
+GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries, WarmKey, MaxWarmShapes>& cache,
+                                     const Key& key, cudaStream_t stream, RunFn&& run_capture,
+                                     MakePayloadFn&& make_payload,
                                      GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
   if (auto* hit = cache.find(key)) {
     CUDA_CHECK(cudaGraphLaunch(hit->exec, stream));
@@ -190,9 +206,9 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache
   return {GraphReplay::captured, nullptr};
 }
 
-template <class Key, class Payload, std::size_t MaxEntries, class RunFn>
-GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
-                                     cudaStream_t stream, RunFn&& run_capture) {
+template <class Key, class Payload, std::size_t MaxEntries, class WarmKey, std::size_t MaxWarmShapes, class RunFn>
+GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries, WarmKey, MaxWarmShapes>& cache,
+                                     const Key& key, cudaStream_t stream, RunFn&& run_capture) {
   return capture_or_replay(cache, key, stream, std::forward<RunFn>(run_capture), [] { return Payload{}; });
 }
 

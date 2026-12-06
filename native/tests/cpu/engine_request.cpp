@@ -1,7 +1,7 @@
 #include "check.h"
 #include "core/safetensors.h"
-#include "engine/request.h"
-#include "engine/stages.h"
+#include "models/h3/request.h"
+#include "models/h3/stages.h"
 
 #include <algorithm>
 #include <cstring>

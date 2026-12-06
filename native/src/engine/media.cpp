@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <future>
 #include <sstream>
 #include <stdexcept>
@@ -70,8 +71,8 @@ std::vector<float> read_stereo(const fs::path& file, int* rate) {
   return read_stereo_pcm(file);
 }
 
-std::vector<int> pick_frames(int source_frames, double fps) {
-  const double base = 1 / fps, step = 1 / 24.0;
+std::vector<int> pick_frames(int source_frames, double src_fps, double target_fps) {
+  const double base = 1.0 / src_fps, step = 1.0 / target_fps;
   std::vector<int> picked;
   int current = 0;
   double clock = step;
@@ -146,20 +147,26 @@ ClipProbe probe_clip(const fs::path& file) {
 
 }
 
-Clip read_clip(const fs::path& video, int max_frames) {
+void check_file(const fs::path& file, const char* what) {
+  if (!fs::exists(file)) throw std::runtime_error(std::string(what) + " not found: " + file.string());
+}
+
+Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
+  if (!std::isfinite(target_fps) || target_fps <= 0.0) fail("target_fps must be positive and finite");
   const ClipProbe info = probe_clip(video);
   Clip clip;
   clip.width = info.width;
   clip.height = info.height;
+  clip.fps = target_fps;
 
   std::future<std::vector<float>> audio_fut;
   if (info.has_audio) {
     audio_fut = std::async(std::launch::async, [&] { return read_stereo_pcm(video); });
   }
-  const int src_limit = max_frames > 0 ? int(std::ceil(max_frames * info.fps / 24.0)) + 2 : 0;
+  const int src_limit = max_frames > 0 ? int(std::ceil(max_frames * info.fps / target_fps)) + 2 : 0;
   int source_frames = 0;
   std::vector<std::uint8_t> source = read_rgb(video, clip.width, clip.height, &source_frames, src_limit);
-  std::vector<int> picked = pick_frames(source_frames, info.fps);
+  std::vector<int> picked = pick_frames(source_frames, info.fps, target_fps);
   if (max_frames > 0 && int(picked.size()) > max_frames) picked.resize(static_cast<std::size_t>(max_frames));
   bool is_identity = int(picked.size()) == source_frames;
   for (int k = 0; is_identity && k < source_frames; ++k)
@@ -219,13 +226,17 @@ int default_video_crf() {
   return crf;
 }
 
-void write_clip(const h3_outputs& out, const fs::path& mp4, const VideoEncodeOptions& encode) {
+void write_clip(const h3_outputs& out, const fs::path& mp4, const VideoEncodeOptions& encode, double fps) {
   validate_video_encode(encode);
+  if (!std::isfinite(fps) || fps <= 0.0) fail("fps must be positive and finite");
   if (out.frame_count <= 0 || out.width % 2 || out.height % 2) fail("the frames must be a positive, even size to encode as h264");
 
+  const std::string fps_str = (std::abs(fps - std::round(fps)) < 1e-6)
+                                  ? std::to_string(static_cast<long long>(std::llround(fps)))
+                                  : std::format("{:.6g}", fps);
   const fs::path sound = fs::path(mp4).concat(".f32");
   const bool is_sound = out.audio_samples > 0;
-  Args args = {"ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", std::to_string(out.width) + "x" + std::to_string(out.height), "-r", "24", "-i", "-"};
+  Args args = {"ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", std::to_string(out.width) + "x" + std::to_string(out.height), "-r", fps_str, "-i", "-"};
   if (is_sound) {
     const std::size_t audio_bytes = std::size_t(out.audio_samples) * 2 * sizeof(float);
     std::FILE* file = os::open_file_write(sound);

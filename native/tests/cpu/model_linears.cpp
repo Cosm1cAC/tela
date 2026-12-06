@@ -1,5 +1,6 @@
 #include "check.h"
 #include "lora/lora.h"
+#include "models/h3/lora_policy.h"
 #include "models/h3/dit.h"
 
 #include <filesystem>
@@ -20,7 +21,7 @@ using Tensors = std::vector<std::pair<std::string, TensorView>>;
 std::string open_error(const std::string& file_name, const Tensors& tensors) {
   const std::filesystem::path file = check::scratch(file_name);
   write_safetensors(file, tensors);
-  const std::string error = check::error_of([&] { lora::open(std::vector<lora::File>{{file, 1.f}}, model::linears()); });
+  const std::string error = check::error_of([&] { lora::open(std::vector<lora::File>{{file, 1.f}}, model::linears(), model::lora_policy()); });
   std::filesystem::remove(file);
   return error;
 }
@@ -58,20 +59,20 @@ int main() {
     check::require(lora::seed_of("diffusion_model.token_refiner.blocks.1.mlp.fc2") == 3991290294u, "seed_of of a refiner key is not Python's");
     check::require(lora::seed_of("") == 0, "seed_of(\"\") is not 0");
 
-    check::require(lora::factor_bytes(lora::open({}, linears), lora::Apply::fold, key) == 0, "an empty stack has factors");
+    check::require(lora::factor_bytes(lora::open({}, linears, model::lora_policy()), lora::Apply::fold, key) == 0, "an empty stack has factors");
     const std::filesystem::path pika = lora_path("pika_h3_flex_ref2va_v1_bf16.safetensors");
     const std::filesystem::path slider = lora_path("MMH3-RealismSlider-V1.safetensors");
     for (const auto& path : {pika, slider})
       if (!std::filesystem::exists(path)) throw check::Skip{"missing " + path.string()};
 
-    const lora::Stack stack = lora::open(std::vector<lora::File>{{pika, 1.f}, {slider, 1.5f}, {pika, 0.5f, lora::Apply::branch}}, linears);
+    const lora::Stack stack = lora::open(std::vector<lora::File>{{pika, 1.f}, {slider, 1.5f}, {pika, 0.5f, lora::Apply::branch}}, linears, model::lora_policy());
     check::require(stack.files.size() == 3 && stack.maps.size() == 3, "open: one file and one map per --lora");
     const std::string qkv = "diffusion_model.blocks.0.attn.qkv_proj", fc1_49 = "diffusion_model.blocks.49.mlp.fc1";
     check::require(lora::factor_bytes(stack, lora::Apply::fold, qkv) == (384 * 5376 + 21504 * 384) * 2, "factor_bytes(qkv): Pika's rank-384 A and B");
     check::require(lora::factor_bytes(stack, lora::Apply::branch, qkv) == (384 * 5376 + 21504 * 384) * 2, "factor_bytes(qkv) for the branch file");
     check::require(lora::factor_bytes(stack, lora::Apply::fold, fc1_49) == (128 * 5376 + 28672 * 128 + 5376 + 28672) * 2, "factor_bytes(fc1, block 49): Pika's rank 128 plus the slider's rank 1");
     check::require(lora::factor_bytes(stack, lora::Apply::fold, "diffusion_model.condition_proj") == 0, "no file patches condition_proj");
-    check::require(lora::factor_bytes(lora::open(std::vector<lora::File>{{slider, 1.f}}, linears), lora::Apply::fold, qkv) == 0, "the slider has no block 0");
+    check::require(lora::factor_bytes(lora::open(std::vector<lora::File>{{slider, 1.f}}, linears, model::lora_policy()), lora::Apply::fold, qkv) == 0, "the slider has no block 0");
 
     const Safetensors pika_file(pika);
     const TensorView &a = pika_file.at(key + ".lora_A.weight"), &b = pika_file.at(key + ".lora_B.weight");

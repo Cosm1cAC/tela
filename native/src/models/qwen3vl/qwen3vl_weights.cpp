@@ -17,6 +17,7 @@
 #include "models/qwen3vl/kernels/qwen3vl_kernels.h"
 
 #include <cuda_fp16.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -26,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <format>
+#include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -47,26 +49,19 @@ constexpr std::size_t k_align = 256;
 constexpr int k_pack_threads = 12;
 constexpr char k_w4_magic[8] = {'H', '3', 'T', 'E', 'W', '4', 'G', '3'};
 constexpr std::uint64_t k_w4_version = 5;
-
-static_assert(q_heads * head_dim * hidden % k_align == 0 && kv_heads * head_dim * hidden % k_align == 0 &&
-              std::size_t(ffn) * hidden % k_align == 0 && q_heads * head_dim * 4 % k_align == 0 &&
-              kv_heads * head_dim * 4 % k_align == 0 && ffn * 4 % k_align == 0);
-static_assert((q_heads * head_dim * hidden / 2) % k_align == 0 && (kv_heads * head_dim * hidden / 2) % k_align == 0 &&
-              (std::size_t(ffn) * hidden / 2) % k_align == 0);
-static_assert((q_heads * head_dim * (hidden / k_w4_group) * 2) % k_align == 0 &&
-              (kv_heads * head_dim * (hidden / k_w4_group) * 2) % k_align == 0 &&
-              (std::size_t(ffn) * (hidden / k_w4_group) * 2) % k_align == 0);
-static_assert(qkv_rows % linear::nvfp4::k_mma_k == 0 && hidden % linear::nvfp4::k_mma_k == 0 &&
-              (q_heads * head_dim) % linear::nvfp4::k_mma_k == 0 && (2 * ffn) % linear::nvfp4::k_mma_k == 0 &&
-              ffn % linear::nvfp4::k_mma_k == 0);
-static_assert((std::size_t(qkv_rows) * (hidden / linear::nvfp4::k_block_elems)) % k_align == 0 &&
-              (std::size_t(hidden) * (q_heads * head_dim / linear::nvfp4::k_block_elems)) % k_align == 0 &&
-              (std::size_t(2 * ffn) * (hidden / linear::nvfp4::k_block_elems)) % k_align == 0 &&
-              (std::size_t(hidden) * (ffn / linear::nvfp4::k_block_elems)) % k_align == 0);
-
 constexpr std::array<std::string_view, 1> k_empty_root = {""};
-constexpr std::array<const char*, 4> k_lm_norm_suffixes = {
-    "input_layernorm.weight", "post_attention_layernorm.weight", "self_attn.q_norm.weight", "self_attn.k_norm.weight"};
+
+using detail::release_checkpoint_pages;
+
+std::optional<KeyPrefix> detect_key_prefix(const Safetensors& st) {
+  if (st.has("model.language_model.layers.0.input_layernorm.weight")) return KeyPrefix::model_language_model;
+  if (st.has("model.layers.0.input_layernorm.weight")) return KeyPrefix::model;
+  return std::nullopt;
+}
+
+std::string_view lm_root_of(KeyPrefix prefix) noexcept {
+  return prefix == KeyPrefix::model_language_model ? "model.language_model." : "model.";
+}
 
 struct Job {
   std::byte* to;
@@ -95,12 +90,23 @@ struct FusedProjSpec {
   int rows, cols;
 };
 
-constexpr FusedProjSpec k_fused_projs[4] = {
-    {"self_attn.qkv_proj", qkv_rows, hidden},
-    {"self_attn.o_proj", hidden, q_heads * head_dim},
-    {"mlp.gate_up_proj", 2 * ffn, hidden},
-    {"mlp.down_proj", hidden, ffn},
-};
+std::array<FusedProjSpec, 4> fused_projs(const Config& cfg) noexcept {
+  return {{
+      {"self_attn.qkv_proj", cfg.qkv_rows(), cfg.hidden},
+      {"self_attn.o_proj", cfg.hidden, cfg.q_dim()},
+      {"mlp.gate_up_proj", 2 * cfg.ffn, cfg.hidden},
+      {"mlp.down_proj", cfg.hidden, cfg.ffn},
+  }};
+}
+
+std::vector<const char*> lm_norm_suffixes(const Config& cfg) {
+  std::vector<const char*> out = {"input_layernorm.weight", "post_attention_layernorm.weight"};
+  if (cfg.has_qk_norm) {
+    out.push_back("self_attn.q_norm.weight");
+    out.push_back("self_attn.k_norm.weight");
+  }
+  return out;
+}
 
 struct Nvfp4ScaleJob {
   const std::byte* src_linear;
@@ -128,7 +134,10 @@ struct PreScaleJob {
 };
 
 bool is_native_nvfp4_checkpoint(const Safetensors& checkpoint) {
-  return quant::has_quant_blocks(checkpoint, quant::Format::nvfp4, "model.layers.0.self_attn.qkv_proj", k_empty_root);
+  const auto prefix = detect_key_prefix(checkpoint);
+  if (!prefix) return false;
+  const std::string key = std::string(lm_root_of(*prefix)) + "layers.0.self_attn.qkv_proj";
+  return quant::has_quant_blocks(checkpoint, quant::Format::nvfp4, key, k_empty_root);
 }
 
 float read_scalar_f32(const Safetensors& ckpt, const std::string& name) {
@@ -187,7 +196,34 @@ class Placer {
 
   std::byte* operator()(int slot, const std::string& name, std::size_t bytes, Dtype dtype,
                         std::initializer_list<std::int64_t> shape) {
+    return place_at(slot, round_up(ends_[slot], k_align), name, bytes, dtype, shape);
+  }
+
+  std::byte* append(int slot, const std::string& name, std::size_t bytes, Dtype dtype,
+                    std::initializer_list<std::int64_t> shape) {
+    return place_at(slot, ends_[slot], name, bytes, dtype, shape);
+  }
+
+  std::byte* reserve(int slot, std::size_t bytes) {
     const std::size_t at = round_up(ends_[slot], k_align);
+    ends_[slot] = at + bytes;
+    return bases_[slot] ? bases_[slot] + at : nullptr;
+  }
+
+  std::byte* reserve_cont(int slot, std::size_t bytes) {
+    const std::size_t at = ends_[slot];
+    ends_[slot] = at + bytes;
+    return bases_[slot] ? bases_[slot] + at : nullptr;
+  }
+
+  const Safetensors* checkpoint() const { return checkpoint_; }
+  std::size_t end(int slot) const { return ends_[slot]; }
+  const std::vector<Job>& jobs() const { return jobs_; }
+  std::vector<std::vector<Copy>> take_copies() { return std::move(copies_); }
+
+ private:
+  std::byte* place_at(int slot, std::size_t at, const std::string& name, std::size_t bytes, Dtype dtype,
+                      std::initializer_list<std::int64_t> shape) {
     ends_[slot] = at + bytes;
     std::byte* to = bases_[slot] ? bases_[slot] + at : nullptr;
     if (checkpoint_) {
@@ -206,18 +242,6 @@ class Placer {
     return to;
   }
 
-  std::byte* reserve(int slot, std::size_t bytes) {
-    const std::size_t at = round_up(ends_[slot], k_align);
-    ends_[slot] = at + bytes;
-    return bases_[slot] ? bases_[slot] + at : nullptr;
-  }
-
-  const Safetensors* checkpoint() const { return checkpoint_; }
-  std::size_t end(int slot) const { return ends_[slot]; }
-  const std::vector<Job>& jobs() const { return jobs_; }
-  std::vector<std::vector<Copy>> take_copies() { return std::move(copies_); }
-
- private:
   std::vector<std::byte*> bases_;
   std::vector<std::size_t> ends_;
   const Safetensors* checkpoint_;
@@ -230,103 +254,131 @@ const __nv_bfloat16* bf16s(Placer& at, int slot, const std::string& name, std::s
       at(slot, name, count * sizeof(__nv_bfloat16), Dtype::bf16, {std::int64_t(count)}));
 }
 
+const __nv_bfloat16* bf16s_append(Placer& at, int slot, const std::string& name, std::size_t count) {
+  return reinterpret_cast<const __nv_bfloat16*>(
+      at.append(slot, name, count * sizeof(__nv_bfloat16), Dtype::bf16, {std::int64_t(count)}));
+}
+
 linear::Weight bf16_linear(Placer& at, int slot, const std::string& name, int rows, int cols) {
   linear::Weight w{.rows = rows, .cols = cols};
   w.codes = at(slot, name + ".weight", std::size_t(rows) * cols * sizeof(__nv_bfloat16), Dtype::bf16, {rows, cols});
-  w.bias = bf16s(at, slot, name + ".bias", rows);
+  w.bias = bf16s(at, slot, name + ".bias", std::size_t(rows));
   return w;
 }
 
 template <class LayerT>
-void walk_layer_tail(Placer& at, int slot, const std::string& p, LayerT& l) {
-  constexpr int q = q_heads * head_dim, kv = kv_heads * head_dim;
-  const std::string a = p + "self_attn.", m = p + "mlp.";
-  const auto scales = [&](const std::string& name, int rows) {
-    return reinterpret_cast<float*>(
-        at(slot, name + ".weight_scale", std::size_t(rows) * sizeof(float), Dtype::f32, {rows, 1}));
-  };
-  l.qkv.scale = scales(a + "q_proj", q);
-  scales(a + "k_proj", kv);
-  scales(a + "v_proj", kv);
-  l.gate_up.scale = scales(m + "gate_proj", ffn);
-  scales(m + "up_proj", ffn);
-  l.o.scale = scales(a + "o_proj", hidden);
-  l.down.scale = scales(m + "down_proj", hidden);
-  l.ln1 = bf16s(at, slot, p + "input_layernorm.weight", hidden);
-  l.ln2 = bf16s(at, slot, p + "post_attention_layernorm.weight", hidden);
-  l.q_norm = bf16s(at, slot, a + "q_norm.weight", head_dim);
-  l.k_norm = bf16s(at, slot, a + "k_norm.weight", head_dim);
+void walk_lm_norms(Placer& at, int slot, const std::string& p, const Config& cfg, LayerT& l) {
+  l.ln1 = bf16s(at, slot, p + "input_layernorm.weight", std::size_t(cfg.hidden));
+  l.ln2 = bf16s(at, slot, p + "post_attention_layernorm.weight", std::size_t(cfg.hidden));
+  if (cfg.has_qk_norm) {
+    l.q_norm = bf16s(at, slot, p + "self_attn.q_norm.weight", std::size_t(cfg.head_dim));
+    l.k_norm = bf16s(at, slot, p + "self_attn.k_norm.weight", std::size_t(cfg.head_dim));
+  }
 }
 
-Layer walk_layer(Placer& at, int slot, const std::string& p) {
-  constexpr int q = q_heads * head_dim, kv = kv_heads * head_dim;
+template <class LayerT>
+void walk_layer_tail(Placer& at, int slot, const std::string& p, const Config& cfg, LayerT& l) {
+  const int q = cfg.q_dim(), kv = cfg.kv_dim();
   const std::string a = p + "self_attn.", m = p + "mlp.";
-  const auto codes = [&](const std::string& name, int rows, int cols) {
-    return at(slot, name + ".weight", std::size_t(rows) * cols, Dtype::i8, {rows, cols});
+  const auto scales = [&](const std::string& name, int rows, bool cont) {
+    const std::size_t bytes = std::size_t(rows) * sizeof(float);
+    return reinterpret_cast<float*>(cont ? at.append(slot, name + ".weight_scale", bytes, Dtype::f32, {rows, 1})
+                                         : at(slot, name + ".weight_scale", bytes, Dtype::f32, {rows, 1}));
+  };
+  l.qkv.scale = scales(a + "q_proj", q, false);
+  scales(a + "k_proj", kv, true);
+  scales(a + "v_proj", kv, true);
+  l.gate_up.scale = scales(m + "gate_proj", cfg.ffn, false);
+  scales(m + "up_proj", cfg.ffn, true);
+  l.o.scale = scales(a + "o_proj", cfg.hidden, false);
+  l.down.scale = scales(m + "down_proj", cfg.hidden, false);
+  walk_lm_norms(at, slot, p, cfg, l);
+}
+
+template <Dtype W>
+Layer walk_dense_layer(Placer& at, int slot, const std::string& p, const Config& cfg) {
+  constexpr std::size_t k_elem = (W == Dtype::bf16) ? sizeof(__nv_bfloat16) : 1;
+  const int q = cfg.q_dim(), kv = cfg.kv_dim();
+  const std::string a = p + "self_attn.", m = p + "mlp.";
+  const auto mat = [&](const std::string& name, int rows, int cols, bool cont) {
+    const std::size_t bytes = std::size_t(rows) * cols * k_elem;
+    return cont ? at.append(slot, name + ".weight", bytes, W, {rows, cols})
+                : at(slot, name + ".weight", bytes, W, {rows, cols});
   };
   Layer l;
-  l.qkv = {.rows = qkv_rows, .cols = hidden};
-  l.gate_up = {.rows = 2 * ffn, .cols = hidden};
-  l.o = {.rows = hidden, .cols = q};
-  l.down = {.rows = hidden, .cols = ffn};
-  l.qkv.codes = codes(a + "q_proj", q, hidden);
-  codes(a + "k_proj", kv, hidden);
-  codes(a + "v_proj", kv, hidden);
-  l.gate_up.codes = codes(m + "gate_proj", ffn, hidden);
-  codes(m + "up_proj", ffn, hidden);
-  l.o.codes = codes(a + "o_proj", hidden, q);
-  l.down.codes = codes(m + "down_proj", hidden, ffn);
-  walk_layer_tail(at, slot, p, l);
+  l.qkv = {.rows = cfg.qkv_rows(), .cols = cfg.hidden};
+  l.gate_up = {.rows = 2 * cfg.ffn, .cols = cfg.hidden};
+  l.o = {.rows = cfg.hidden, .cols = q};
+  l.down = {.rows = cfg.hidden, .cols = cfg.ffn};
+  l.qkv.codes = mat(a + "q_proj", q, cfg.hidden, false);
+  mat(a + "k_proj", kv, cfg.hidden, true);
+  mat(a + "v_proj", kv, cfg.hidden, true);
+  l.gate_up.codes = mat(m + "gate_proj", cfg.ffn, cfg.hidden, false);
+  mat(m + "up_proj", cfg.ffn, cfg.hidden, true);
+  l.o.codes = mat(a + "o_proj", cfg.hidden, q, false);
+  l.down.codes = mat(m + "down_proj", cfg.hidden, cfg.ffn, false);
+  if constexpr (W == Dtype::i8) walk_layer_tail(at, slot, p, cfg, l);
+  else walk_lm_norms(at, slot, p, cfg, l);
+  if (cfg.has_qkv_bias) {
+    l.qkv.bias = bf16s(at, slot, a + "q_proj.bias", std::size_t(q));
+    bf16s_append(at, slot, a + "k_proj.bias", std::size_t(kv));
+    bf16s_append(at, slot, a + "v_proj.bias", std::size_t(kv));
+  }
   return l;
 }
 
-LayerW4 walk_layer_w4(Placer& at, int slot, const std::string& p, std::vector<W4Job>* w4_jobs = nullptr) {
-  constexpr int q = q_heads * head_dim, kv = kv_heads * head_dim;
+LayerW4 walk_layer_w4(Placer& at, int slot, const std::string& p, const Config& cfg,
+                      std::vector<W4Job>* w4_jobs = nullptr) {
+  const int q = cfg.q_dim(), kv = cfg.kv_dim();
   struct Proj {
     const char* suffix;
     int rows, cols;
+    bool cont;
   };
-  static constexpr Proj k_projs[7] = {
-      {"self_attn.q_proj", q, hidden},
-      {"self_attn.k_proj", kv, hidden},
-      {"self_attn.v_proj", kv, hidden},
-      {"mlp.gate_proj", ffn, hidden},
-      {"mlp.up_proj", ffn, hidden},
-      {"self_attn.o_proj", hidden, q},
-      {"mlp.down_proj", hidden, ffn},
-  };
+  const std::array<Proj, 7> projs = {{
+      {"self_attn.q_proj", q, cfg.hidden, false},
+      {"self_attn.k_proj", kv, cfg.hidden, true},
+      {"self_attn.v_proj", kv, cfg.hidden, true},
+      {"mlp.gate_proj", cfg.ffn, cfg.hidden, false},
+      {"mlp.up_proj", cfg.ffn, cfg.hidden, true},
+      {"self_attn.o_proj", cfg.hidden, q, false},
+      {"mlp.down_proj", cfg.hidden, cfg.ffn, false},
+  }};
 
   LayerW4 l;
-  l.qkv = {.rows = qkv_rows, .cols = hidden};
-  l.gate_up = {.rows = 2 * ffn, .cols = hidden};
-  l.o = {.rows = hidden, .cols = q};
-  l.down = {.rows = hidden, .cols = ffn};
+  l.qkv = {.rows = cfg.qkv_rows(), .cols = cfg.hidden};
+  l.gate_up = {.rows = 2 * cfg.ffn, .cols = cfg.hidden};
+  l.o = {.rows = cfg.hidden, .cols = q};
+  l.down = {.rows = cfg.hidden, .cols = cfg.ffn};
 
   std::uint8_t* codes[7];
   std::uint16_t* params[7];
-  for (int i = 0; i < 7; ++i)
-    codes[i] = reinterpret_cast<std::uint8_t*>(at.reserve(slot, std::size_t(k_projs[i].rows) * k_projs[i].cols / 2));
-  for (int i = 0; i < 7; ++i)
-    params[i] = reinterpret_cast<std::uint16_t*>(
-        at.reserve(slot, std::size_t(k_projs[i].rows) * (k_projs[i].cols / k_w4_group) * sizeof(std::uint16_t)));
+  for (int i = 0; i < 7; ++i) {
+    const std::size_t bytes = std::size_t(projs[i].rows) * projs[i].cols / 2;
+    codes[i] = reinterpret_cast<std::uint8_t*>(projs[i].cont ? at.reserve_cont(slot, bytes) : at.reserve(slot, bytes));
+  }
+  for (int i = 0; i < 7; ++i) {
+    const std::size_t bytes = std::size_t(projs[i].rows) * (projs[i].cols / k_w4_group) * sizeof(std::uint16_t);
+    params[i] = reinterpret_cast<std::uint16_t*>(projs[i].cont ? at.reserve_cont(slot, bytes) : at.reserve(slot, bytes));
+  }
 
   l.qkv.codes = codes[0], l.gate_up.codes = codes[3], l.o.codes = codes[5], l.down.codes = codes[6];
   l.qkv.params = params[0], l.gate_up.params = params[3], l.o.params = params[5], l.down.params = params[6];
 
   if (w4_jobs && at.checkpoint() && codes[0]) {
     for (int i = 0; i < 7; ++i) {
-      const auto& pr = k_projs[i];
+      const auto& pr = projs[i];
       const TensorView& tv = expect_tensor(*at.checkpoint(), p + pr.suffix + ".weight", Dtype::i8, {pr.rows, pr.cols});
       w4_jobs->push_back({reinterpret_cast<const std::int8_t*>(tv.data), codes[i], params[i], pr.rows, pr.cols});
     }
   }
 
-  walk_layer_tail(at, slot, p, l);
+  walk_layer_tail(at, slot, p, cfg, l);
   return l;
 }
 
-LayerW4A8 walk_layer_w4a8(Placer& at, int slot, const std::string& p, int group_size, int rank, bool has_smooth,
-                          std::vector<W4A8PrepJob>* prep_jobs = nullptr) {
+LayerW4A8 walk_layer_w4a8(Placer& at, int slot, const std::string& p, const Config& cfg, int group_size, int rank,
+                          bool has_smooth, std::vector<W4A8PrepJob>* prep_jobs = nullptr) {
   auto walk_proj = [&](const FusedProjSpec& sp) -> linear::Weight {
     const std::string base = p + sp.suffix;
     const int groups = sp.cols / group_size;
@@ -385,25 +437,25 @@ LayerW4A8 walk_layer_w4a8(Placer& at, int slot, const std::string& p, int group_
     return w;
   };
 
+  const auto projs = fused_projs(cfg);
   LayerW4A8 l{};
-  l.qkv = walk_proj(k_fused_projs[0]);
-  l.o = walk_proj(k_fused_projs[1]);
-  l.gate_up = walk_proj(k_fused_projs[2]);
-  l.down = walk_proj(k_fused_projs[3]);
-  l.ln1 = bf16s(at, slot, p + "input_layernorm.weight", hidden);
-  l.ln2 = bf16s(at, slot, p + "post_attention_layernorm.weight", hidden);
-  l.q_norm = bf16s(at, slot, p + "self_attn.q_norm.weight", head_dim);
-  l.k_norm = bf16s(at, slot, p + "self_attn.k_norm.weight", head_dim);
+  l.qkv = walk_proj(projs[0]);
+  l.o = walk_proj(projs[1]);
+  l.gate_up = walk_proj(projs[2]);
+  l.down = walk_proj(projs[3]);
+  walk_lm_norms(at, slot, p, cfg, l);
   return l;
 }
 
-LayerNvfp4 walk_layer_nvfp4(Placer& at, int slot, const std::string& p, int hadamard, bool scales_packed,
-                            bool has_pre_scale = false, std::vector<Nvfp4ScaleJob>* scale_jobs = nullptr) {
+LayerNvfp4 walk_layer_nvfp4(Placer& at, int slot, const std::string& p, const Config& cfg, int hadamard,
+                            bool scales_packed, bool has_pre_scale = false,
+                            std::vector<Nvfp4ScaleJob>* scale_jobs = nullptr) {
   LayerNvfp4 l;
   l.scales_packed = scales_packed;
+  const auto projs = fused_projs(cfg);
   linear::Weight* dsts[4] = {&l.qkv, &l.o, &l.gate_up, &l.down};
   for (int i = 0; i < 4; ++i) {
-    const FusedProjSpec& pr = k_fused_projs[i];
+    const FusedProjSpec& pr = projs[i];
     const std::string base = p + pr.suffix;
     const std::size_t code_bytes = std::size_t(pr.rows) * (pr.cols / 2);
     const std::size_t scale_bytes = std::size_t(pr.rows) * (pr.cols / linear::nvfp4::k_block_elems);
@@ -425,15 +477,12 @@ LayerNvfp4 walk_layer_nvfp4(Placer& at, int slot, const std::string& p, int hada
     }
     w.scale = reinterpret_cast<float*>(at(slot, base + ".weight_scale_2", sizeof(float), Dtype::f32, {1}));
   }
-  l.ln1 = bf16s(at, slot, p + "input_layernorm.weight", hidden);
-  l.ln2 = bf16s(at, slot, p + "post_attention_layernorm.weight", hidden);
-  l.q_norm = bf16s(at, slot, p + "self_attn.q_norm.weight", head_dim);
-  l.k_norm = bf16s(at, slot, p + "self_attn.k_norm.weight", head_dim);
+  walk_lm_norms(at, slot, p, cfg, l);
   if (has_pre_scale) {
-    l.o.smooth_scale = reinterpret_cast<const __nv_bfloat16*>(
-        at.reserve(slot, std::size_t(q_heads * head_dim) * sizeof(__nv_bfloat16)));
+    l.o.smooth_scale =
+        reinterpret_cast<const __nv_bfloat16*>(at.reserve(slot, std::size_t(cfg.q_dim()) * sizeof(__nv_bfloat16)));
     l.down.smooth_scale =
-        reinterpret_cast<const __nv_bfloat16*>(at.reserve(slot, std::size_t(ffn) * sizeof(__nv_bfloat16)));
+        reinterpret_cast<const __nv_bfloat16*>(at.reserve(slot, std::size_t(cfg.ffn) * sizeof(__nv_bfloat16)));
   }
   return l;
 }
@@ -463,19 +512,19 @@ struct W4A8ShapeInfo {
   bool has_smooth = false;
 };
 
-W4A8ShapeInfo inspect_w4a8_shapes(const Safetensors& ckpt) {
-  const std::string base = "model.layers.0.self_attn.qkv_proj";
+W4A8ShapeInfo inspect_w4a8_shapes(const Safetensors& ckpt, const Config& cfg) {
+  const std::string base = std::string(cfg.lm_root()) + "layers.0.self_attn.qkv_proj";
   const TensorView& ws = ckpt.at(base + ".w_scale");
-  if (ws.dtype != Dtype::f16 || ws.shape.size() != 2 || ws.shape[0] != qkv_rows || ws.shape[1] <= 0 ||
-      (hidden % ws.shape[1]) != 0)
+  if (ws.dtype != Dtype::f16 || ws.shape.size() != 2 || ws.shape[0] != cfg.qkv_rows() || ws.shape[1] <= 0 ||
+      (cfg.hidden % ws.shape[1]) != 0)
     throw std::runtime_error("text_w4a8: invalid w_scale shape on " + base);
-  const int grp = static_cast<int>(hidden / ws.shape[1]);
+  const int grp = static_cast<int>(cfg.hidden / ws.shape[1]);
   if (grp != 64 && grp != 128 && grp != 256)
     throw std::runtime_error("text_w4a8: unsupported group_size " + std::to_string(grp));
   int rank = 0;
   if (ckpt.has(base + ".lora_up")) {
     const TensorView& lu = ckpt.at(base + ".lora_up");
-    if (lu.dtype != Dtype::bf16 || lu.shape.size() != 2 || lu.shape[0] != qkv_rows || lu.shape[1] <= 0 ||
+    if (lu.dtype != Dtype::bf16 || lu.shape.size() != 2 || lu.shape[0] != cfg.qkv_rows() || lu.shape[1] <= 0 ||
         lu.shape[1] > linear::int4::max_rank || (lu.shape[1] % 8) != 0)
       throw std::runtime_error("text_w4a8: invalid lora_up shape on " + base);
     rank = static_cast<int>(lu.shape[1]);
@@ -484,63 +533,55 @@ W4A8ShapeInfo inspect_w4a8_shapes(const Safetensors& ckpt) {
   return {grp, rank, has_smooth};
 }
 
-Merger walk_merger(Placer& at, int slot, const std::string& p, int norm_width) {
-  return {bf16_linear(at, slot, p + "linear_fc1", merged_cols, merged_cols),
-          bf16_linear(at, slot, p + "linear_fc2", hidden, merged_cols),
-          bf16s(at, slot, p + "norm.weight", norm_width),
-          bf16s(at, slot, p + "norm.bias", norm_width)};
+Merger walk_merger(Placer& at, int slot, const std::string& p, const Config& cfg, int norm_width) {
+  const int mcols = cfg.merged_cols();
+  return {bf16_linear(at, slot, p + "linear_fc1", mcols, mcols),
+          bf16_linear(at, slot, p + "linear_fc2", cfg.hidden, mcols),
+          bf16s(at, slot, p + "norm.weight", std::size_t(norm_width)),
+          bf16s(at, slot, p + "norm.bias", std::size_t(norm_width))};
 }
 
-int vision_piece_for_block(int block, int v_pieces) {
-  if (v_pieces == k_vision_pieces_w4) {
-    if (block <= 7) return 0;
-    if (block <= 12) return 1;
-    if (block <= 17) return 2;
-    if (block <= 24) return 3;
-    return 4;
-  }
-  return block <= k_deepstack_blocks[0] ? 0 : block <= k_deepstack_blocks[1] ? 1 : 2;
-}
-
-int vision_piece_for_deepstack(int tap, int v_pieces) {
-  if (v_pieces == k_vision_pieces_w4) {
-    if (tap == 0) return 1;
-    if (tap == 1) return 2;
-    return 4;
-  }
-  return tap;
-}
-
-Vision walk_vision(Placer& at, int v_pieces) {
+Vision walk_vision(Placer& at, const Config& cfg, int v_pieces) {
   Vision v;
-  v.patch = {.rows = vision_hidden, .cols = patch_cols};
-  v.patch.codes = at(0, "visual.patch_embed.proj.weight",
-                     std::size_t(vision_hidden) * patch_cols * sizeof(__nv_bfloat16), Dtype::bf16,
-                     {vision_hidden, 3, k_temporal_patch, patch, patch});
-  v.patch.bias = bf16s(at, 0, "visual.patch_embed.proj.bias", vision_hidden);
+  if (v_pieces <= 0 || !cfg.has_vision()) return v;
+  const std::string vis(cfg.visual_root());
+  const std::vector<VisionStage> sched = vision_schedule(cfg, v_pieces);
+  const int vh = cfg.vision_hidden;
+  const int pcols = cfg.patch_cols();
+  const int mcols = cfg.merged_cols();
+
+  v.patch = {.rows = vh, .cols = pcols};
+  v.patch.codes = at(0, vis + "patch_embed.proj.weight", std::size_t(vh) * pcols * sizeof(__nv_bfloat16), Dtype::bf16,
+                     {vh, 3, cfg.temporal_patch, cfg.patch_size, cfg.patch_size});
+  v.patch.bias = bf16s(at, 0, vis + "patch_embed.proj.bias", std::size_t(vh));
   v.pos = reinterpret_cast<const __nv_bfloat16*>(
-      at(0, "visual.pos_embed.weight", std::size_t(k_pos_grid) * k_pos_grid * vision_hidden * sizeof(__nv_bfloat16),
-         Dtype::bf16, {std::int64_t(k_pos_grid) * k_pos_grid, vision_hidden}));
-  int tap = 0;
-  for (int b = 0; b < vision_blocks; ++b) {
-    const int slot = vision_piece_for_block(b, v_pieces);
-    const std::string p = "visual.blocks." + std::to_string(b) + ".";
-    VisionBlock& block = v.blocks[b];
-    block.qkv = bf16_linear(at, slot, p + "attn.qkv", 3 * vision_hidden, vision_hidden);
-    block.proj = bf16_linear(at, slot, p + "attn.proj", vision_hidden, vision_hidden);
-    block.fc1 = bf16_linear(at, slot, p + "mlp.linear_fc1", vision_ffn, vision_hidden);
-    block.fc2 = bf16_linear(at, slot, p + "mlp.linear_fc2", vision_hidden, vision_ffn);
-    block.norm1_w = bf16s(at, slot, p + "norm1.weight", vision_hidden);
-    block.norm1_b = bf16s(at, slot, p + "norm1.bias", vision_hidden);
-    block.norm2_w = bf16s(at, slot, p + "norm2.weight", vision_hidden);
-    block.norm2_b = bf16s(at, slot, p + "norm2.bias", vision_hidden);
-    if (tap < 3 && b == k_deepstack_blocks[tap]) {
-      const int ds_slot = vision_piece_for_deepstack(tap, v_pieces);
-      v.deepstack[tap] = walk_merger(at, ds_slot, "visual.deepstack_merger_list." + std::to_string(tap) + ".", merged_cols);
-      ++tap;
+      at(0, vis + "pos_embed.weight", std::size_t(cfg.pos_grid) * cfg.pos_grid * vh * sizeof(__nv_bfloat16),
+         Dtype::bf16, {std::int64_t(cfg.pos_grid) * cfg.pos_grid, vh}));
+
+  v.blocks.resize(std::size_t(cfg.vision_blocks));
+  auto place_block = [&](int slot, int b) {
+    const std::string p = vis + "blocks." + std::to_string(b) + ".";
+    VisionBlock& block = v.blocks[std::size_t(b)];
+    block.qkv = bf16_linear(at, slot, p + "attn.qkv", 3 * vh, vh);
+    block.proj = bf16_linear(at, slot, p + "attn.proj", vh, vh);
+    block.fc1 = bf16_linear(at, slot, p + "mlp.linear_fc1", cfg.vision_ffn, vh);
+    block.fc2 = bf16_linear(at, slot, p + "mlp.linear_fc2", vh, cfg.vision_ffn);
+    block.norm1_w = bf16s(at, slot, p + "norm1.weight", std::size_t(vh));
+    block.norm1_b = bf16s(at, slot, p + "norm1.bias", std::size_t(vh));
+    block.norm2_w = bf16s(at, slot, p + "norm2.weight", std::size_t(vh));
+    block.norm2_b = bf16s(at, slot, p + "norm2.bias", std::size_t(vh));
+  };
+
+  for (int piece = 0; piece < int(sched.size()); ++piece) {
+    const VisionStage& st = sched[std::size_t(piece)];
+    for (int b = st.pre_begin; b < st.pre_end; ++b) place_block(piece, b);
+    if (st.ds_tap >= 0 && st.ds_tap < cfg.deepstack_count) {
+      v.deepstack[std::size_t(st.ds_tap)] =
+          walk_merger(at, piece, vis + "deepstack_merger_list." + std::to_string(st.ds_tap) + ".", cfg, mcols);
     }
+    for (int b = st.post_begin; b < st.post_end; ++b) place_block(piece, b);
+    if (st.emit_final) v.merger = walk_merger(at, piece, vis + "merger.", cfg, vh);
   }
-  v.merger = walk_merger(at, v_pieces - 1, "visual.merger.", vision_hidden);
   return v;
 }
 
@@ -680,6 +721,24 @@ void try_save_w4_cache(const fs::path& path, const std::byte* src, std::size_t t
   if (!ok) fs::remove(tmp, ec);
 }
 
+void load_final_norm(const Safetensors& ckpt, const Config& cfg, Host& host) {
+  if (!cfg.has_final_norm) return;
+  const std::string key = std::string(cfg.lm_root()) + "norm.weight";
+  if (!ckpt.has(key)) return;
+  host.final_norm.resize(std::size_t(cfg.hidden));
+  read_into(ckpt, key, host.final_norm.data(), std::size_t(cfg.hidden));
+}
+
+bool is_32b_vision_layout(const Config& cfg) noexcept {
+  return cfg.vision_blocks == 27 && cfg.deepstack_count == 3 && cfg.deepstack_blocks[0] == 8 &&
+         cfg.deepstack_blocks[1] == 16 && cfg.deepstack_blocks[2] == 24;
+}
+
+int pick_vision_pieces(const Config& cfg, bool load_vision, bool prefer_w4) noexcept {
+  if (!load_vision || !cfg.has_vision()) return 0;
+  return (prefer_w4 && is_32b_vision_layout(cfg)) ? k_vision_pieces_w4 : vision_pieces;
+}
+
 struct AllocatedHost {
   Host host;
   std::vector<std::byte*> bases;
@@ -687,19 +746,19 @@ struct AllocatedHost {
 };
 
 template <class WalkLayer>
-AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&& walk_layer_fn,
+AllocatedHost allocate_host(const Config& cfg, WeightPrecision precision, int v_pieces, WalkLayer&& walk_layer_fn,
                             bool allow_pageable = true, bool allow_pin = true) {
-  const int total_pieces = v_pieces + layers;
-  Placer sizing(std::vector<std::byte*>(total_pieces, nullptr));
-  walk_vision(sizing, v_pieces);
-  for (int layer = 0; layer < layers; ++layer) walk_layer_fn(sizing, v_pieces + layer);
+  const int total_pieces = v_pieces + cfg.layers;
+  Placer sizing(std::vector<std::byte*>(std::size_t(total_pieces), nullptr));
+  if (v_pieces > 0) walk_vision(sizing, cfg, v_pieces);
+  for (int layer = 0; layer < cfg.layers; ++layer) walk_layer_fn(sizing, v_pieces + layer);
 
   AllocatedHost out;
   out.host.precision = precision;
   out.host.vision_piece_count = v_pieces;
-  std::vector<std::size_t> starts(total_pieces);
+  std::vector<std::size_t> starts(static_cast<std::size_t>(total_pieces));
   for (int p = 0; p < total_pieces; ++p) {
-    starts[p] = out.total;
+    starts[std::size_t(p)] = out.total;
     out.total += round_up(sizing.end(p), k_align);
     out.host.pieces.slot_bytes = std::max(out.host.pieces.slot_bytes, sizing.end(p));
   }
@@ -727,8 +786,9 @@ AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&&
       if (out.host.region && !out.host.region->is_pinned()) out.host.region.reset();
     } catch (const std::exception& ex) {
       perf::state().note("text_weights_unpinned", "pinned_alloc_failed_mmap");
-      log("[tela:perf]", std::format("event=text_weights_pin_fallback reason=pinned_alloc_failed impact=mmap_stream err={}",
-                                       ex.what()));
+      log("[tela:perf]",
+          std::format("event=text_weights_pin_fallback reason=pinned_alloc_failed impact=mmap_stream err={}",
+                      ex.what()));
     }
   } else {
     perf::state().note("text_weights_unpinned", "host_ram_budget_mmap");
@@ -737,11 +797,11 @@ AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&&
 
   std::byte* const base = out.host.data();
   if (!base) return out;
-  out.bases.resize(total_pieces);
-  out.host.pieces.copies.resize(total_pieces);
+  out.bases.resize(std::size_t(total_pieces));
+  out.host.pieces.copies.resize(std::size_t(total_pieces));
   for (int p = 0; p < total_pieces; ++p) {
-    out.bases[p] = base + starts[p];
-    out.host.pieces.copies[p] = {{out.bases[p], 0, sizing.end(p)}};
+    out.bases[std::size_t(p)] = base + starts[std::size_t(p)];
+    out.host.pieces.copies[std::size_t(p)] = {{out.bases[std::size_t(p)], 0, sizing.end(p)}};
   }
   return out;
 }
@@ -753,9 +813,9 @@ std::vector<HostCopy> to_host_copies(const Safetensors& ckpt, const std::vector<
   return out;
 }
 
-void write_embed_i8(const Safetensors& src, const detail::EmbedMeta& embed_meta, SafetensorsStreamWriter& writer,
-                    bool release_pages) {
-  const TensorView& ev = src.at("model.embed_tokens.weight");
+void write_embed_i8(const Safetensors& src, const Config& cfg, const detail::EmbedMeta& embed_meta,
+                    SafetensorsStreamWriter& writer, bool release_pages) {
+  const TensorView& ev = src.at(std::string(cfg.lm_root()) + "embed_tokens.weight");
   if (embed_meta.dtype == Dtype::i8) {
     writer.write_host(ev.data, ev.bytes);
     writer.write_host(embed_meta.scales.data(), embed_meta.scales.size() * sizeof(float));
@@ -763,14 +823,14 @@ void write_embed_i8(const Safetensors& src, const detail::EmbedMeta& embed_meta,
     constexpr std::size_t k_embed_chunk = 4096;
     const auto* src_bf16 = reinterpret_cast<const __nv_bfloat16*>(ev.data);
     std::vector<float> scales(embed_meta.vocab_rows);
-    std::vector<std::int8_t> chunk(std::min(k_embed_chunk, embed_meta.vocab_rows) * hidden);
+    std::vector<std::int8_t> chunk(std::min(k_embed_chunk, embed_meta.vocab_rows) * std::size_t(cfg.hidden));
     for (std::size_t row0 = 0; row0 < embed_meta.vocab_rows; row0 += k_embed_chunk) {
       const std::size_t count = std::min(k_embed_chunk, embed_meta.vocab_rows - row0);
       run_parallel(k_pack_threads, count, [&](std::size_t i) {
-        scales[row0 + i] = detail::quant_embed_int8(src_bf16 + (row0 + i) * hidden,
-                                                    chunk.data() + i * hidden, hidden);
+        scales[row0 + i] = detail::quant_embed_int8(src_bf16 + (row0 + i) * std::size_t(cfg.hidden),
+                                                    chunk.data() + i * std::size_t(cfg.hidden), cfg.hidden);
       });
-      writer.write_host(chunk.data(), count * hidden);
+      writer.write_host(chunk.data(), count * std::size_t(cfg.hidden));
     }
     writer.write_host(scales.data(), scales.size() * sizeof(float));
   }
@@ -808,13 +868,118 @@ void dequant_src_proj(const Safetensors& src, const std::string& name, int rows,
   }
 }
 
-Host load_comfy_nvfp4(const Safetensors& checkpoint, WeightPrecision precision, bool allow_pin) {
+void dequant_fused_proj(const Safetensors& src, const Config& cfg, const std::string& p, int pi, std::uint8_t* d_stage,
+                        float* d_scale, float* dst_f32, cudaStream_t stream, bool release_pages) {
+  auto part = [&](const char* suf, int rows, int cols, int row_off) {
+    dequant_src_proj(src, p + suf, rows, cols, d_stage, d_scale, dst_f32 + std::size_t(row_off) * cols, stream,
+                     release_pages);
+  };
+  const int q = cfg.q_dim(), kv = cfg.kv_dim();
+  if (pi == 0) {
+    part("self_attn.q_proj", q, cfg.hidden, 0);
+    part("self_attn.k_proj", kv, cfg.hidden, q);
+    part("self_attn.v_proj", kv, cfg.hidden, q + kv);
+  } else if (pi == 1) {
+    part("self_attn.o_proj", cfg.hidden, q, 0);
+  } else if (pi == 2) {
+    part("mlp.gate_proj", cfg.ffn, cfg.hidden, 0);
+    part("mlp.up_proj", cfg.ffn, cfg.hidden, cfg.ffn);
+  } else {
+    part("mlp.down_proj", cfg.hidden, cfg.ffn, 0);
+  }
+}
+
+std::vector<std::string> collect_visual_names(const Safetensors& src, const std::string& vis) {
+  std::vector<std::string> out;
+  for (const std::string& name : src.names())
+    if (name.starts_with(vis)) out.push_back(name);
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+void push_view_spec(std::vector<TensorSpec>& specs, const Safetensors& src, const std::string& name) {
+  const TensorView& v = src.at(name);
+  specs.push_back({name, dtype_name(v.dtype), v.shape, v.bytes});
+}
+
+void write_host_view(SafetensorsStreamWriter& writer, const Safetensors& src, const std::string& name,
+                     bool release_pages = false) {
+  const TensorView& v = src.at(name);
+  writer.write_host(v.data, v.bytes);
+  if (release_pages) {
+    src.advise_dontneed(v.data, v.bytes);
+    os::trim_working_set(std::size_t(256) << 20);
+  }
+}
+
+void append_embed_specs(std::vector<TensorSpec>& specs, const std::string& lm, std::size_t vocab_rows, int hidden) {
+  const auto vr = static_cast<std::int64_t>(vocab_rows);
+  specs.push_back({lm + "embed_tokens.weight", "I8", {vr, hidden}, std::uint64_t(vocab_rows) * std::uint64_t(hidden)});
+  specs.push_back({lm + "embed_tokens.weight_scale", "F32", {vr, 1}, std::uint64_t(vocab_rows) * sizeof(float)});
+}
+
+Safetensors open_export_source(const fs::path& checkpoint) {
+  Safetensors src(checkpoint);
+  if (!is_qwen3vl_checkpoint(src)) throw std::runtime_error(checkpoint.string() + ": not a Qwen3-VL checkpoint");
+  if (is_w4a8_checkpoint(src) || is_nvfp4_checkpoint(src))
+    throw std::runtime_error(checkpoint.string() + ": checkpoint is already quantized");
+  return src;
+}
+
+template <class CarveFn>
+void carve_arena(Arena& scratch, CarveFn&& carve) {
+  Bump meas = Bump::measure();
+  carve(meas);
+  scratch.resize(meas.bytes());
+  Bump bump = Bump::over(scratch.at(0), scratch.capacity());
+  carve(bump);
+}
+
+void log_export_progress(const char* tag, int layer, int total_layers, std::chrono::steady_clock::time_point t0) {
+  if ((layer + 1) % 10 == 0 || layer + 1 == total_layers) {
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    log(tag, std::format("exporting [{}/{}] ({:.1f} s)", layer + 1, total_layers, sec));
+  }
+}
+
+template <class WalkSize, class WalkLoad, class PostPack>
+AllocatedHost load_host_layers(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision,
+                               int v_pieces, const char* tag, bool allow_pin, WalkSize&& walk_size,
+                               WalkLoad&& walk_load, PostPack&& post_pack, bool force_release_pages = false) {
+  const std::string lm(cfg.lm_root());
+  AllocatedHost alloc = allocate_host(cfg, precision, v_pieces, walk_size, false, allow_pin);
+  load_final_norm(checkpoint, cfg, alloc.host);
+  if (!alloc.host.is_pinned()) {
+    Placer view(std::vector<std::byte*>(std::size_t(v_pieces + cfg.layers), nullptr), &checkpoint);
+    if (v_pieces > 0) walk_vision(view, cfg, v_pieces);
+    for (int layer = 0; layer < cfg.layers; ++layer)
+      walk_load(view, v_pieces + layer, lm + "layers." + std::to_string(layer) + ".", false);
+    alloc.host.pieces.copies = view.take_copies();
+    return alloc;
+  }
+  Placer loading(alloc.bases, &checkpoint);
+  if (v_pieces > 0) walk_vision(loading, cfg, v_pieces);
+  for (int layer = 0; layer < cfg.layers; ++layer)
+    walk_load(loading, v_pieces + layer, lm + "layers." + std::to_string(layer) + ".", true);
+  const std::vector<HostCopy> copies = to_host_copies(checkpoint, loading.jobs());
+  const bool used_mmap = std::any_of(copies.begin(), copies.end(),
+                                     [](const HostCopy& c) { return detail::source_uses_mmap(c.src); });
+  PinnedUploader loader(tag);
+  loader.read_host_batch(copies);
+  post_pack();
+  if (used_mmap || force_release_pages) release_checkpoint_pages(checkpoint);
+  return alloc;
+}
+
+Host load_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision, bool load_vision,
+                      bool allow_pin) {
   const auto t0 = std::chrono::steady_clock::now();
+  const std::string lm(cfg.lm_root());
   bool has_pre_scale = false;
-  for (int layer = 0; layer < layers; ++layer) {
-    const std::string p = "model.layers." + std::to_string(layer) + ".";
-    for (const char* unexpected : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
-                                   "mlp.gate_proj", "mlp.up_proj"}) {
+  for (int layer = 0; layer < cfg.layers; ++layer) {
+    const std::string p = lm + "layers." + std::to_string(layer) + ".";
+    for (const char* unexpected :
+         {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "mlp.gate_proj", "mlp.up_proj"}) {
       if (checkpoint.has(p + unexpected + ".pre_quant_scale")) {
         throw std::runtime_error(checkpoint.path().string() + ": unsupported pre_quant_scale on " + p + unexpected);
       }
@@ -823,24 +988,26 @@ Host load_comfy_nvfp4(const Safetensors& checkpoint, WeightPrecision precision, 
                     checkpoint.has(p + "mlp.down_proj.pre_quant_scale");
   }
 
+  const int v_pieces = pick_vision_pieces(cfg, load_vision, true);
   AllocatedHost alloc = allocate_host(
-      precision, k_vision_pieces_w4,
-      [has_pre_scale](Placer& p, int slot) { walk_layer_nvfp4(p, slot, "", 0, true, has_pre_scale); }, true, allow_pin);
+      cfg, precision, v_pieces,
+      [&](Placer& p, int slot) { walk_layer_nvfp4(p, slot, "", cfg, 0, true, has_pre_scale); }, true, allow_pin);
+  load_final_norm(checkpoint, cfg, alloc.host);
   alloc.host.nvfp4_hadamard = 0;
   alloc.host.nvfp4_scales_packed = true;
   alloc.host.nvfp4_has_pre_scale = has_pre_scale;
 
   Placer vision_loading(alloc.bases, &checkpoint);
-  walk_vision(vision_loading, k_vision_pieces_w4);
+  if (v_pieces > 0) walk_vision(vision_loading, cfg, v_pieces);
   std::vector<HostCopy> copies = to_host_copies(checkpoint, vision_loading.jobs());
 
   std::vector<ComfyCodeSlice> code_slices;
   std::vector<ComfyScaleJob> scale_jobs;
   std::vector<PreScaleJob> pre_scale_jobs;
-  scale_jobs.reserve(std::size_t(layers) * 7);
-  if (has_pre_scale) pre_scale_jobs.reserve(std::size_t(layers) * 2);
+  scale_jobs.reserve(std::size_t(cfg.layers) * 7);
+  if (has_pre_scale) pre_scale_jobs.reserve(std::size_t(cfg.layers) * 2);
 
-  constexpr int q = q_heads * head_dim, kv = kv_heads * head_dim;
+  const int q = cfg.q_dim(), kv = cfg.kv_dim();
   constexpr std::size_t k_code_chunk_bytes = std::size_t(4) << 20;
 
   auto queue_norm = [&](const __nv_bfloat16* dst_ptr, const std::string& name, int count) {
@@ -882,17 +1049,19 @@ Host load_comfy_nvfp4(const Safetensors& checkpoint, WeightPrecision precision, 
     }
   };
 
-  for (int layer = 0; layer < layers; ++layer) {
-    const std::string p = "model.layers." + std::to_string(layer) + ".";
-    LayerNvfp4 l = layer_nvfp4_at(alloc.bases[k_vision_pieces_w4 + layer], 0, true, has_pre_scale);
-    queue_norm(l.ln1, p + "input_layernorm.weight", hidden);
-    queue_norm(l.ln2, p + "post_attention_layernorm.weight", hidden);
-    queue_norm(l.q_norm, p + "self_attn.q_norm.weight", head_dim);
-    queue_norm(l.k_norm, p + "self_attn.k_norm.weight", head_dim);
+  for (int layer = 0; layer < cfg.layers; ++layer) {
+    const std::string p = lm + "layers." + std::to_string(layer) + ".";
+    LayerNvfp4 l = layer_nvfp4_at(alloc.bases[std::size_t(v_pieces + layer)], 0, true, has_pre_scale, cfg);
+    queue_norm(l.ln1, p + "input_layernorm.weight", cfg.hidden);
+    queue_norm(l.ln2, p + "post_attention_layernorm.weight", cfg.hidden);
+    if (cfg.has_qk_norm) {
+      queue_norm(l.q_norm, p + "self_attn.q_norm.weight", cfg.head_dim);
+      queue_norm(l.k_norm, p + "self_attn.k_norm.weight", cfg.head_dim);
+    }
     queue_group(p, l.qkv, {{"self_attn.q_proj", 0, q}, {"self_attn.k_proj", q, kv}, {"self_attn.v_proj", q + kv, kv}});
-    queue_group(p, l.o, {{"self_attn.o_proj", 0, hidden}});
-    queue_group(p, l.gate_up, {{"mlp.gate_proj", 0, ffn}, {"mlp.up_proj", ffn, ffn}});
-    queue_group(p, l.down, {{"mlp.down_proj", 0, hidden}});
+    queue_group(p, l.o, {{"self_attn.o_proj", 0, cfg.hidden}});
+    queue_group(p, l.gate_up, {{"mlp.gate_proj", 0, cfg.ffn}, {"mlp.up_proj", cfg.ffn, cfg.ffn}});
+    queue_group(p, l.down, {{"mlp.down_proj", 0, cfg.hidden}});
     if (has_pre_scale) {
       auto queue_pre = [&](const std::string& name, const __nv_bfloat16* dst_ptr, int cols) {
         const __nv_bfloat16* src_ptr = nullptr;
@@ -903,7 +1072,7 @@ Host load_comfy_nvfp4(const Safetensors& checkpoint, WeightPrecision precision, 
         pre_scale_jobs.push_back({src_ptr, const_cast<__nv_bfloat16*>(dst_ptr), cols});
       };
       queue_pre(p + "self_attn.o_proj.pre_quant_scale", l.o.smooth_scale, q);
-      queue_pre(p + "mlp.down_proj.pre_quant_scale", l.down.smooth_scale, ffn);
+      queue_pre(p + "mlp.down_proj.pre_quant_scale", l.down.smooth_scale, cfg.ffn);
     }
   }
 
@@ -926,7 +1095,7 @@ Host load_comfy_nvfp4(const Safetensors& checkpoint, WeightPrecision precision, 
       std::fill(j.dst, j.dst + j.cols, one);
     }
   });
-  detail::release_mapped_pages(checkpoint.mapped());
+  release_checkpoint_pages(checkpoint);
 
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   log("text_nvfp4", std::format("layout=comfy_awq host={} gb={:.2f} slot_mb={:.1f} pre_scale={} load_s={:.2f}",
@@ -935,24 +1104,292 @@ Host load_comfy_nvfp4(const Safetensors& checkpoint, WeightPrecision precision, 
   return std::move(alloc.host);
 }
 
+template <class T>
+void json_num(const nlohmann::json& j, const char* key, T& dst) {
+  if (!j.contains(key)) return;
+  if constexpr (std::is_integral_v<T>) {
+    if (j[key].is_number_integer()) dst = j[key].get<T>();
+  } else {
+    if (j[key].is_number()) dst = j[key].get<T>();
+  }
+}
+
+void apply_rope_json(const nlohmann::json& rs, Config& cfg) {
+  if (!rs.is_object()) return;
+  json_num(rs, "rope_theta", cfg.rope_theta);
+  if (rs.contains("mrope_section") && rs["mrope_section"].is_array() && rs["mrope_section"].size() == 3)
+    cfg.mrope_section = {rs["mrope_section"][0].get<int>(), rs["mrope_section"][1].get<int>(),
+                         rs["mrope_section"][2].get<int>()};
+  if (rs.contains("mrope_interleaved") && rs["mrope_interleaved"].is_boolean()) {
+    cfg.mrope_interleaved = rs["mrope_interleaved"].get<bool>();
+  } else if ((rs.contains("type") && rs["type"].is_string() && rs["type"].get<std::string>() == "mrope") ||
+             (rs.contains("rope_type") && rs["rope_type"].is_string() && rs["rope_type"].get<std::string>() == "mrope")) {
+    cfg.mrope_interleaved = false;
+  }
+}
+
+void apply_config_json(const Safetensors& st, Config& cfg, int q_rows, int kv_rows) {
+  std::error_code ec;
+  const fs::path base_dir = fs::is_directory(st.path(), ec) ? st.path() : st.path().parent_path();
+  const fs::path cfg_json = base_dir / "config.json";
+  std::ifstream in(cfg_json, std::ios::binary);
+  if (!in) return;
+  const nlohmann::json j = nlohmann::json::parse(in);
+  if (!j.is_object()) return;
+
+  const nlohmann::json& tc = (j.contains("text_config") && j["text_config"].is_object()) ? j["text_config"] : j;
+  json_num(tc, "rms_norm_eps", cfg.rms_eps);
+  json_num(tc, "rope_theta", cfg.rope_theta);
+  if (tc.contains("rope_scaling")) apply_rope_json(tc["rope_scaling"], cfg);
+  if (tc.contains("rope_parameters")) apply_rope_json(tc["rope_parameters"], cfg);
+
+  if (tc.contains("num_attention_heads") && tc["num_attention_heads"].is_number_integer() &&
+      tc.contains("hidden_size") && tc["hidden_size"].is_number_integer()) {
+    const int j_q_heads = tc["num_attention_heads"].get<int>(), j_hidden = tc["hidden_size"].get<int>();
+    int j_head_dim = j_q_heads > 0 ? j_hidden / j_q_heads : 0;
+    json_num(tc, "head_dim", j_head_dim);
+    if (!cfg.has_qk_norm && j_head_dim > 0) {
+      cfg.head_dim = j_head_dim;
+      cfg.q_heads = q_rows / cfg.head_dim;
+      cfg.kv_heads = kv_rows / cfg.head_dim;
+    }
+    if (j_hidden != cfg.hidden || j_head_dim != cfg.head_dim || j_q_heads != cfg.q_heads)
+      throw std::runtime_error(cfg_json.string() + ": text_config dimensions mismatch safetensors weights");
+    int j_kv = cfg.kv_heads;
+    json_num(tc, "num_key_value_heads", j_kv);
+    if (j_kv != cfg.kv_heads)
+      throw std::runtime_error(cfg_json.string() + ": num_key_value_heads mismatch safetensors weights");
+  }
+
+  if (cfg.has_vision() && j.contains("vision_config") && j["vision_config"].is_object()) {
+    const nlohmann::json& vc = j["vision_config"];
+    if (vc.contains("num_heads") && vc["num_heads"].is_number_integer()) {
+      cfg.vision_heads = vc["num_heads"].get<int>();
+      cfg.vision_head_dim = cfg.vision_heads > 0 ? cfg.vision_hidden / cfg.vision_heads : 0;
+    }
+    json_num(vc, "patch_size", cfg.patch_size);
+    json_num(vc, "spatial_merge_size", cfg.spatial_merge);
+    if (vc.contains("deepstack_visual_indexes") && vc["deepstack_visual_indexes"].is_array()) {
+      const auto& arr = vc["deepstack_visual_indexes"];
+      if (arr.size() > 4) throw std::runtime_error(cfg_json.string() + ": deepstack_visual_indexes exceeds 4");
+      cfg.deepstack_blocks = {};
+      cfg.deepstack_count = int(arr.size());
+      for (std::size_t i = 0; i < arr.size(); ++i) cfg.deepstack_blocks[i] = arr[i].get<int>();
+    }
+  }
+}
+
+void apply_metadata_overrides(const Safetensors& st, Config& cfg) {
+  const auto& meta = st.metadata();
+  if (const auto it = meta.find("rope_theta"); it != meta.end() && !it->second.empty())
+    cfg.rope_theta = std::stof(it->second);
+  if (const auto it = meta.find("tela_config"); it != meta.end() && !it->second.empty()) {
+    const nlohmann::json j = nlohmann::json::parse(it->second);
+    if (j.is_object()) {
+      json_num(j, "rms_eps", cfg.rms_eps);
+      json_num(j, "rope_theta", cfg.rope_theta);
+      apply_rope_json(j, cfg);
+    }
+  }
+}
+
+}
+
+Config Config::load(const Safetensors& st) {
+  const auto prefix = detect_key_prefix(st);
+  if (!prefix) {
+    throw std::runtime_error(st.path().string() +
+                             ": not a Qwen-VL checkpoint (missing layer 0 input_layernorm.weight)");
+  }
+
+  Config cfg{};
+  cfg.key_prefix = *prefix;
+  const std::string lm(cfg.lm_root());
+  const std::string p0 = lm + "layers.0.";
+
+  while (st.has(lm + "layers." + std::to_string(cfg.layers) + ".input_layernorm.weight")) ++cfg.layers;
+  if (cfg.layers <= 0) throw std::runtime_error(st.path().string() + ": no LM layers found");
+
+  const TensorView& emb = st.at(lm + "embed_tokens.weight");
+  if (emb.shape.size() != 2) throw std::runtime_error(st.path().string() + ": embed_tokens.weight must be rank 2");
+  cfg.vocab = int(emb.shape[0]);
+  cfg.hidden = int(emb.shape[1]);
+  cfg.has_final_norm = st.has(lm + "norm.weight");
+  cfg.has_qk_norm = st.has(p0 + "self_attn.q_norm.weight") && st.has(p0 + "self_attn.k_norm.weight");
+  cfg.has_qkv_bias = st.has(p0 + "self_attn.q_proj.bias") || st.has(p0 + "self_attn.qkv_proj.bias");
+
+  if (cfg.has_qk_norm) {
+    const TensorView& qn = st.at(p0 + "self_attn.q_norm.weight");
+    if (qn.shape.size() != 1) throw std::runtime_error(st.path().string() + ": q_norm.weight must be rank 1");
+    cfg.head_dim = int(qn.shape[0]);
+  } else {
+    cfg.head_dim = k_head_dim;
+  }
+
+  int q_rows = 0, kv_rows = 0;
+  if (st.has(p0 + "self_attn.q_proj.weight")) {
+    q_rows = int(st.at(p0 + "self_attn.q_proj.weight").shape[0]);
+    kv_rows = int(st.at(p0 + "self_attn.k_proj.weight").shape[0]);
+  } else if (st.has(p0 + "self_attn.qkv_proj.q_weight") || st.has(p0 + "self_attn.qkv_proj.weight")) {
+    const bool is_w4 = st.has(p0 + "self_attn.qkv_proj.q_weight");
+    const TensorView& qkv = st.at(p0 + (is_w4 ? "self_attn.qkv_proj.q_weight" : "self_attn.qkv_proj.weight"));
+    const TensorView& o = st.at(p0 + (is_w4 ? "self_attn.o_proj.q_weight" : "self_attn.o_proj.weight"));
+    q_rows = int(o.shape[1]) * (o.dtype == Dtype::u8 ? 2 : 1);
+    kv_rows = (int(qkv.shape[0]) - q_rows) / 2;
+  } else {
+    throw std::runtime_error(st.path().string() + ": missing layer 0 self_attn q_proj/qkv_proj");
+  }
+  if (cfg.head_dim > 0) {
+    cfg.q_heads = q_rows / cfg.head_dim;
+    cfg.kv_heads = kv_rows / cfg.head_dim;
+  }
+
+  if (st.has(p0 + "mlp.gate_proj.weight")) {
+    cfg.ffn = int(st.at(p0 + "mlp.gate_proj.weight").shape[0]);
+  } else if (st.has(p0 + "mlp.gate_up_proj.q_weight")) {
+    cfg.ffn = int(st.at(p0 + "mlp.gate_up_proj.q_weight").shape[0]) / 2;
+  } else if (st.has(p0 + "mlp.gate_up_proj.weight")) {
+    cfg.ffn = int(st.at(p0 + "mlp.gate_up_proj.weight").shape[0]) / 2;
+  } else {
+    throw std::runtime_error(st.path().string() + ": missing layer 0 mlp gate_proj/gate_up_proj");
+  }
+
+  if (!cfg.has_qk_norm && cfg.has_qkv_bias) {
+    cfg.rope_theta = 1e6f;
+    cfg.mrope_section = {16, 24, 24};
+    cfg.mrope_interleaved = false;
+    cfg.rms_eps = 1e-6f;
+  } else {
+    cfg.rope_theta = 5e6f;
+    cfg.mrope_section = {24, 20, 20};
+    cfg.mrope_interleaved = true;
+    cfg.rms_eps = 1e-6f;
+  }
+
+  cfg.visual_under_model = st.has("model.visual.patch_embed.proj.weight");
+  const std::string vis(cfg.visual_root());
+  if (st.has(vis + "patch_embed.proj.weight") && st.has(vis + "blocks.0.mlp.linear_fc1.weight")) {
+    const TensorView& pv = st.at(vis + "patch_embed.proj.weight");
+    if (pv.shape.size() == 5) {
+      cfg.vision_hidden = int(pv.shape[0]);
+      cfg.temporal_patch = int(pv.shape[2]);
+      cfg.patch_size = int(pv.shape[3]);
+      while (st.has(vis + "blocks." + std::to_string(cfg.vision_blocks) + ".attn.qkv.weight")) ++cfg.vision_blocks;
+      cfg.vision_ffn = int(st.at(vis + "blocks.0.mlp.linear_fc1.weight").shape[0]);
+      if (st.has(vis + "pos_embed.weight")) {
+        cfg.pos_grid = int(std::lround(std::sqrt(double(st.at(vis + "pos_embed.weight").shape[0]))));
+      }
+      if (st.has(vis + "merger.linear_fc1.weight") && cfg.vision_hidden > 0) {
+        const int mcols = int(st.at(vis + "merger.linear_fc1.weight").shape[0]);
+        if (mcols >= cfg.vision_hidden) {
+          cfg.spatial_merge = int(std::lround(std::sqrt(double(mcols) / double(cfg.vision_hidden))));
+        }
+      }
+      while (cfg.deepstack_count < 4 &&
+             st.has(vis + "deepstack_merger_list." + std::to_string(cfg.deepstack_count) + ".linear_fc1.weight")) {
+        ++cfg.deepstack_count;
+      }
+      if (cfg.deepstack_count == 3) {
+        cfg.deepstack_blocks = (cfg.vision_blocks == 24) ? std::array<int, 4>{5, 11, 17, 0}
+                                                         : std::array<int, 4>{8, 16, 24, 0};
+      }
+      cfg.vision_heads = 16;
+      cfg.vision_head_dim = cfg.vision_hidden / cfg.vision_heads;
+    }
+  }
+
+  apply_config_json(st, cfg, q_rows, kv_rows);
+  apply_metadata_overrides(st, cfg);
+
+  if (cfg.hidden <= 0 || (cfg.hidden % 256) != 0)
+    throw std::runtime_error("text_encoder: hidden must be a positive multiple of 256, got " +
+                             std::to_string(cfg.hidden));
+  if (cfg.head_dim != k_head_dim)
+    throw std::runtime_error("text_encoder: unsupported head_dim " + std::to_string(cfg.head_dim) +
+                             " (expected 128)");
+  if (cfg.q_heads <= 0 || cfg.kv_heads <= 0 || (cfg.q_heads % cfg.kv_heads) != 0 ||
+      q_rows != cfg.q_dim() || kv_rows != cfg.kv_dim()) {
+    throw std::runtime_error("text_encoder: invalid GQA heads " + std::to_string(cfg.q_heads) + "/" +
+                             std::to_string(cfg.kv_heads));
+  }
+  if (cfg.ffn <= 0 || (cfg.ffn % 8) != 0)
+    throw std::runtime_error("text_encoder: ffn must be a positive multiple of 8, got " + std::to_string(cfg.ffn));
+  if (cfg.mrope_section[0] + cfg.mrope_section[1] + cfg.mrope_section[2] != cfg.head_dim / 2)
+    throw std::runtime_error("text_encoder: mrope_section sum must equal head_dim/2 (64)");
+  if (cfg.has_vision()) {
+    if (cfg.vision_hidden <= 0 || (cfg.vision_hidden % 2) != 0 || cfg.vision_heads <= 0 ||
+        (cfg.vision_hidden % cfg.vision_heads) != 0 || cfg.vision_head_dim != cfg.vision_hidden / cfg.vision_heads ||
+        (cfg.vision_head_dim % 4) != 0 || cfg.patch_size <= 0 || cfg.temporal_patch <= 0 || cfg.spatial_merge <= 0 ||
+        cfg.pos_grid <= 0) {
+      throw std::runtime_error("text_encoder: invalid vision tower dimensions");
+    }
+  }
+  return cfg;
+}
+
+std::vector<VisionStage> vision_schedule(const Config& cfg, int v_pieces) {
+  if (v_pieces <= 0 || !cfg.has_vision()) return {};
+  if (v_pieces == k_vision_pieces_w4 && is_32b_vision_layout(cfg)) {
+    return {
+        {0, 8, -1, 0, 0, false},
+        {8, 9, 0, 9, 13, false},
+        {13, 17, 1, 17, 18, false},
+        {18, 25, -1, 0, 0, false},
+        {25, 25, 2, 25, 27, true},
+    };
+  }
+  if (v_pieces == vision_pieces && cfg.deepstack_count == 3) {
+    return {
+        {0, cfg.deepstack_blocks[0] + 1, 0, 0, 0, false},
+        {cfg.deepstack_blocks[0] + 1, cfg.deepstack_blocks[1] + 1, 1, 0, 0, false},
+        {cfg.deepstack_blocks[1] + 1, cfg.deepstack_blocks[2] + 1, 2, cfg.deepstack_blocks[2] + 1, cfg.vision_blocks,
+         true},
+    };
+  }
+  if (v_pieces == vision_pieces && cfg.deepstack_count == 0) {
+    const int b1 = cfg.vision_blocks / 3;
+    const int b2 = (2 * cfg.vision_blocks) / 3;
+    return {
+        {0, b1, -1, 0, 0, false},
+        {b1, b2, -1, 0, 0, false},
+        {b2, cfg.vision_blocks, -1, 0, 0, true},
+    };
+  }
+  throw std::invalid_argument("vision_schedule: unsupported vision piece count " + std::to_string(v_pieces));
 }
 
 namespace detail {
 
 EmbedMeta read_embed_meta(const Safetensors& checkpoint) {
-  const TensorView& tv = checkpoint.at("model.embed_tokens.weight");
-  if ((tv.dtype != Dtype::bf16 && tv.dtype != Dtype::i8) || tv.shape.size() != 2 || tv.shape[1] != hidden) {
-    throw std::runtime_error("text encoder: model.embed_tokens.weight must be BF16 or I8 [*, " +
-                             std::to_string(hidden) + "], got " + std::string(dtype_name(tv.dtype)));
+  const std::string base = checkpoint.has("model.language_model.embed_tokens.weight") ? "model.language_model.embed_tokens"
+                                                                                      : "model.embed_tokens";
+  const TensorView& tv = checkpoint.at(base + ".weight");
+  if ((tv.dtype != Dtype::bf16 && tv.dtype != Dtype::i8) || tv.shape.size() != 2 || tv.shape[1] <= 0 ||
+      (tv.shape[1] % 256) != 0) {
+    throw std::runtime_error("text encoder: " + base + ".weight must be BF16 or I8 [*, hidden%256==0], got " +
+                             std::string(dtype_name(tv.dtype)));
   }
-  const auto off = checkpoint.mapped().offset_of(tv.data, tv.bytes);
-  if (!off) throw std::runtime_error("text encoder: model.embed_tokens.weight not backed by checkpoint file");
+  const ByteSource sl = checkpoint.slice(tv);
+  if (!sl.file) throw std::runtime_error("text encoder: " + base + ".weight not backed by checkpoint file");
   EmbedMeta out;
   out.dtype = tv.dtype;
-  out.offset_bytes = *off;
+  out.shard_path = sl.file->path();
+  out.offset_bytes = sl.offset_bytes;
   out.vocab_rows = static_cast<std::size_t>(tv.shape[0]);
+  out.hidden = int(tv.shape[1]);
   if (tv.dtype == Dtype::i8) {
-    const TensorView& sv = checkpoint.at("model.embed_tokens.weight_scale");
+    const std::string cq_key = base + ".comfy_quant";
+    if (checkpoint.has(cq_key)) {
+      const TensorView& cq = checkpoint.at(cq_key);
+      const auto* p = reinterpret_cast<const char*>(cq.data);
+      const auto cq_json = nlohmann::json::parse(p, p + cq.bytes, nullptr, false);
+      if (cq_json.is_object() && cq_json.value("convrot", false)) {
+        throw std::runtime_error(
+            "text_encoder: embed_tokens uses unsupported ComfyUI convrot-256 int8 rotation; "
+            "use official BF16 or a canonical tela W4A8/NVFP4 checkpoint (see issue #99)");
+      }
+    }
+    const TensorView& sv = checkpoint.at(base + ".weight_scale");
     const bool is_scalar = sv.bytes == sizeof(float) &&
                            (sv.shape.empty() || (sv.shape.size() == 1 && sv.shape[0] == 1) ||
                             (sv.shape.size() == 2 && sv.shape[0] == 1 && sv.shape[1] == 1));
@@ -960,7 +1397,7 @@ EmbedMeta read_embed_meta(const Safetensors& checkpoint) {
                             (sv.shape.size() == 2 && static_cast<std::size_t>(sv.shape[0]) == out.vocab_rows &&
                              sv.shape[1] == 1);
     if (sv.dtype != Dtype::f32 || (!is_scalar && !is_per_row)) {
-      throw std::runtime_error("text encoder: model.embed_tokens.weight_scale must be scalar or per-row F32 [" +
+      throw std::runtime_error("text encoder: " + base + ".weight_scale must be scalar or per-row F32 [" +
                                std::to_string(out.vocab_rows) + "] / [" + std::to_string(out.vocab_rows) + ", 1]");
     }
     if (is_scalar) {
@@ -996,8 +1433,11 @@ void dequant_embed_int8(const std::int8_t* src, float scale, __nv_bfloat16* dst,
 }
 
 bool is_comfy_nvfp4_checkpoint(const Safetensors& checkpoint) {
+  const auto prefix = detect_key_prefix(checkpoint);
+  if (!prefix) return false;
+  const std::string key = std::string(lm_root_of(*prefix)) + "layers.0.self_attn.q_proj";
   return !is_native_nvfp4_checkpoint(checkpoint) &&
-         quant::has_quant_blocks(checkpoint, quant::Format::nvfp4, "model.layers.0.self_attn.q_proj", k_empty_root);
+         quant::has_quant_blocks(checkpoint, quant::Format::nvfp4, key, k_empty_root);
 }
 
 void swap_fp4_nibbles(const std::uint8_t* src, std::uint8_t* dst, std::size_t bytes) {
@@ -1011,8 +1451,8 @@ void swap_fp4_nibbles(const std::uint8_t* src, std::uint8_t* dst, std::size_t by
   for (; i < bytes; ++i) dst[i] = static_cast<std::uint8_t>((src[i] >> 4) | (src[i] << 4));
 }
 
-void repack_swizzled_nvfp4_scales(const std::uint8_t* src_swizzled, std::uint32_t* dst_packed_k64n,
-                                  int src_rows, int cols, int dst_row_offset, int dst_total_rows, float scale_ratio) {
+void repack_swizzled_nvfp4_scales(const std::uint8_t* src_swizzled, std::uint32_t* dst_packed_k64n, int src_rows,
+                                  int cols, int dst_row_offset, int dst_total_rows, float scale_ratio) {
   if (src_rows <= 0 || cols <= 0 || (cols % linear::nvfp4::k_mma_k) != 0 || dst_row_offset < 0 ||
       dst_row_offset + src_rows > dst_total_rows) {
     throw std::invalid_argument("repack_swizzled_nvfp4_scales: invalid shape or offset");
@@ -1057,97 +1497,122 @@ void invert_pre_quant_scale(const __nv_bfloat16* src_pre_scale, __nv_bfloat16* d
 }
 
 bool is_qwen3vl_checkpoint(const Safetensors& checkpoint) {
-  return checkpoint.has("model.embed_tokens.weight") && checkpoint.has("model.layers.0.input_layernorm.weight") &&
-         checkpoint.has("visual.patch_embed.proj.weight");
+  const auto prefix = detect_key_prefix(checkpoint);
+  if (!prefix) return false;
+  const std::string lm(lm_root_of(*prefix));
+  if (!checkpoint.has(lm + "embed_tokens.weight")) return false;
+  return checkpoint.has("visual.patch_embed.proj.weight") ||
+         checkpoint.has("model.visual.patch_embed.proj.weight") ||
+         checkpoint.has(lm + "layers.0.self_attn.q_proj.weight") ||
+         checkpoint.has(lm + "layers.0.self_attn.qkv_proj.q_weight") ||
+         checkpoint.has(lm + "layers.0.self_attn.qkv_proj.weight");
 }
 
 bool is_w4a8_checkpoint(const Safetensors& checkpoint) {
-  return checkpoint.has("model.layers.0.self_attn.qkv_proj.q_weight") &&
-         checkpoint.has("model.layers.0.self_attn.qkv_proj.w_scale");
+  const auto prefix = detect_key_prefix(checkpoint);
+  if (!prefix) return false;
+  const std::string lm(lm_root_of(*prefix));
+  return checkpoint.has(lm + "layers.0.self_attn.qkv_proj.q_weight") &&
+         checkpoint.has(lm + "layers.0.self_attn.qkv_proj.w_scale");
 }
 
 bool is_nvfp4_checkpoint(const Safetensors& checkpoint) {
   return is_native_nvfp4_checkpoint(checkpoint) || detail::is_comfy_nvfp4_checkpoint(checkpoint);
 }
 
-std::size_t layer_slot_bytes(WeightPrecision precision, int w4a8_group_size, int w4a8_rank, bool w4a8_has_smooth,
-                             bool nvfp4_has_pre_scale) {
+bool is_bf16_checkpoint(const Safetensors& checkpoint) {
+  const auto prefix = detect_key_prefix(checkpoint);
+  if (!prefix) return false;
+  const std::string q_key = std::string(lm_root_of(*prefix)) + "layers.0.self_attn.q_proj.weight";
+  return checkpoint.has(q_key) && checkpoint.at(q_key).dtype == Dtype::bf16;
+}
+
+std::size_t layer_slot_bytes(WeightPrecision precision, const Config& cfg, int w4a8_group_size, int w4a8_rank,
+                             bool w4a8_has_smooth, bool nvfp4_has_pre_scale) {
   Placer sizing({nullptr});
-  if (precision == WeightPrecision::int4) walk_layer_w4(sizing, 0, "");
-  else if (precision == WeightPrecision::w4a8) walk_layer_w4a8(sizing, 0, "", w4a8_group_size, w4a8_rank, w4a8_has_smooth);
-  else if (is_nvfp4_precision(precision)) walk_layer_nvfp4(sizing, 0, "", 0, true, nvfp4_has_pre_scale);
-  else walk_layer(sizing, 0, "");
+  if (precision == WeightPrecision::bf16) walk_dense_layer<Dtype::bf16>(sizing, 0, "", cfg);
+  else if (precision == WeightPrecision::int4) walk_layer_w4(sizing, 0, "", cfg);
+  else if (precision == WeightPrecision::w4a8)
+    walk_layer_w4a8(sizing, 0, "", cfg, w4a8_group_size, w4a8_rank, w4a8_has_smooth);
+  else if (is_nvfp4_precision(precision)) walk_layer_nvfp4(sizing, 0, "", cfg, 0, true, nvfp4_has_pre_scale);
+  else walk_dense_layer<Dtype::i8>(sizing, 0, "", cfg);
   return sizing.end(0);
 }
 
-Layer layer_at(const std::byte* slot) {
+Layer layer_at(const std::byte* slot, const Config& cfg) {
   Placer view({const_cast<std::byte*>(slot)});
-  return walk_layer(view, 0, "");
+  return walk_dense_layer<Dtype::i8>(view, 0, "", cfg);
 }
 
-LayerW4 layer_w4_at(const std::byte* slot) {
+Layer layer_bf16_at(const std::byte* slot, const Config& cfg) {
   Placer view({const_cast<std::byte*>(slot)});
-  return walk_layer_w4(view, 0, "");
+  return walk_dense_layer<Dtype::bf16>(view, 0, "", cfg);
 }
 
-LayerW4A8 layer_w4a8_at(const std::byte* slot, int group_size, int rank, bool has_smooth, bool) {
+LayerW4 layer_w4_at(const std::byte* slot, const Config& cfg) {
   Placer view({const_cast<std::byte*>(slot)});
-  return walk_layer_w4a8(view, 0, "", group_size, rank, has_smooth);
+  return walk_layer_w4(view, 0, "", cfg);
 }
 
-LayerNvfp4 layer_nvfp4_at(const std::byte* slot, int hadamard, bool scales_packed, bool has_pre_scale) {
+LayerW4A8 layer_w4a8_at(const std::byte* slot, int group_size, int rank, bool has_smooth, bool, const Config& cfg) {
   Placer view({const_cast<std::byte*>(slot)});
-  return walk_layer_nvfp4(view, 0, "", hadamard, scales_packed, has_pre_scale);
+  return walk_layer_w4a8(view, 0, "", cfg, group_size, rank, has_smooth);
 }
 
-Vision vision_at(std::span<const std::byte* const> slot_ptrs) {
+LayerNvfp4 layer_nvfp4_at(const std::byte* slot, int hadamard, bool scales_packed, bool has_pre_scale,
+                          const Config& cfg) {
+  Placer view({const_cast<std::byte*>(slot)});
+  return walk_layer_nvfp4(view, 0, "", cfg, hadamard, scales_packed, has_pre_scale);
+}
+
+Vision vision_at(std::span<const std::byte* const> slot_ptrs, const Config& cfg) {
   const int n = int(slot_ptrs.size());
-  if (n != vision_pieces && n != k_vision_pieces_w4)
-    throw std::invalid_argument("vision_at: expected 3 or 5 vision pieces, got " + std::to_string(n));
-  std::vector<std::byte*> bases(n);
-  for (int i = 0; i < n; ++i) bases[i] = const_cast<std::byte*>(slot_ptrs[i]);
+  std::vector<std::byte*> bases(static_cast<std::size_t>(n));
+  for (int i = 0; i < n; ++i) bases[std::size_t(i)] = const_cast<std::byte*>(slot_ptrs[std::size_t(i)]);
   Placer view(std::move(bases));
-  return walk_vision(view, n);
+  return walk_vision(view, cfg, n);
 }
 
-Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2) {
+Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2, const Config& cfg) {
   const std::byte* const ptrs[3] = {v0, v1, v2};
-  return vision_at(ptrs);
+  return vision_at(ptrs, cfg);
 }
 
-Host load(const Safetensors& checkpoint, bool allow_pin) {
-  AllocatedHost alloc = allocate_host(
-      WeightPrecision::int8, vision_pieces, [](Placer& p, int slot) { walk_layer(p, slot, ""); }, false, allow_pin);
+Host load(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bool allow_pin) {
+  AllocatedHost alloc = load_host_layers(
+      checkpoint, cfg, WeightPrecision::int8, pick_vision_pieces(cfg, load_vision, false), "text_load", allow_pin,
+      [&](Placer& p, int slot) { walk_dense_layer<Dtype::i8>(p, slot, "", cfg); },
+      [&](Placer& p, int slot, const std::string& pref, bool) { walk_dense_layer<Dtype::i8>(p, slot, pref, cfg); },
+      [] {});
   if (!alloc.host.is_pinned()) {
-    Placer view(std::vector<std::byte*>(vision_pieces + layers, nullptr), &checkpoint);
-    walk_vision(view, vision_pieces);
-    for (int layer = 0; layer < layers; ++layer)
-      walk_layer(view, vision_pieces + layer, "model.layers." + std::to_string(layer) + ".");
-    alloc.host.pieces.copies = view.take_copies();
-    log("text_weights", std::format("host=mmap gb={:.2f} slot_mb={:.1f} pieces={}",
-                                      double(alloc.total) / 1e9, double(alloc.host.pieces.slot_bytes) / 1048576.0,
-                                      alloc.host.pieces.copies.size()));
-    return std::move(alloc.host);
+    log("text_weights", std::format("host=mmap gb={:.2f} slot_mb={:.1f} pieces={}", double(alloc.total) / 1e9,
+                                    double(alloc.host.pieces.slot_bytes) / 1048576.0,
+                                    alloc.host.pieces.copies.size()));
   }
-
-  Placer loading(alloc.bases, &checkpoint);
-  walk_vision(loading, vision_pieces);
-  for (int layer = 0; layer < layers; ++layer)
-    walk_layer(loading, vision_pieces + layer, "model.layers." + std::to_string(layer) + ".");
-
-  const std::vector<HostCopy> copies = to_host_copies(checkpoint, loading.jobs());
-  const bool used_mmap = std::any_of(copies.begin(), copies.end(),
-                                     [](const HostCopy& c) { return detail::source_uses_mmap(c.src); });
-  PinnedUploader loader("text_load");
-  loader.read_host_batch(copies);
-  if (used_mmap) detail::release_mapped_pages(checkpoint.mapped());
   return std::move(alloc.host);
 }
 
-Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
+Host load_bf16(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bool allow_pin) {
   const auto t0 = std::chrono::steady_clock::now();
+  AllocatedHost alloc = load_host_layers(
+      checkpoint, cfg, WeightPrecision::bf16, pick_vision_pieces(cfg, load_vision, false), "text_bf16_load", allow_pin,
+      [&](Placer& p, int slot) { walk_dense_layer<Dtype::bf16>(p, slot, "", cfg); },
+      [&](Placer& p, int slot, const std::string& pref, bool) { walk_dense_layer<Dtype::bf16>(p, slot, pref, cfg); },
+      [] {});
+  const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  log("text_bf16", std::format("host={} gb={:.2f} slot_mb={:.1f} pieces={} load_s={:.2f}",
+                               alloc.host.is_pinned() ? "pinned" : "mmap", double(alloc.total) / 1e9,
+                               double(alloc.host.pieces.slot_bytes) / 1048576.0, alloc.host.pieces.copies.size(), sec));
+  return std::move(alloc.host);
+}
+
+Host load_w4(const Safetensors& checkpoint, const Config& cfg, const fs::path& checkpoint_path, bool load_vision) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const int v_pieces = pick_vision_pieces(cfg, load_vision, true);
+  const std::string lm(cfg.lm_root());
   AllocatedHost alloc =
-      allocate_host(WeightPrecision::int4, k_vision_pieces_w4, [](Placer& p, int slot) { walk_layer_w4(p, slot, ""); });
+      allocate_host(cfg, WeightPrecision::int4, v_pieces, [&](Placer& p, int slot) { walk_layer_w4(p, slot, "", cfg); });
+  load_final_norm(checkpoint, cfg, alloc.host);
 
   std::uint64_t ckpt_bytes = 0, ckpt_mtime = 0;
   const fs::path cache = w4_cache_path(checkpoint_path, ckpt_bytes, ckpt_mtime);
@@ -1155,10 +1620,10 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
   if (!hit) {
     Placer loading(alloc.bases, &checkpoint);
     std::vector<W4Job> w4_jobs;
-    w4_jobs.reserve(std::size_t(layers) * 7);
-    walk_vision(loading, k_vision_pieces_w4);
-    for (int layer = 0; layer < layers; ++layer)
-      walk_layer_w4(loading, k_vision_pieces_w4 + layer, "model.layers." + std::to_string(layer) + ".", &w4_jobs);
+    w4_jobs.reserve(std::size_t(cfg.layers) * 7);
+    if (v_pieces > 0) walk_vision(loading, cfg, v_pieces);
+    for (int layer = 0; layer < cfg.layers; ++layer)
+      walk_layer_w4(loading, v_pieces + layer, lm + "layers." + std::to_string(layer) + ".", cfg, &w4_jobs);
 
     struct Slice {
       const W4Job* job;
@@ -1173,7 +1638,7 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
     loader.read_host_batch(copies);
     run_parallel(k_pack_threads, slices.size(),
                  [&](std::size_t i) { pack_w4_rows(*slices[i].job, slices[i].row_begin, slices[i].row_end); });
-    detail::release_mapped_pages(checkpoint.mapped());
+    release_checkpoint_pages(checkpoint);
     try_save_w4_cache(cache, alloc.host.data(), alloc.total, ckpt_bytes, ckpt_mtime);
   }
 
@@ -1185,52 +1650,27 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
   return std::move(alloc.host);
 }
 
-Host load_w4a8(const Safetensors& checkpoint, bool allow_pin) {
+Host load_w4a8(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bool allow_pin) {
   const auto t0 = std::chrono::steady_clock::now();
-  const W4A8ShapeInfo info = inspect_w4a8_shapes(checkpoint);
-  AllocatedHost alloc = allocate_host(
-      WeightPrecision::w4a8, k_vision_pieces_w4,
-      [&](Placer& p, int slot) { walk_layer_w4a8(p, slot, "", info.group_size, info.rank, info.has_smooth); }, false,
-      allow_pin);
+  const W4A8ShapeInfo info = inspect_w4a8_shapes(checkpoint, cfg);
+  std::vector<W4A8PrepJob> prep_jobs;
+  AllocatedHost alloc = load_host_layers(
+      checkpoint, cfg, WeightPrecision::w4a8, pick_vision_pieces(cfg, load_vision, true), "text_w4a8_load", allow_pin,
+      [&](Placer& p, int slot) { walk_layer_w4a8(p, slot, "", cfg, info.group_size, info.rank, info.has_smooth); },
+      [&](Placer& p, int slot, const std::string& pref, bool pinned) {
+        walk_layer_w4a8(p, slot, pref, cfg, info.group_size, info.rank, info.has_smooth, pinned ? &prep_jobs : nullptr);
+      },
+      [&] {
+        run_parallel(k_pack_threads, prep_jobs.size(), [&](std::size_t i) { run_w4a8_prep_job(prep_jobs[i]); });
+      });
   alloc.host.w4a8_group_size = info.group_size;
   alloc.host.w4a8_rank = info.rank;
   alloc.host.w4a8_has_smooth = info.has_smooth;
-
-  if (!alloc.host.is_pinned()) {
-    alloc.host.w4a8_weights_prepared = false;
-    Placer view(std::vector<std::byte*>(k_vision_pieces_w4 + layers, nullptr), &checkpoint);
-    walk_vision(view, k_vision_pieces_w4);
-    for (int layer = 0; layer < layers; ++layer)
-      walk_layer_w4a8(view, k_vision_pieces_w4 + layer, "model.layers." + std::to_string(layer) + ".", info.group_size,
-                      info.rank, info.has_smooth);
-    alloc.host.pieces.copies = view.take_copies();
-    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    log("text_w4a8", std::format("host=mmap g={} r={} smooth={} gb={:.2f} slot_mb={:.1f} load_s={:.2f}",
-                                 info.group_size, info.rank, info.has_smooth ? "on" : "off", double(alloc.total) / 1e9,
-                                 double(alloc.host.pieces.slot_bytes) / 1048576.0, sec));
-    return std::move(alloc.host);
-  }
-
-  alloc.host.w4a8_weights_prepared = true;
-  Placer loading(alloc.bases, &checkpoint);
-  std::vector<W4A8PrepJob> prep_jobs;
-  prep_jobs.reserve(std::size_t(layers) * 4);
-  walk_vision(loading, k_vision_pieces_w4);
-  for (int layer = 0; layer < layers; ++layer)
-    walk_layer_w4a8(loading, k_vision_pieces_w4 + layer, "model.layers." + std::to_string(layer) + ".", info.group_size,
-                    info.rank, info.has_smooth, &prep_jobs);
-
-  const std::vector<HostCopy> copies = to_host_copies(checkpoint, loading.jobs());
-  const bool used_mmap = std::any_of(copies.begin(), copies.end(),
-                                     [](const HostCopy& c) { return detail::source_uses_mmap(c.src); });
-  PinnedUploader loader("text_w4a8_load");
-  loader.read_host_batch(copies);
-  run_parallel(k_pack_threads, prep_jobs.size(), [&](std::size_t i) { run_w4a8_prep_job(prep_jobs[i]); });
-  if (used_mmap) detail::release_mapped_pages(checkpoint.mapped());
-
+  alloc.host.w4a8_weights_prepared = alloc.host.is_pinned();
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  log("text_w4a8", std::format("host=pinned g={} r={} smooth={} gb={:.2f} slot_mb={:.1f} load_s={:.2f}",
-                               info.group_size, info.rank, info.has_smooth ? "on" : "off", double(alloc.total) / 1e9,
+  log("text_w4a8", std::format("host={} g={} r={} smooth={} gb={:.2f} slot_mb={:.1f} load_s={:.2f}",
+                               alloc.host.is_pinned() ? "pinned" : "mmap", info.group_size, info.rank,
+                               info.has_smooth ? "on" : "off", double(alloc.total) / 1e9,
                                double(alloc.host.pieces.slot_bytes) / 1048576.0, sec));
   return std::move(alloc.host);
 }
@@ -1238,15 +1678,16 @@ Host load_w4a8(const Safetensors& checkpoint, bool allow_pin) {
 void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStream_t stream,
                  const W4A8ExportOptions& opts) {
   const auto t0 = std::chrono::steady_clock::now();
-  const Safetensors file(checkpoint);
-  if (!is_qwen3vl_checkpoint(file))
-    throw std::runtime_error(checkpoint.string() + ": not a Qwen3-VL 32B checkpoint");
-  if (is_w4a8_checkpoint(file) || is_nvfp4_checkpoint(file))
-    throw std::runtime_error(checkpoint.string() + ": checkpoint is already quantized");
+  const Safetensors file = open_export_source(checkpoint);
   if (opts.group_size != 64 && opts.group_size != 128 && opts.group_size != 256)
     throw std::runtime_error("text_w4a8 export: unsupported group_size " + std::to_string(opts.group_size));
   if (opts.rank < 0 || opts.rank > linear::int4::max_rank || (opts.rank % 8) != 0)
     throw std::runtime_error("text_w4a8 export: rank must be 0..64 and multiple of 8");
+
+  const Config cfg = Config::load(file);
+  const std::string lm(cfg.lm_root()), vis(cfg.visual_root());
+  const auto projs = fused_projs(cfg);
+  const auto norm_sufs = lm_norm_suffixes(cfg);
 
   std::optional<Safetensors> act_file;
   fs::path act_path = opts.act_scales;
@@ -1272,32 +1713,19 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
   }
   const bool use_hess = !hess_entries.empty();
 
-  std::vector<std::string> visual_names;
-  for (const std::string& name : file.names()) {
-    if (name.starts_with("visual.")) visual_names.push_back(name);
-  }
-  std::sort(visual_names.begin(), visual_names.end());
-
+  const std::vector<std::string> visual_names = collect_visual_names(file, vis);
   const detail::EmbedMeta embed_meta = detail::read_embed_meta(file);
-  const auto vocab_rows = static_cast<std::int64_t>(embed_meta.vocab_rows);
 
   std::vector<TensorSpec> specs;
-  specs.reserve(visual_names.size() + 2 + std::size_t(layers) * (4 + 4 * 5));
-  for (const std::string& name : visual_names) {
-    const TensorView& v = file.at(name);
-    specs.push_back({name, dtype_name(v.dtype), v.shape, v.bytes});
-  }
-  specs.push_back({"model.embed_tokens.weight", "I8", {vocab_rows, hidden}, std::uint64_t(vocab_rows) * hidden});
-  specs.push_back(
-      {"model.embed_tokens.weight_scale", "F32", {vocab_rows, 1}, std::uint64_t(vocab_rows) * sizeof(float)});
+  specs.reserve(visual_names.size() + 3 + std::size_t(cfg.layers) * (norm_sufs.size() + 20));
+  for (const std::string& name : visual_names) push_view_spec(specs, file, name);
+  append_embed_specs(specs, lm, embed_meta.vocab_rows, cfg.hidden);
+  if (cfg.has_final_norm) push_view_spec(specs, file, lm + "norm.weight");
 
-  for (int layer = 0; layer < layers; ++layer) {
-    const std::string p = "model.layers." + std::to_string(layer) + ".";
-    for (const char* norm_name : k_lm_norm_suffixes) {
-      const TensorView& nv = file.at(p + norm_name);
-      specs.push_back({p + norm_name, dtype_name(nv.dtype), nv.shape, nv.bytes});
-    }
-    for (const FusedProjSpec& sp : k_fused_projs) {
+  for (int layer = 0; layer < cfg.layers; ++layer) {
+    const std::string p = lm + "layers." + std::to_string(layer) + ".";
+    for (const char* norm_name : norm_sufs) push_view_spec(specs, file, p + norm_name);
+    for (const FusedProjSpec& sp : projs) {
       const std::string base = p + sp.suffix;
       specs.push_back({base + ".q_weight", "U8", {sp.rows, sp.cols / 2}, std::uint64_t(sp.rows) * (sp.cols / 2)});
       specs.push_back({base + ".w_scale", "F16", {sp.rows, sp.cols / opts.group_size},
@@ -1309,7 +1737,8 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
                          std::uint64_t(opts.rank) * sp.cols * sizeof(__nv_bfloat16)});
       }
       if (has_smooth) {
-        specs.push_back({base + ".smooth_scale", "BF16", {sp.cols}, std::uint64_t(sp.cols) * sizeof(__nv_bfloat16)});
+        specs.push_back(
+            {base + ".smooth_scale", "BF16", {sp.cols}, std::uint64_t(sp.cols) * sizeof(__nv_bfloat16)});
       }
     }
   }
@@ -1333,99 +1762,56 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
     meta.emplace_back("minimax_h3_te", it->second);
 
   SafetensorsStreamWriter writer(out_path, specs, meta);
+  for (const std::string& name : visual_names) write_host_view(writer, file, name);
+  write_embed_i8(file, cfg, embed_meta, writer, false);
+  if (cfg.has_final_norm) write_host_view(writer, file, lm + "norm.weight");
 
-  for (const std::string& name : visual_names) {
-    const TensorView& v = file.at(name);
-    writer.write_host(v.data, v.bytes);
-  }
-  write_embed_i8(file, embed_meta, writer, false);
-
-  constexpr int k_max_rows = 2 * ffn;
-  constexpr int k_max_cols = ffn;
-  constexpr std::size_t k_max_elems = std::size_t(2 * ffn) * hidden;
+  const int max_rows = std::max(2 * cfg.ffn, cfg.qkv_rows());
+  const int max_cols = std::max({cfg.ffn, cfg.q_dim(), cfg.hidden});
   std::size_t max_out_bytes = 0;
-  for (const FusedProjSpec& sp : k_fused_projs)
+  for (const FusedProjSpec& sp : projs)
     max_out_bytes = std::max(max_out_bytes, linear::int4::weight_bytes(sp.rows, sp.cols, opts.rank, opts.group_size));
 
   linear::int4::CalibrateOptions cal_opts{
-      .rank = opts.rank,
-      .boundary_rank = opts.rank,
-      .boundary_blocks = 0,
-      .group_size = opts.group_size,
-      .gamma = has_smooth ? opts.gamma : 0.0f,
-      .iters = opts.iters,
-      .damping = opts.damping,
-      .clip_w = opts.clip_w,
-      .diag_gptq = opts.diag_gptq,
-      .alpha = opts.smooth_alpha,
+      .rank = opts.rank, .boundary_rank = opts.rank, .boundary_blocks = 0, .group_size = opts.group_size,
+      .gamma = has_smooth ? opts.gamma : 0.0f, .iters = opts.iters, .damping = opts.damping,
+      .clip_w = opts.clip_w, .diag_gptq = opts.diag_gptq, .alpha = opts.smooth_alpha,
   };
-  linear::int4::Calibrator calibrator(k_max_rows, k_max_cols, opts.rank, cal_opts);
+  linear::int4::Calibrator calibrator(max_rows, max_cols, opts.rank, cal_opts);
 
   std::unique_ptr<linear::hessian_gptq::Engine> hess_eng_small;
   int max_hess_k = 0;
-  for (const auto& [name, entry] : hess_entries) {
-    if (entry.dim <= q_heads * head_dim) max_hess_k = std::max(max_hess_k, entry.dim);
-  }
-  if (use_hess && max_hess_k > 0) {
-    hess_eng_small = std::make_unique<linear::hessian_gptq::Engine>(2 * ffn, max_hess_k, std::max(opts.rank, 8));
-  }
+  for (const auto& [name, entry] : hess_entries)
+    if (entry.dim <= cfg.q_dim()) max_hess_k = std::max(max_hess_k, entry.dim);
+  if (use_hess && max_hess_k > 0)
+    hess_eng_small = std::make_unique<linear::hessian_gptq::Engine>(max_rows, max_hess_k, std::max(opts.rank, 8));
 
   Arena scratch;
-  float* d_w_fp32 = nullptr;
+  float *d_w_fp32 = nullptr, *d_i8_scale = nullptr, *d_tri_f32 = nullptr;
   std::uint8_t* d_stage = nullptr;
-  float* d_i8_scale = nullptr;
   __nv_bfloat16* d_x_rms = nullptr;
   std::byte* d_out = nullptr;
-  float* d_tri_f32 = nullptr;
   double* d_h_f64 = nullptr;
-
-  auto layout_scratch = [&](Bump& b) {
-    d_w_fp32 = b.alloc<float>(k_max_elems);
-    d_stage = b.alloc<std::uint8_t>(std::size_t(ffn) * hidden * sizeof(__nv_bfloat16));
-    d_i8_scale = b.alloc<float>(k_max_rows);
-    d_x_rms = b.alloc<__nv_bfloat16>(k_max_cols);
+  carve_arena(scratch, [&](Bump& b) {
+    d_w_fp32 = b.alloc<float>(std::size_t(max_rows) * cfg.hidden);
+    d_stage = b.alloc<std::uint8_t>(std::size_t(cfg.ffn) * cfg.hidden * sizeof(__nv_bfloat16));
+    d_i8_scale = b.alloc<float>(std::size_t(max_rows));
+    d_x_rms = b.alloc<__nv_bfloat16>(std::size_t(max_cols));
     d_out = b.alloc<std::byte>(max_out_bytes);
     if (use_hess && max_hess_k > 0) {
       d_tri_f32 = b.alloc<float>(model::hessian::upper_tri_elems(max_hess_k));
       d_h_f64 = b.alloc<double>(std::size_t(max_hess_k) * max_hess_k);
     }
-  };
-  Bump measure = Bump::measure();
-  layout_scratch(measure);
-  scratch.resize(measure.bytes());
-  Bump bump = Bump::over(scratch.at(0), scratch.capacity());
-  layout_scratch(bump);
+  });
 
-  auto dequant_part = [&](const std::string& name, int rows, int cols, int row_off) {
-    dequant_src_proj(file, name, rows, cols, d_stage, d_i8_scale, d_w_fp32 + std::size_t(row_off) * cols, stream,
-                     false);
-  };
-
-  constexpr int q_rows = q_heads * head_dim;
-  constexpr int kv_rows = kv_heads * head_dim;
-
-  for (int layer = 0; layer < layers; ++layer) {
-    const std::string p = "model.layers." + std::to_string(layer) + ".";
-    for (const char* norm_name : k_lm_norm_suffixes) {
-      const TensorView& nv = file.at(p + norm_name);
-      writer.write_host(nv.data, nv.bytes);
-    }
+  for (int layer = 0; layer < cfg.layers; ++layer) {
+    const std::string p = lm + "layers." + std::to_string(layer) + ".";
+    for (const char* norm_name : norm_sufs) write_host_view(writer, file, p + norm_name);
 
     for (int pi = 0; pi < 4; ++pi) {
-      const FusedProjSpec& sp = k_fused_projs[pi];
+      const FusedProjSpec& sp = projs[std::size_t(pi)];
       const std::string base = p + sp.suffix;
-      if (pi == 0) {
-        dequant_part(p + "self_attn.q_proj", q_rows, hidden, 0);
-        dequant_part(p + "self_attn.k_proj", kv_rows, hidden, q_rows);
-        dequant_part(p + "self_attn.v_proj", kv_rows, hidden, q_rows + kv_rows);
-      } else if (pi == 1) {
-        dequant_part(p + "self_attn.o_proj", hidden, q_rows, 0);
-      } else if (pi == 2) {
-        dequant_part(p + "mlp.gate_proj", ffn, hidden, 0);
-        dequant_part(p + "mlp.up_proj", ffn, hidden, ffn);
-      } else {
-        dequant_part(p + "mlp.down_proj", hidden, ffn, 0);
-      }
+      dequant_fused_proj(file, cfg, p, pi, d_stage, d_i8_scale, d_w_fp32, stream, false);
 
       const __nv_bfloat16* x_rms_ptr = nullptr;
       if (has_smooth) {
@@ -1440,14 +1826,11 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
         CUDA_CHECK(cudaMemcpyAsync(d_tri_f32, tri.data(), tri.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
         model::hessian::unpack_upper_tri_f64_dev(d_tri_f32, d_h_f64, sp.cols, stream);
         const linear::hessian_gptq::Int4Config hcfg{
-            .rank = opts.rank,
-            .group_size = opts.group_size,
-            .outer_iters = opts.iters,
-            .damping = opts.damping,
-            .smooth_alpha = opts.smooth_alpha,
-            .compute_baseline = false,
+            .rank = opts.rank, .group_size = opts.group_size, .outer_iters = opts.iters,
+            .damping = opts.damping, .smooth_alpha = opts.smooth_alpha, .compute_baseline = false,
         };
-        const auto res = hess_eng_small->calibrate_int4_layer(d_w_fp32, x_rms_ptr, d_h_f64, sp.rows, sp.cols, hcfg, stream);
+        const auto res =
+            hess_eng_small->calibrate_int4_layer(d_w_fp32, x_rms_ptr, d_h_f64, sp.rows, sp.cols, hcfg, stream);
         writer.write_host(res.q_weight.data(), res.q_weight.size());
         writer.write_host(res.w_scale.data(), res.w_scale.size() * sizeof(__half));
         if (opts.rank > 0) {
@@ -1458,7 +1841,8 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
       } else {
         linear::Weight out_w = linear::int4::place_weight(d_out, sp.rows, sp.cols, opts.rank, opts.group_size);
         if (!has_smooth) out_w.smooth_scale = nullptr;
-        const auto raw = calibrator.calibrate_layer(d_w_fp32, x_rms_ptr, sp.rows, sp.cols, layer * 4 + pi, out_w, stream);
+        const auto raw =
+            calibrator.calibrate_layer(d_w_fp32, x_rms_ptr, sp.rows, sp.cols, layer * 4 + pi, out_w, stream);
         writer.write_dev(raw.q_weight, std::size_t(sp.rows) * (sp.cols / 2), stream);
         writer.write_dev(raw.w_scale_nk, std::size_t(sp.rows) * (sp.cols / opts.group_size) * sizeof(__half), stream);
         if (opts.rank > 0) {
@@ -1468,75 +1852,49 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
         if (has_smooth) writer.write_dev(raw.smooth_scale, std::size_t(sp.cols) * sizeof(__nv_bfloat16), stream);
       }
     }
-
-    if ((layer + 1) % 10 == 0 || layer + 1 == layers) {
-      const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      log("text_w4a8", std::format("exporting [{}/{}] ({:.1f} s)", layer + 1, layers, sec));
-    }
+    log_export_progress("text_w4a8", layer, cfg.layers, t0);
   }
 
   gpu::sync_setup(stream);
   writer.finish();
-  detail::release_mapped_pages(file.mapped());
+  release_checkpoint_pages(file);
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  const double gb = double(fs::file_size(out_path)) / 1e9;
-  log("text_w4a8", std::format("exported ({:.2f} GB · g={} · r={} · smooth={} · hess={} · {:.2f} s · {})", gb,
-                               opts.group_size, opts.rank, has_smooth ? "on" : "off", use_hess ? "on" : "off", sec,
-                               out_path.string()));
+  log("text_w4a8", std::format("exported ({:.2f} GB · g={} · r={} · smooth={} · hess={} · {:.2f} s · {})",
+                               double(fs::file_size(out_path)) / 1e9, opts.group_size, opts.rank,
+                               has_smooth ? "on" : "off", use_hess ? "on" : "off", sec, out_path.string()));
 }
 
-Host load_nvfp4(const Safetensors& checkpoint, WeightPrecision precision, bool allow_pin) {
+Host load_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision, bool load_vision,
+                bool allow_pin) {
   if (!is_nvfp4_precision(precision))
     throw std::invalid_argument("load_nvfp4: expected WeightPrecision::nvfp4 or nvfp4a8");
   if (!is_nvfp4_checkpoint(checkpoint)) {
     throw std::runtime_error(checkpoint.path().string() +
                              ": checkpoint is not NVFP4 Qwen3-VL; export via `tela quantize --format nvfp4`");
   }
-  if (detail::is_comfy_nvfp4_checkpoint(checkpoint)) return load_comfy_nvfp4(checkpoint, precision, allow_pin);
+  if (detail::is_comfy_nvfp4_checkpoint(checkpoint))
+    return load_comfy_nvfp4(checkpoint, cfg, precision, load_vision, allow_pin);
   const auto t0 = std::chrono::steady_clock::now();
   const int hadamard = quant::detail::parse_nvfp4_hadamard(checkpoint, checkpoint.path());
-  AllocatedHost alloc = allocate_host(
-      precision, k_vision_pieces_w4,
-      [hadamard](Placer& p, int slot) { walk_layer_nvfp4(p, slot, "", hadamard, true, false); }, false, allow_pin);
-  alloc.host.nvfp4_hadamard = hadamard;
-
-  if (!alloc.host.is_pinned()) {
-    alloc.host.nvfp4_scales_packed = false;
-    Placer view(std::vector<std::byte*>(k_vision_pieces_w4 + layers, nullptr), &checkpoint);
-    walk_vision(view, k_vision_pieces_w4);
-    for (int layer = 0; layer < layers; ++layer)
-      walk_layer_nvfp4(view, k_vision_pieces_w4 + layer, "model.layers." + std::to_string(layer) + ".", hadamard, false,
-                       false);
-    alloc.host.pieces.copies = view.take_copies();
-    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    log("text_nvfp4", std::format("host=mmap gb={:.2f} slot_mb={:.1f} hadamard={} pieces={} load_s={:.2f}",
-                                  double(alloc.total) / 1e9, double(alloc.host.pieces.slot_bytes) / 1048576.0,
-                                  hadamard == linear::nvfp4::k_block_elems ? "16" : "none",
-                                  alloc.host.pieces.copies.size(), sec));
-    return std::move(alloc.host);
-  }
-
-  alloc.host.nvfp4_scales_packed = true;
-  Placer loading(alloc.bases, &checkpoint);
   std::vector<Nvfp4ScaleJob> scale_jobs;
-  scale_jobs.reserve(std::size_t(layers) * 4);
-  walk_vision(loading, k_vision_pieces_w4);
-  for (int layer = 0; layer < layers; ++layer) {
-    walk_layer_nvfp4(loading, k_vision_pieces_w4 + layer, "model.layers." + std::to_string(layer) + ".", hadamard, true,
-                     false, &scale_jobs);
-  }
-  const std::vector<HostCopy> copies = to_host_copies(checkpoint, loading.jobs());
-  const bool used_mmap = std::any_of(copies.begin(), copies.end(),
-                                     [](const HostCopy& c) { return detail::source_uses_mmap(c.src); });
-  PinnedUploader loader("text_nvfp4_load");
-  loader.read_host_batch(copies);
-  run_parallel(k_pack_threads, scale_jobs.size(), [&](std::size_t i) { pack_nvfp4_scales_cpu(scale_jobs[i]); });
-  if (used_mmap || !scale_jobs.empty()) detail::release_mapped_pages(checkpoint.mapped());
-
+  AllocatedHost alloc = load_host_layers(
+      checkpoint, cfg, precision, pick_vision_pieces(cfg, load_vision, true), "text_nvfp4_load", allow_pin,
+      [&](Placer& p, int slot) { walk_layer_nvfp4(p, slot, "", cfg, hadamard, true, false); },
+      [&](Placer& p, int slot, const std::string& pref, bool pinned) {
+        walk_layer_nvfp4(p, slot, pref, cfg, hadamard, pinned, false, pinned ? &scale_jobs : nullptr);
+      },
+      [&] {
+        run_parallel(k_pack_threads, scale_jobs.size(), [&](std::size_t i) { pack_nvfp4_scales_cpu(scale_jobs[i]); });
+      },
+      true);
+  alloc.host.nvfp4_hadamard = hadamard;
+  alloc.host.nvfp4_scales_packed = alloc.host.is_pinned();
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  log("text_nvfp4", std::format("host=pinned gb={:.2f} slot_mb={:.1f} hadamard={} load_s={:.2f}",
-                                double(alloc.total) / 1e9, double(alloc.host.pieces.slot_bytes) / 1048576.0,
-                                hadamard == linear::nvfp4::k_block_elems ? "16" : "none", sec));
+  log("text_nvfp4", std::format("host={} gb={:.2f} slot_mb={:.1f} hadamard={} pieces={} load_s={:.2f}",
+                                alloc.host.is_pinned() ? "pinned" : "mmap", double(alloc.total) / 1e9,
+                                double(alloc.host.pieces.slot_bytes) / 1048576.0,
+                                hadamard == linear::nvfp4::k_block_elems ? "16" : "none",
+                                alloc.host.pieces.copies.size(), sec));
   return std::move(alloc.host);
 }
 
@@ -1545,37 +1903,25 @@ void export_nvfp4(const fs::path& checkpoint, const fs::path& out_path, cudaStre
   if (hadamard != 0 && hadamard != linear::nvfp4::k_block_elems)
     throw std::invalid_argument("text_encoder::export_nvfp4: hadamard must be 0 or 16");
   const auto t0 = std::chrono::steady_clock::now();
-  const Safetensors src(checkpoint);
-  if (!is_qwen3vl_checkpoint(src))
-    throw std::runtime_error(checkpoint.string() + ": not a Qwen3-VL checkpoint");
-  if (is_nvfp4_checkpoint(src) || is_w4a8_checkpoint(src))
-    throw std::runtime_error(checkpoint.string() + ": checkpoint is already quantized");
+  const Safetensors src = open_export_source(checkpoint);
+
+  const Config cfg = Config::load(src);
+  const std::string lm(cfg.lm_root()), vis(cfg.visual_root());
+  const auto projs = fused_projs(cfg);
+  const auto norm_sufs = lm_norm_suffixes(cfg);
 
   const detail::EmbedMeta embed_meta = detail::read_embed_meta(src);
-  std::vector<std::string> visual_names;
-  for (const std::string& name : src.names()) {
-    if (name.starts_with("visual.")) visual_names.push_back(name);
-  }
-  std::sort(visual_names.begin(), visual_names.end());
+  const std::vector<std::string> visual_names = collect_visual_names(src, vis);
 
   std::vector<TensorSpec> specs;
-  specs.reserve(2 + visual_names.size() + std::size_t(layers) * 16);
-  const auto vocab_i64 = static_cast<std::int64_t>(embed_meta.vocab_rows);
-  specs.push_back({"model.embed_tokens.weight", "I8", {vocab_i64, hidden},
-                   static_cast<std::uint64_t>(embed_meta.vocab_rows) * hidden});
-  specs.push_back({"model.embed_tokens.weight_scale", "F32", {vocab_i64, 1},
-                   static_cast<std::uint64_t>(embed_meta.vocab_rows) * sizeof(float)});
-  for (const std::string& name : visual_names) {
-    const TensorView& v = src.at(name);
-    specs.push_back({name, dtype_name(v.dtype), v.shape, v.bytes});
-  }
-  for (int layer = 0; layer < layers; ++layer) {
-    const std::string p = "model.layers." + std::to_string(layer) + ".";
-    for (const char* suf : k_lm_norm_suffixes) {
-      const TensorView& v = src.at(p + suf);
-      specs.push_back({p + suf, dtype_name(v.dtype), v.shape, v.bytes});
-    }
-    for (const FusedProjSpec& pr : k_fused_projs) {
+  specs.reserve(3 + visual_names.size() + std::size_t(cfg.layers) * (norm_sufs.size() + 12));
+  append_embed_specs(specs, lm, embed_meta.vocab_rows, cfg.hidden);
+  if (cfg.has_final_norm) push_view_spec(specs, src, lm + "norm.weight");
+  for (const std::string& name : visual_names) push_view_spec(specs, src, name);
+  for (int layer = 0; layer < cfg.layers; ++layer) {
+    const std::string p = lm + "layers." + std::to_string(layer) + ".";
+    for (const char* suf : norm_sufs) push_view_spec(specs, src, p + suf);
+    for (const FusedProjSpec& pr : projs) {
       const std::string base = p + pr.suffix;
       specs.push_back({base + ".weight", "U8", {pr.rows, pr.cols / 2}, std::uint64_t(pr.rows) * (pr.cols / 2)});
       specs.push_back({base + ".weight_scale", "F8_E4M3", {pr.rows, pr.cols / linear::nvfp4::k_block_elems},
@@ -1585,95 +1931,55 @@ void export_nvfp4(const fs::path& checkpoint, const fs::path& out_path, cudaStre
   }
 
   std::vector<std::pair<std::string, std::string>> meta = {
-      {"format", "nvfp4"},
-      {"self_contained", "true"},
-      {"model_family", "qwen3vl"},
-      {"block_size", std::to_string(linear::nvfp4::k_block_elems)},
-      {"scale_dtype", "F8_E4M3"},
+      {"format", "nvfp4"}, {"self_contained", "true"}, {"model_family", "qwen3vl"},
+      {"block_size", std::to_string(linear::nvfp4::k_block_elems)}, {"scale_dtype", "F8_E4M3"},
       {"hadamard", hadamard == linear::nvfp4::k_block_elems ? "16" : "none"},
       {"weight_scale_search", search_4over6 ? "4over6" : "absmax"},
-      {"embed_dtype", "I8"},
-      {"vision_dtype", "BF16"},
+      {"embed_dtype", "I8"}, {"vision_dtype", "BF16"},
   };
   if (const auto it = src.metadata().find("minimax_h3_te"); it != src.metadata().end())
     meta.emplace_back("minimax_h3_te", it->second);
 
   SafetensorsStreamWriter writer(out_path, specs, meta);
-  write_embed_i8(src, embed_meta, writer, true);
-  for (const std::string& name : visual_names) {
-    const TensorView& v = src.at(name);
-    writer.write_host(v.data, v.bytes);
-    src.advise_dontneed(v.data, v.bytes);
-    os::trim_working_set(std::size_t(256) << 20);
-  }
+  write_embed_i8(src, cfg, embed_meta, writer, true);
+  if (cfg.has_final_norm) write_host_view(writer, src, lm + "norm.weight");
+  for (const std::string& name : visual_names) write_host_view(writer, src, name, true);
 
-  float* d_f32 = nullptr;
-  std::uint8_t* d_stage = nullptr;
-  float* d_scale = nullptr;
-  std::uint8_t* d_nvfp4 = nullptr;
-  std::uint8_t* d_scales_lin = nullptr;
-  auto carve = [&](Bump& b) {
-    d_f32 = b.alloc<float>(std::size_t(2 * ffn) * hidden);
-    d_stage = b.alloc<std::uint8_t>(std::size_t(ffn) * hidden * sizeof(__nv_bfloat16));
-    d_scale = b.alloc<float>(ffn);
-    d_nvfp4 = b.alloc<std::uint8_t>(linear::nvfp4::weight_bytes(2 * ffn, hidden));
-    d_scales_lin = b.alloc<std::uint8_t>(std::size_t(2 * ffn) * (hidden / linear::nvfp4::k_block_elems));
-  };
-  Bump meas = Bump::measure();
-  carve(meas);
+  const int max_rows = std::max(2 * cfg.ffn, cfg.qkv_rows());
+  float *d_f32 = nullptr, *d_scale = nullptr;
+  std::uint8_t *d_stage = nullptr, *d_nvfp4 = nullptr, *d_scales_lin = nullptr;
   Arena scratch;
-  scratch.resize(meas.bytes());
-  Bump bump = Bump::over(scratch.at(0), scratch.capacity());
-  carve(bump);
+  carve_arena(scratch, [&](Bump& b) {
+    d_f32 = b.alloc<float>(std::size_t(max_rows) * cfg.hidden);
+    d_stage = b.alloc<std::uint8_t>(std::size_t(cfg.ffn) * cfg.hidden * sizeof(__nv_bfloat16));
+    d_scale = b.alloc<float>(std::size_t(max_rows));
+    d_nvfp4 = b.alloc<std::uint8_t>(linear::nvfp4::weight_bytes(max_rows, cfg.hidden));
+    d_scales_lin = b.alloc<std::uint8_t>(std::size_t(max_rows) * (cfg.hidden / linear::nvfp4::k_block_elems));
+  });
 
-  auto dequant_src = [&](const std::string& name, int rows, int cols, float* dst_f32) {
-    dequant_src_proj(src, name, rows, cols, d_stage, d_scale, dst_f32, stream, true);
-  };
-
-  auto quant_and_write = [&](int rows, int cols) {
-    const linear::Weight out_w = linear::nvfp4::place_weight(d_nvfp4, rows, cols, hadamard, false);
-    linear::nvfp4::quantize_weight(d_f32, out_w, stream, search_4over6);
-    linear::nvfp4::unpack_weight_scales(out_w.block_scale, d_scales_lin, rows, cols, stream);
-    writer.write_dev(out_w.codes, std::size_t(rows) * (cols / 2), stream);
-    writer.write_dev(d_scales_lin, std::size_t(rows) * (cols / linear::nvfp4::k_block_elems), stream);
-    writer.write_dev(out_w.scale, sizeof(float), stream);
-  };
-
-  constexpr int q = q_heads * head_dim, kv = kv_heads * head_dim;
-  for (int layer = 0; layer < layers; ++layer) {
-    const std::string p = "model.layers." + std::to_string(layer) + ".";
-    for (const char* suf : k_lm_norm_suffixes) {
-      const TensorView& v = src.at(p + suf);
-      writer.write_host(v.data, v.bytes);
+  for (int layer = 0; layer < cfg.layers; ++layer) {
+    const std::string p = lm + "layers." + std::to_string(layer) + ".";
+    for (const char* suf : norm_sufs) write_host_view(writer, src, p + suf);
+    for (int pi = 0; pi < 4; ++pi) {
+      const FusedProjSpec& sp = projs[std::size_t(pi)];
+      dequant_fused_proj(src, cfg, p, pi, d_stage, d_scale, d_f32, stream, true);
+      const linear::Weight out_w = linear::nvfp4::place_weight(d_nvfp4, sp.rows, sp.cols, hadamard, false);
+      linear::nvfp4::quantize_weight(d_f32, out_w, stream, search_4over6);
+      linear::nvfp4::unpack_weight_scales(out_w.block_scale, d_scales_lin, sp.rows, sp.cols, stream);
+      writer.write_dev(out_w.codes, std::size_t(sp.rows) * (sp.cols / 2), stream);
+      writer.write_dev(d_scales_lin, std::size_t(sp.rows) * (sp.cols / linear::nvfp4::k_block_elems), stream);
+      writer.write_dev(out_w.scale, sizeof(float), stream);
     }
-    dequant_src(p + "self_attn.q_proj", q, hidden, d_f32);
-    dequant_src(p + "self_attn.k_proj", kv, hidden, d_f32 + std::size_t(q) * hidden);
-    dequant_src(p + "self_attn.v_proj", kv, hidden, d_f32 + std::size_t(q + kv) * hidden);
-    quant_and_write(qkv_rows, hidden);
-
-    dequant_src(p + "self_attn.o_proj", hidden, q, d_f32);
-    quant_and_write(hidden, q);
-
-    dequant_src(p + "mlp.gate_proj", ffn, hidden, d_f32);
-    dequant_src(p + "mlp.up_proj", ffn, hidden, d_f32 + std::size_t(ffn) * hidden);
-    quant_and_write(2 * ffn, hidden);
-
-    dequant_src(p + "mlp.down_proj", hidden, ffn, d_f32);
-    quant_and_write(hidden, ffn);
-
-    if ((layer + 1) % 10 == 0) {
-      const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      log("text_nvfp4", std::format("exporting [{}/{}] ({:.1f} s)", layer + 1, layers, sec));
-    }
+    log_export_progress("text_nvfp4", layer, cfg.layers, t0);
   }
 
   gpu::sync_setup(stream);
   writer.finish();
-  detail::release_mapped_pages(src.mapped());
+  release_checkpoint_pages(src);
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  const double gb = double(fs::file_size(out_path)) / 1e9;
   log("text_nvfp4", std::format("exported self-contained ({:.2f} GB · hadamard={} · search={} · {:.2f} s · {})",
-                                gb, hadamard == linear::nvfp4::k_block_elems ? "16" : "none",
+                                double(fs::file_size(out_path)) / 1e9,
+                                hadamard == linear::nvfp4::k_block_elems ? "16" : "none",
                                 search_4over6 ? "4over6" : "absmax", sec, out_path.string()));
 }
 

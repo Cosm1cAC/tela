@@ -51,8 +51,8 @@ void exec(const Linear& lin, Ctx& c, const LinearCall& call, const LinearHooks& 
                                                  lin.in_features(), lin.w));
     auto y_tmp = need_y_tmp ? c.alloc<__nv_bfloat16>(n, lin.out_features()) : Tensor<__nv_bfloat16>{};
     auto br_ws = lin.has_branch()
-                     ? c.alloc_ws(lora::branch_scratch_bytes(lin.branch, n, lin.in_features(),
-                                                             linear::Input::plain, fuse_gate))
+                     ? c.alloc_ws(lora::branch_scratch_bytes(lin.branch, n, lin.in_features(), linear::Input::plain,
+                                                             fuse_gate, lin.out_features()))
                      : Workspace{};
     if (c.is_measuring()) continue;
     const auto in = detail::prep_linear_in(lin, c, call.norm_mode, nullptr, call.ada, call.x_in,
@@ -171,9 +171,11 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
     if (!plain.has_data())
       throw std::invalid_argument("Linear: branch LoRA requires CodedTensor::plain");
     if (cg)
-      lora::branch_gate(lin.branch, in_kind, plain.data, n, lin.in_features(), cg->raw(), br_ws.data, c.stream);
+      lora::branch_gate(lin.branch, in_kind, plain.data, n, lin.in_features(), cg->raw(), br_ws.data, c.stream,
+                        lin.out_features());
     else
-      lora::branch(lin.branch, in_kind, plain.data, n, lin.in_features(), dst.data, br_ws.data, c.stream);
+      lora::branch(lin.branch, in_kind, plain.data, n, lin.in_features(), dst.data, br_ws.data, c.stream,
+                   lin.out_features());
   };
   if (out_mode == OutMode::add_gate) {
     const Gate cg = gate_out->slice(local, n);
@@ -349,8 +351,9 @@ void Linear::forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y
     throw std::invalid_argument("Linear::forward_coded: shape or format mismatch");
   if (x.rows <= 0) return;
   auto tmp = c.scope();
-  auto br_ws = has_branch() ? c.alloc_ws(lora::branch_scratch_bytes(branch, x.rows, x.cols, x.plain_kind, false))
-                            : Workspace{};
+  auto br_ws = has_branch()
+                   ? c.alloc_ws(lora::branch_scratch_bytes(branch, x.rows, x.cols, x.plain_kind, false, out_features()))
+                   : Workspace{};
   if (c.is_measuring()) return;
   detail::finish_linear_out(*this, c, detail::OutMode::write_y, x.view(), x.plain, x.plain_kind,
                             br_ws, y, {}, nullptr, {}, false, nullptr, nullptr, 0, 0, 0, 0, x.rows);

@@ -1,6 +1,6 @@
 #include "check.h"
 #include "core/safetensors.h"
-#include "engine/options.h"
+#include "models/h3/options.h"
 #include "models/qwen3vl/qwen3vl.h"
 
 #include <cuda_bf16.h>
@@ -23,28 +23,29 @@ namespace fs = std::filesystem;
 using check::require;
 
 void check_slot_layout_and_views() {
-  const std::size_t i8_bytes = te::layer_slot_bytes(te::WeightPrecision::int8);
-  const std::size_t w4_bytes = te::layer_slot_bytes(te::WeightPrecision::int4);
-  const std::size_t g256_r0 = te::layer_slot_bytes(te::WeightPrecision::w4a8, 256, 0, true);
-  const std::size_t g256_r32 = te::layer_slot_bytes(te::WeightPrecision::w4a8, 256, 32, true);
-  const std::size_t g128_r32 = te::layer_slot_bytes(te::WeightPrecision::w4a8, 128, 32, true);
+  const te::Config cfg = te::Config::qwen3vl_32b();
+  const std::size_t i8_bytes = te::layer_slot_bytes(te::WeightPrecision::int8, cfg);
+  const std::size_t w4_bytes = te::layer_slot_bytes(te::WeightPrecision::int4, cfg);
+  const std::size_t g256_r0 = te::layer_slot_bytes(te::WeightPrecision::w4a8, cfg, 256, 0, true);
+  const std::size_t g256_r32 = te::layer_slot_bytes(te::WeightPrecision::w4a8, cfg, 256, 32, true);
+  const std::size_t g128_r32 = te::layer_slot_bytes(te::WeightPrecision::w4a8, cfg, 128, 32, true);
   require(g256_r0 < g256_r32 && g256_r32 < g128_r32, "W4A8 slot bytes must grow with rank and finer group size");
   require(g128_r32 < w4_bytes && w4_bytes < i8_bytes, "W4A8 slot bytes must stay below W4A16 and INT8");
 
   std::vector<std::byte> dummy(g256_r32);
-  const te::LayerW4A8 l = te::layer_w4a8_at(dummy.data(), 256, 32, true);
-  require(l.qkv.rows == te::qkv_rows && l.qkv.cols == te::hidden && l.qkv.group_size == 256 && l.qkv.rank == 32,
+  const te::LayerW4A8 l = te::layer_w4a8_at(dummy.data(), 256, 32, true, true, cfg);
+  require(l.qkv.rows == cfg.qkv_rows() && l.qkv.cols == cfg.hidden && l.qkv.group_size == 256 && l.qkv.rank == 32,
           "qkv W4A8 view mismatch");
-  require(l.o.rows == te::hidden && l.o.cols == te::q_heads * te::head_dim, "o W4A8 view mismatch");
-  require(l.gate_up.rows == 2 * te::ffn && l.gate_up.cols == te::hidden, "gate_up W4A8 view mismatch");
-  require(l.down.rows == te::hidden && l.down.cols == te::ffn, "down W4A8 view mismatch");
+  require(l.o.rows == cfg.hidden && l.o.cols == cfg.q_dim(), "o W4A8 view mismatch");
+  require(l.gate_up.rows == 2 * cfg.ffn && l.gate_up.cols == cfg.hidden, "gate_up W4A8 view mismatch");
+  require(l.down.rows == cfg.hidden && l.down.cols == cfg.ffn, "down W4A8 view mismatch");
   require(l.qkv.codes != nullptr && l.qkv.w_scale != nullptr && l.qkv.lora_up != nullptr &&
               l.qkv.lora_down != nullptr && l.qkv.smooth_scale != nullptr,
           "W4A8 r=32 smooth pointers must be populated");
   require(l.ln1 != nullptr && l.ln2 != nullptr && l.q_norm != nullptr && l.k_norm != nullptr,
           "W4A8 norm pointers must be populated");
 
-  const te::LayerW4A8 l0 = te::layer_w4a8_at(dummy.data(), 256, 0, false);
+  const te::LayerW4A8 l0 = te::layer_w4a8_at(dummy.data(), 256, 0, false, true, cfg);
   require(l0.qkv.rank == 0 && l0.qkv.lora_up == nullptr && l0.qkv.lora_down == nullptr &&
               l0.qkv.smooth_scale == nullptr,
           "W4A8 r=0 no-smooth optional pointers must be null");
@@ -106,32 +107,33 @@ void check_embed_i8_scale_shapes_and_auto_pick() {
     std::ofstream f(p, std::ios::binary);
     f << "x";
   };
-  require(engine::find_default_text_encoder(dir) == engine::k_text_int8_file,
+  require(model::find_default_text_encoder(dir) == model::k_text_int8_file,
           "empty models dir must fall back to INT8 filename");
-  const fs::path i8_file = dir / "text_encoders" / engine::k_text_int8_file;
+  const fs::path i8_file = dir / "text_encoders" / model::k_text_int8_file;
   touch(i8_file);
-  require(engine::find_default_text_encoder(dir) == i8_file, "INT8-only models dir must pick INT8");
-  const fs::path w4_file = dir / "text_encoders" / engine::k_text_w4a8_file;
+  require(model::find_default_text_encoder(dir) == i8_file, "INT8-only models dir must pick INT8");
+  const fs::path w4_file = dir / "text_encoders" / model::k_text_w4a8_file;
   touch(w4_file);
-  require(engine::find_default_text_encoder(dir) == w4_file, "installed W4A8 must take priority over INT8");
+  require(model::find_default_text_encoder(dir) == w4_file, "installed W4A8 must take priority over INT8");
 
   const fs::path root_tela = dir / "root_tela";
   const fs::path root_comfy = dir / "root_comfy";
   fs::create_directories(root_tela / "text_encoders");
   fs::create_directories(root_comfy / "text_encoders");
   const parse::ModelRoot roots[2] = {{root_tela, "tela"}, {root_comfy, "comfyui"}};
-  const fs::path tela_i8 = root_tela / "text_encoders" / engine::k_text_int8_file;
-  const fs::path comfy_w4 = root_comfy / "text_encoders" / engine::k_text_w4a8_file;
-  const fs::path tela_w4 = root_tela / "text_encoders" / engine::k_text_w4a8_file;
+  const fs::path tela_i8 = root_tela / "text_encoders" / model::k_text_int8_file;
+  const fs::path comfy_w4 = root_comfy / "text_encoders" / model::k_text_w4a8_file;
+  const fs::path tela_w4 = root_tela / "text_encoders" / model::k_text_w4a8_file;
   touch(tela_i8);
-  require(engine::find_default_text_encoder(roots) == tela_i8, "multi-root INT8-only must pick tela root");
+  require(model::find_default_text_encoder(roots) == tela_i8, "multi-root INT8-only must pick tela root");
   touch(comfy_w4);
-  require(engine::find_default_text_encoder(roots) == comfy_w4, "W4A8 in comfyui root must beat INT8 in tela root");
+  require(model::find_default_text_encoder(roots) == comfy_w4, "W4A8 in comfyui root must beat INT8 in tela root");
   touch(tela_w4);
-  require(engine::find_default_text_encoder(roots) == tela_w4, "W4A8 in tela root must beat W4A8 in comfyui root");
+  require(model::find_default_text_encoder(roots) == tela_w4, "W4A8 in tela root must beat W4A8 in comfyui root");
 
+  const te::Config cfg = te::Config::qwen3vl_32b();
   const fs::path tok_dir = check::repo("native/assets/qwen2-tokenizer");
-  const std::vector<std::int8_t> embed_codes(std::size_t(4) * te::hidden, 10);
+  const std::vector<std::int8_t> embed_codes(std::size_t(4) * cfg.hidden, 10);
   const float scalar_scale = 0.05f;
   const std::vector<float> row_scales = {0.01f, 0.02f, 0.03f, 0.04f};
   const std::vector<float> bad_scales = {0.01f, 0.02f};
@@ -140,7 +142,7 @@ void check_embed_i8_scale_shapes_and_auto_pick() {
                               std::size_t scale_count) {
     const std::vector<std::pair<std::string, TensorView>> tensors = {
         {"model.embed_tokens.weight",
-         {Dtype::i8, {4, te::hidden}, reinterpret_cast<const std::byte*>(embed_codes.data()), embed_codes.size()}},
+         {Dtype::i8, {4, cfg.hidden}, reinterpret_cast<const std::byte*>(embed_codes.data()), embed_codes.size()}},
         {"model.embed_tokens.weight_scale",
          {Dtype::f32, scale_shape, reinterpret_cast<const std::byte*>(scale_ptr), scale_count * sizeof(float)}},
     };
@@ -157,7 +159,9 @@ void check_embed_i8_scale_shapes_and_auto_pick() {
   write_embed_only(bad_row, {2, 1}, bad_scales.data(), bad_scales.size());
 
   const auto expect_past_embed = [&](const fs::path& p, const char* label) {
-    const std::string err = check::error_of([&] { (void)te::open(p, tok_dir, te::WeightPrecision::int8); });
+    const std::string err = check::error_of([&] {
+      (void)te::open(p, tok_dir, te::OpenOptions{.precision = te::WeightPrecision::int8});
+    });
     require(!err.empty(), std::string(label) + ": incomplete checkpoint must still fail downstream");
     require(err.find("embed_tokens") == std::string::npos,
             std::string(label) + ": valid INT8 embed_tokens rejected: " + err);
@@ -166,7 +170,9 @@ void check_embed_i8_scale_shapes_and_auto_pick() {
   expect_past_embed(scalar_1d, "scalar [1] scale");
   expect_past_embed(per_row, "per-row [vocab, 1] scale");
 
-  const std::string bad_err = check::error_of([&] { (void)te::open(bad_row, tok_dir, te::WeightPrecision::int8); });
+  const std::string bad_err = check::error_of([&] {
+    (void)te::open(bad_row, tok_dir, te::OpenOptions{.precision = te::WeightPrecision::int8});
+  });
   require(bad_err.find("embed_tokens.weight_scale") != std::string::npos,
           "mismatched embed_tokens.weight_scale must fail validation, got: " + bad_err);
 

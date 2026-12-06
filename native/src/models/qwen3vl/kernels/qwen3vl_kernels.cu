@@ -9,15 +9,15 @@
 #include "models/qwen3vl/qwen3vl.h"
 
 #include <stdexcept>
+#include <string>
 
 namespace h3::text_encoder {
 namespace {
 
 constexpr int k_block_threads = 256;
-constexpr int k_vision_half_dim = k_vision_head_dim / 2;
 
 template <Scatter Op>
-__global__ void scatter_rows(float* h, const __nv_bfloat16* features, const std::int32_t* rows) {
+__global__ void scatter_rows(float* h, const __nv_bfloat16* features, const std::int32_t* rows, int hidden) {
   const int i = blockIdx.x;
   const int row = rows[i];
   if (row < 0) return;
@@ -34,135 +34,206 @@ __global__ void scatter_rows(float* h, const __nv_bfloat16* features, const std:
   }
 }
 
-// 10 warps = 20 half-warps = hidden/256; single pass over FP32 h, 21.8 KB SMEM, 0 spills.
-__global__ void __launch_bounds__(320, 4)
-rms_norm_quantize_int8_kernel(const float* __restrict__ x, const __nv_bfloat16* __restrict__ weight, float eps,
-                              std::int8_t* __restrict__ codes, float* __restrict__ scale) {
-  static_assert(hidden == 20 * 256);
-  constexpr int k_warps = 10, k_hw = k_warps * 2;
-  __shared__ float warp_red[k_warps];
-  __shared__ float scratch[k_hw * linear::k_convrot_group16_smem_stride];
-
-  const int row = int(blockIdx.x);
-  const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
-  const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
-  const unsigned half_mask = (sub == 0) ? 0x0000ffffu : 0xffff0000u;
-  const int col = hw * 256 + 16 * t;
-  const std::uint64_t pf = l2::policy<l2::Evict::first>();
-  const std::uint64_t pl = l2::policy<l2::Evict::last>();
-
-  const float* row_in = x + std::size_t(row) * hidden + col;
-  float v[16];
-  float ss = 0.0f;
+template <int Warps>
+__device__ __forceinline__ float block_reduce_sum(float val, float* warp_red, int warp, int lane) {
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const uint4 raw = l2::ld_stream<l2::Evict::first>(row_in + i * 4, pf);
-    const float4 f = *reinterpret_cast<const float4*>(&raw);
-    v[4 * i + 0] = f.x; v[4 * i + 1] = f.y; v[4 * i + 2] = f.z; v[4 * i + 3] = f.w;
-    ss = fmaf(f.x, f.x, ss);
-    ss = fmaf(f.y, f.y, ss);
-    ss = fmaf(f.z, f.z, ss);
-    ss = fmaf(f.w, f.w, ss);
-  }
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-  if (lane == 0) warp_red[warp] = ss;
+  for (int off = 16; off > 0; off >>= 1) val += __shfl_xor_sync(0xffffffffu, val, off);
+  if (lane == 0) warp_red[warp] = val;
   __syncthreads();
   float tot = 0.0f;
 #pragma unroll
-  for (int w = 0; w < k_warps; ++w) tot += warp_red[w];
-  const float inv = rsqrtf(tot * (1.0f / float(hidden)) + eps);
+  for (int w = 0; w < Warps; ++w) tot += warp_red[w];
+  return tot;
+}
 
-  const uint4 w0 = l2::ld_cached<l2::Evict::last>(weight + col, pl);
-  const uint4 w1 = l2::ld_cached<l2::Evict::last>(weight + col + 8, pl);
-  const auto* wp0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
-  const auto* wp1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
+template <int Warps>
+__device__ __forceinline__ float block_reduce_max(float val, float* warp_red, int warp, int lane) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, off));
+  if (lane == 0) warp_red[warp] = val;
+  __syncthreads();
+#pragma unroll
+  for (int w = 0; w < Warps; ++w) val = fmaxf(val, warp_red[w]);
+  return val;
+}
+
+template <bool Stream>
+__device__ __forceinline__ float load16_ss(const float* src, std::uint64_t pf, float (&v)[16]) {
+  float ss = 0.0f;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    const float2 f0 = __bfloat1622float2(wp0[i]);
-    const float2 f1 = __bfloat1622float2(wp1[i]);
-    const float2 n0 = __bfloat1622float2(__floats2bfloat162_rn(v[2 * i] * inv * f0.x, v[2 * i + 1] * inv * f0.y));
-    const float2 n1 = __bfloat1622float2(__floats2bfloat162_rn(v[8 + 2 * i] * inv * f1.x, v[8 + 2 * i + 1] * inv * f1.y));
-    v[2 * i] = n0.x; v[2 * i + 1] = n0.y;
-    v[8 + 2 * i] = n1.x; v[8 + 2 * i + 1] = n1.y;
+    float4 f;
+    if constexpr (Stream) {
+      const uint4 raw = l2::ld_stream<l2::Evict::first>(src + i * 4, pf);
+      f = *reinterpret_cast<const float4*>(&raw);
+    } else {
+      f = *reinterpret_cast<const float4*>(src + i * 4);
+    }
+    v[4 * i + 0] = f.x, v[4 * i + 1] = f.y, v[4 * i + 2] = f.z, v[4 * i + 3] = f.w;
+    ss = fmaf(f.x, f.x, fmaf(f.y, f.y, fmaf(f.z, f.z, fmaf(f.w, f.w, ss))));
   }
+  return ss;
+}
 
-  linear::rotate_group16(v, scratch + hw * linear::k_convrot_group16_smem_stride, t, half_mask);
+__device__ __forceinline__ void rms_scale16_bf16(const float (&v)[16], const __nv_bfloat16* weight, float inv,
+                                                 std::uint64_t pl, uint4& o0, uint4& o1) {
+  const uint4 w0 = l2::ld_cached<l2::Evict::last>(weight, pl);
+  const uint4 w1 = l2::ld_cached<l2::Evict::last>(weight + 8, pl);
+  const auto *wp0 = reinterpret_cast<const __nv_bfloat162*>(&w0), *wp1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
+  auto *op0 = reinterpret_cast<__nv_bfloat162*>(&o0), *op1 = reinterpret_cast<__nv_bfloat162*>(&o1);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f0 = __bfloat1622float2(wp0[i]), f1 = __bfloat1622float2(wp1[i]);
+    op0[i] = __floats2bfloat162_rn(v[2 * i] * inv * f0.x, v[2 * i + 1] * inv * f0.y);
+    op1[i] = __floats2bfloat162_rn(v[8 + 2 * i] * inv * f1.x, v[8 + 2 * i + 1] * inv * f1.y);
+  }
+}
+
+__device__ __forceinline__ void rms_scale16_rot(float (&v)[16], const __nv_bfloat16* weight, float inv,
+                                                std::uint64_t pl, float* smem_rot, int t, unsigned half_mask) {
+  uint4 o0, o1;
+  rms_scale16_bf16(v, weight, inv, pl, o0, o1);
+  const auto *op0 = reinterpret_cast<const __nv_bfloat162*>(&o0), *op1 = reinterpret_cast<const __nv_bfloat162*>(&o1);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 n0 = __bfloat1622float2(op0[i]), n1 = __bfloat1622float2(op1[i]);
+    v[2 * i] = n0.x, v[2 * i + 1] = n0.y, v[8 + 2 * i] = n1.x, v[8 + 2 * i + 1] = n1.y;
+  }
+  linear::rotate_group16(v, smem_rot, t, half_mask);
+}
+
+__device__ __forceinline__ void quant16_store(const float (&v)[16], float inv_s, std::int8_t* dst, std::uint64_t pf) {
+  std::int8_t out[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j)
+    out[j] = static_cast<std::int8_t>(fminf(127.0f, fmaxf(-127.0f, rintf(v[j] * inv_s))));
+  l2::st16<l2::Evict::first>(dst, *reinterpret_cast<const uint4*>(out), pf);
+}
+
+// Hidden/512 warps = Hidden/256 half-warps; single pass over FP32 h, 0 register spills.
+template <int Hidden>
+__global__ void __launch_bounds__(Hidden / 16, 4)
+rms_norm_quantize_int8_kernel(const float* __restrict__ x, const __nv_bfloat16* __restrict__ weight, float eps,
+                              std::int8_t* __restrict__ codes, float* __restrict__ scale) {
+  static_assert(Hidden % 512 == 0);
+  constexpr int k_warps = Hidden / 512, k_hw = k_warps * 2;
+  __shared__ float warp_red[k_warps];
+  __shared__ float scratch[k_hw * linear::k_convrot_group16_smem_stride];
+
+  const int row = int(blockIdx.x), tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub, col = hw * 256 + 16 * t;
+  const unsigned half_mask = (sub == 0) ? 0x0000ffffu : 0xffff0000u;
+  const std::uint64_t pf = l2::policy<l2::Evict::first>(), pl = l2::policy<l2::Evict::last>();
+
+  float v[16];
+  const float tot = block_reduce_sum<k_warps>(load16_ss<true>(x + std::size_t(row) * Hidden + col, pf, v),
+                                              warp_red, warp, lane);
+  const float inv = rsqrtf(tot * (1.0f / float(Hidden)) + eps);
+  rms_scale16_rot(v, weight + col, inv, pl, scratch + hw * linear::k_convrot_group16_smem_stride, t, half_mask);
 
   float peak = 0.0f;
 #pragma unroll
   for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[j]));
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, off));
-  if (lane == 0) warp_red[warp] = peak;
-  __syncthreads();
-#pragma unroll
-  for (int w = 0; w < k_warps; ++w) peak = fmaxf(peak, warp_red[w]);
-  const float top = fmaxf(peak, 1e-30f), inv_s = 127.0f / top;
+  const float top = fmaxf(block_reduce_max<k_warps>(peak, warp_red, warp, lane), 1e-30f);
   if (tid == 0) scale[row] = top / 127.0f;
-
-  std::int8_t out[16];
-#pragma unroll
-  for (int j = 0; j < 16; ++j) out[j] = static_cast<std::int8_t>(fminf(127.0f, fmaxf(-127.0f, rintf(v[j] * inv_s))));
-  l2::st16<l2::Evict::first>(codes + std::size_t(row) * hidden + col, *reinterpret_cast<const uint4*>(out), pf);
+  quant16_store(v, 127.0f / top, codes + std::size_t(row) * Hidden + col, pf);
 }
 
-// 10 warps = 320 threads x 16 elems = hidden(5120); single pass over FP32 h, 40 B SMEM, 0 spills.
-__global__ void __launch_bounds__(320, 4)
+// 8 warps = 16 half-warps generic fallback for any hidden % 256 == 0, 17.5 KB SMEM, 0 spills.
+__global__ void __launch_bounds__(k_block_threads, 2)
+rms_norm_quantize_int8_generic_kernel(const float* __restrict__ x, const __nv_bfloat16* __restrict__ weight, int hidden,
+                                      float eps, std::int8_t* __restrict__ codes, float* __restrict__ scale) {
+  constexpr int k_warps = 8, k_hw = k_warps * 2;
+  __shared__ float warp_red[k_warps];
+  __shared__ float scratch[k_hw * linear::k_convrot_group16_smem_stride];
+
+  const int row = int(blockIdx.x), tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const int sub = lane >> 4, t = lane & 15, local_hw = warp * 2 + sub, num_hw = hidden >> 8;
+  const unsigned half_mask = (sub == 0) ? 0x0000ffffu : 0xffff0000u;
+  const std::uint64_t pf = l2::policy<l2::Evict::first>(), pl = l2::policy<l2::Evict::last>();
+  const float* row_base = x + std::size_t(row) * hidden;
+
+  float ss = 0.0f;
+  for (int c = tid * 4; c < hidden; c += k_block_threads * 4) {
+    const float4 f = *reinterpret_cast<const float4*>(row_base + c);
+    ss = fmaf(f.x, f.x, fmaf(f.y, f.y, fmaf(f.z, f.z, fmaf(f.w, f.w, ss))));
+  }
+  const float inv = rsqrtf(block_reduce_sum<k_warps>(ss, warp_red, warp, lane) * (1.0f / float(hidden)) + eps);
+  float* smem_rot = scratch + local_hw * linear::k_convrot_group16_smem_stride;
+
+  float peak = 0.0f;
+  for (int base_hw = 0; base_hw < num_hw; base_hw += k_hw) {
+    if (const int hw = base_hw + local_hw; hw < num_hw) {
+      const int col = hw * 256 + 16 * t;
+      float v[16];
+      (void)load16_ss<false>(row_base + col, pf, v);
+      rms_scale16_rot(v, weight + col, inv, pl, smem_rot, t, half_mask);
+#pragma unroll
+      for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[j]));
+    }
+  }
+  const float top = fmaxf(block_reduce_max<k_warps>(peak, warp_red, warp, lane), 1e-30f), inv_s = 127.0f / top;
+  if (tid == 0) scale[row] = top / 127.0f;
+
+  for (int base_hw = 0; base_hw < num_hw; base_hw += k_hw) {
+    if (const int hw = base_hw + local_hw; hw < num_hw) {
+      const int col = hw * 256 + 16 * t;
+      float v[16];
+      (void)load16_ss<false>(row_base + col, pf, v);
+      rms_scale16_rot(v, weight + col, inv, pl, smem_rot, t, half_mask);
+      quant16_store(v, inv_s, codes + std::size_t(row) * hidden + col, pf);
+    }
+  }
+}
+
+// Hidden/512 warps x 16 elems = Hidden; single pass over FP32 h, 0 register spills.
+template <int Hidden>
+__global__ void __launch_bounds__(Hidden / 16, 4)
 rms_norm_f32_to_bf16_kernel(const float* __restrict__ x, const __nv_bfloat16* __restrict__ weight, float eps,
                             __nv_bfloat16* __restrict__ out) {
-  static_assert(hidden == 320 * 16);
-  constexpr int k_warps = 10;
+  static_assert(Hidden % 512 == 0);
+  constexpr int k_warps = Hidden / 512;
   __shared__ float warp_red[k_warps];
 
-  const int row = int(blockIdx.x);
-  const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
-  const int col = tid * 16;
-  const std::uint64_t pf = l2::policy<l2::Evict::first>();
-  const std::uint64_t pl = l2::policy<l2::Evict::last>();
+  const int row = int(blockIdx.x), tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31, col = tid * 16;
+  const std::uint64_t pf = l2::policy<l2::Evict::first>(), pl = l2::policy<l2::Evict::last>();
 
-  const float* row_in = x + std::size_t(row) * hidden + col;
   float v[16];
-  float ss = 0.0f;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const uint4 raw = l2::ld_stream<l2::Evict::first>(row_in + i * 4, pf);
-    const float4 f = *reinterpret_cast<const float4*>(&raw);
-    v[4 * i + 0] = f.x;
-    v[4 * i + 1] = f.y;
-    v[4 * i + 2] = f.z;
-    v[4 * i + 3] = f.w;
-    ss = fmaf(f.x, f.x, ss);
-    ss = fmaf(f.y, f.y, ss);
-    ss = fmaf(f.z, f.z, ss);
-    ss = fmaf(f.w, f.w, ss);
-  }
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-  if (lane == 0) warp_red[warp] = ss;
-  __syncthreads();
-  float tot = 0.0f;
-#pragma unroll
-  for (int w = 0; w < k_warps; ++w) tot += warp_red[w];
-  const float inv = rsqrtf(tot * (1.0f / float(hidden)) + eps);
-
-  const uint4 w0 = l2::ld_cached<l2::Evict::last>(weight + col, pl);
-  const uint4 w1 = l2::ld_cached<l2::Evict::last>(weight + col + 8, pl);
-  const auto* wp0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
-  const auto* wp1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
+  const float tot = block_reduce_sum<k_warps>(load16_ss<true>(x + std::size_t(row) * Hidden + col, pf, v),
+                                              warp_red, warp, lane);
   uint4 o0, o1;
-  auto* op0 = reinterpret_cast<__nv_bfloat162*>(&o0);
-  auto* op1 = reinterpret_cast<__nv_bfloat162*>(&o1);
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const float2 f0 = __bfloat1622float2(wp0[i]);
-    const float2 f1 = __bfloat1622float2(wp1[i]);
-    op0[i] = __floats2bfloat162_rn(v[2 * i] * inv * f0.x, v[2 * i + 1] * inv * f0.y);
-    op1[i] = __floats2bfloat162_rn(v[8 + 2 * i] * inv * f1.x, v[8 + 2 * i + 1] * inv * f1.y);
-  }
-  __nv_bfloat16* row_out = out + std::size_t(row) * hidden + col;
+  rms_scale16_bf16(v, weight + col, rsqrtf(tot * (1.0f / float(Hidden)) + eps), pl, o0, o1);
+  __nv_bfloat16* row_out = out + std::size_t(row) * Hidden + col;
   l2::st16<l2::Evict::first>(row_out, o0, pf);
   l2::st16<l2::Evict::first>(row_out + 8, o1, pf);
+}
+
+__global__ void __launch_bounds__(k_block_threads, 4)
+rms_norm_f32_to_bf16_generic_kernel(const float* __restrict__ x, const __nv_bfloat16* __restrict__ weight, int hidden,
+                                    float eps, __nv_bfloat16* __restrict__ out) {
+  constexpr int k_warps = 8;
+  __shared__ float warp_red[k_warps];
+
+  const int row = int(blockIdx.x), tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const std::uint64_t pf = l2::policy<l2::Evict::first>(), pl = l2::policy<l2::Evict::last>();
+  const float* row_base = x + std::size_t(row) * hidden;
+  __nv_bfloat16* out_base = out + std::size_t(row) * hidden;
+
+  float ss = 0.0f;
+  for (int col = tid * 16; col < hidden; col += k_block_threads * 16) {
+    float tmp[16];
+    ss += load16_ss<false>(row_base + col, pf, tmp);
+  }
+  const float inv = rsqrtf(block_reduce_sum<k_warps>(ss, warp_red, warp, lane) * (1.0f / float(hidden)) + eps);
+
+  for (int col = tid * 16; col < hidden; col += k_block_threads * 16) {
+    float v[16];
+    (void)load16_ss<false>(row_base + col, pf, v);
+    uint4 o0, o1;
+    rms_scale16_bf16(v, weight + col, inv, pl, o0, o1);
+    l2::st16<l2::Evict::first>(out_base + col, o0, pf);
+    l2::st16<l2::Evict::first>(out_base + col + 8, o1, pf);
+  }
 }
 
 __global__ void accumulate_col_sq_bf16_kernel(const __nv_bfloat16* __restrict__ x, int rows, int cols,
@@ -303,9 +374,9 @@ unpack_w4g32_kernel(const std::uint32_t* __restrict__ codes, const std::uint16_t
   out[tid] = make_uint2(w0, w1);
 }
 
-__global__ void __launch_bounds__(head_dim)
+__global__ void __launch_bounds__(k_head_dim)
 reduce_prompt_attn_kernel(const __nv_bfloat16* __restrict__ clip_qkv, const __nv_bfloat16* __restrict__ prefix_k,
-                          int cached_rows, int prompt_begin, int q_stride, int q_samples,
+                          int cached_rows, int prompt_begin, int q_stride, int q_samples, int q_heads, int kv_heads,
                           float* __restrict__ out_attn) {
   const int q_idx = blockIdx.x;
   const int h = blockIdx.y;
@@ -313,16 +384,17 @@ reduce_prompt_attn_kernel(const __nv_bfloat16* __restrict__ clip_qkv, const __nv
   const int q_row = prompt_begin + q_idx * q_stride;
   const int kv_h = h / (q_heads / kv_heads);
   const int max_k = cached_rows + q_row;
+  const int qkv_rows = (q_heads + 2 * kv_heads) * k_head_dim;
 
-  const float scale = rsqrtf(float(head_dim));
-  const float qv = __bfloat162float(clip_qkv[std::size_t(q_row) * qkv_rows + h * head_dim + d]) * scale;
-  const __nv_bfloat16* pk_head = prefix_k + std::size_t(kv_h) * cached_rows * head_dim;
-  const __nv_bfloat16* ck_base = clip_qkv + (q_heads + kv_h) * head_dim;
+  const float scale = rsqrtf(float(k_head_dim));
+  const float qv = __bfloat162float(clip_qkv[std::size_t(q_row) * qkv_rows + h * k_head_dim + d]) * scale;
+  const __nv_bfloat16* pk_head = prefix_k + std::size_t(kv_h) * cached_rows * k_head_dim;
+  const __nv_bfloat16* ck_base = clip_qkv + (q_heads + kv_h) * k_head_dim;
 
   __shared__ float warp_sum[4];
   auto dot_key = [&](int k) -> float {
     const float kv = (k < cached_rows)
-                         ? __bfloat162float(pk_head[std::size_t(k) * head_dim + d])
+                         ? __bfloat162float(pk_head[std::size_t(k) * k_head_dim + d])
                          : __bfloat162float(ck_base[std::size_t(k - cached_rows) * qkv_rows + d]);
     float s = qv * kv;
     for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
@@ -363,13 +435,15 @@ __device__ int find_span(const std::int32_t* segs, int span_count, int r) {
   return lo;
 }
 
-__device__ void patch_yx(int local_r, int grid_w, int& py, int& px) {
-  const int mw_blocks = grid_w >> 1;
-  const int b = local_r >> 2;
+__device__ void patch_yx(int local_r, int grid_w, int spatial_merge, int& py, int& px) {
+  const int m2 = spatial_merge * spatial_merge;
+  const int mw_blocks = grid_w / spatial_merge;
+  const int b = local_r / m2;
   const int bh = b / mw_blocks;
   const int bw = b % mw_blocks;
-  py = (bh << 1) + ((local_r >> 1) & 1);
-  px = (bw << 1) + (local_r & 1);
+  const int in_b = local_r % m2;
+  py = bh * spatial_merge + (in_b / spatial_merge);
+  px = bw * spatial_merge + (in_b % spatial_merge);
 }
 
 __device__ float sample_rgb(const std::uint8_t* rgb, int sh, int sw, int dh, int dw, int y, int x, int c) {
@@ -391,62 +465,73 @@ __device__ float sample_rgb(const std::uint8_t* rgb, int sh, int sw, int dh, int
 }
 
 __global__ void patchify_span_kernel(const std::uint8_t* rgb0, int h0, int w0, const std::uint8_t* rgb1, int h1, int w1,
-                                     int grid_h, int grid_w, float* out) {
+                                     int grid_h, int grid_w, int patch_size, int temporal_patch, int spatial_merge,
+                                     float* out) {
   const int r = blockIdx.x;
   int py = 0, px = 0;
-  patch_yx(r, grid_w, py, px);
-  const int y0 = py * patch;
-  const int x0 = px * patch;
-  const int dh = grid_h * patch;
-  const int dw = grid_w * patch;
+  patch_yx(r, grid_w, spatial_merge, py, px);
+  const int y0 = py * patch_size;
+  const int x0 = px * patch_size;
+  const int dh = grid_h * patch_size;
+  const int dw = grid_w * patch_size;
+  const int p2 = patch_size * patch_size;
+  const int tp2 = temporal_patch * p2;
+  const int patch_cols = 3 * tp2;
   float* row = out + std::size_t(r) * patch_cols;
 
   for (int k = threadIdx.x; k < patch_cols; k += k_block_threads) {
-    const int c = k >> 9;
-    const int t = (k >> 8) & 1;
-    const int dy = (k >> 4) & 15;
-    const int dx = k & 15;
+    const int c = k / tp2;
+    const int rem = k % tp2;
+    const int t = rem / p2;
+    const int in_p = rem % p2;
+    const int dy = in_p / patch_size;
+    const int dx = in_p % patch_size;
     const float v = (t == 0) ? sample_rgb(rgb0, h0, w0, dh, dw, y0 + dy, x0 + dx, c)
                              : sample_rgb(rgb1, h1, w1, dh, dw, y0 + dy, x0 + dx, c);
     row[k] = (v - 0.5f) * 2.0f;
   }
 }
 
-__global__ void build_rope_kernel(const std::int32_t* segs, const int2* grids, int span_count, float2* rope) {
+__global__ void build_rope_kernel(const std::int32_t* segs, const int2* grids, int span_count, int vision_half_dim,
+                                  int spatial_merge, float2* rope) {
   const int r = blockIdx.x;
   const int j = threadIdx.x;
-  if (j >= k_vision_half_dim) return;
+  if (j >= vision_half_dim) return;
   const int s = find_span(segs, span_count, r);
   int py = 0, px = 0;
-  patch_yx(r - segs[s], grids[s].y, py, px);
-  const int k = (j < k_vision_half_dim / 2) ? j : (j - k_vision_half_dim / 2);
-  const double inv = 1.0 / pow(double(k_vision_rope_theta), double(2 * k) / double(k_vision_half_dim));
-  const double angle = double(j < k_vision_half_dim / 2 ? py : px) * inv;
-  rope[std::size_t(r) * k_vision_half_dim + j] = make_float2(float(cos(angle)), float(sin(angle)));
+  patch_yx(r - segs[s], grids[s].y, spatial_merge, py, px);
+  const int quarter = vision_half_dim / 2;
+  const int k = (j < quarter) ? j : (j - quarter);
+  const double inv = 1.0 / pow(double(k_vision_rope_theta), double(2 * k) / double(vision_half_dim));
+  const double angle = double(j < quarter ? py : px) * inv;
+  rope[std::size_t(r) * vision_half_dim + j] = make_float2(float(cos(angle)), float(sin(angle)));
 }
 
 __global__ void add_pos_embed_kernel(const float* patch_out, const __nv_bfloat16* pos_table, const std::int32_t* segs,
-                                     const int2* grids, int span_count, float* x) {
+                                     const int2* grids, int span_count, int vision_hidden, int pos_grid,
+                                     int spatial_merge, float* x) {
   const int r = blockIdx.x;
   const int s = find_span(segs, span_count, r);
   const int grid_h = grids[s].x, grid_w = grids[s].y;
   int py = 0, px = 0;
-  patch_yx(r - segs[s], grid_w, py, px);
+  patch_yx(r - segs[s], grid_w, spatial_merge, py, px);
 
-  const double fy = (py == grid_h - 1) ? double(k_pos_grid - 1) : double(py) * double(k_pos_grid - 1) / double(grid_h - 1);
-  const double fx = (px == grid_w - 1) ? double(k_pos_grid - 1) : double(px) * double(k_pos_grid - 1) / double(grid_w - 1);
-  const int h0 = min(int(floor(fy)), k_pos_grid - 1), h1 = min(h0 + 1, k_pos_grid - 1);
-  const int w0 = min(int(floor(fx)), k_pos_grid - 1), w1 = min(w0 + 1, k_pos_grid - 1);
+  const double fy =
+      (grid_h <= 1 || py == grid_h - 1) ? double(pos_grid - 1) : double(py) * double(pos_grid - 1) / double(grid_h - 1);
+  const double fx =
+      (grid_w <= 1 || px == grid_w - 1) ? double(pos_grid - 1) : double(px) * double(pos_grid - 1) / double(grid_w - 1);
+  const int h0 = min(int(floor(fy)), pos_grid - 1), h1 = min(h0 + 1, pos_grid - 1);
+  const int w0 = min(int(floor(fx)), pos_grid - 1), w1 = min(w0 + 1, pos_grid - 1);
   const double dh = fy - double(h0), dw = fx - double(w0);
   const float wt00 = float((1.0 - dh) * (1.0 - dw));
   const float wt01 = float((1.0 - dh) * dw);
   const float wt10 = float(dh * (1.0 - dw));
   const float wt11 = float(dh * dw);
 
-  const auto* p00 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h0 * k_pos_grid + w0) * vision_hidden);
-  const auto* p01 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h0 * k_pos_grid + w1) * vision_hidden);
-  const auto* p10 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h1 * k_pos_grid + w0) * vision_hidden);
-  const auto* p11 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h1 * k_pos_grid + w1) * vision_hidden);
+  const auto* p00 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h0 * pos_grid + w0) * vision_hidden);
+  const auto* p01 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h0 * pos_grid + w1) * vision_hidden);
+  const auto* p10 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h1 * pos_grid + w0) * vision_hidden);
+  const auto* p11 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h1 * pos_grid + w1) * vision_hidden);
   const auto* src = reinterpret_cast<const float2*>(patch_out + std::size_t(r) * vision_hidden);
   auto* dst = reinterpret_cast<float2*>(x + std::size_t(r) * vision_hidden);
 
@@ -482,29 +567,55 @@ __global__ void widen_kernel(const __nv_bfloat16* src, float* dst, std::size_t v
 
 }
 
-void scatter(Scatter op, float* h, const __nv_bfloat16* features, const std::int32_t* rows, int count,
+void scatter(Scatter op, float* h, const __nv_bfloat16* features, const std::int32_t* rows, int count, int hidden,
              cudaStream_t stream) {
   if (count == 0) return;
-  if (op == Scatter::copy) scatter_rows<Scatter::copy><<<count, k_block_threads, 0, stream>>>(h, features, rows);
-  else scatter_rows<Scatter::add><<<count, k_block_threads, 0, stream>>>(h, features, rows);
+  if (op == Scatter::copy)
+    scatter_rows<Scatter::copy><<<count, k_block_threads, 0, stream>>>(h, features, rows, hidden);
+  else
+    scatter_rows<Scatter::add><<<count, k_block_threads, 0, stream>>>(h, features, rows, hidden);
   CUDA_CHECK(cudaGetLastError());
 }
 
-linear::Coded rms_norm_quantize_int8(const float* h, const __nv_bfloat16* weight, int rows, float eps, void* memory,
-                                     cudaStream_t stream) {
+template <class FastFn, class GenericFn>
+void dispatch_hidden(int hidden, FastFn&& fast, GenericFn&& generic) {
+  switch (hidden) {
+    case 2048: fast.template operator()<2048>(); break;
+    case 2560: fast.template operator()<2560>(); break;
+    case 3584: fast.template operator()<3584>(); break;
+    case 4096: fast.template operator()<4096>(); break;
+    case 5120: fast.template operator()<5120>(); break;
+    default: generic(); break;
+  }
+}
+
+linear::Coded rms_norm_quantize_int8(const float* h, const __nv_bfloat16* weight, int rows, int hidden, float eps,
+                                     void* memory, cudaStream_t stream) {
+  if (hidden <= 0 || (hidden % 256) != 0)
+    throw std::invalid_argument("rms_norm_quantize_int8: hidden must be a positive multiple of 256, got " +
+                                std::to_string(hidden));
   const linear::int8::CodedBuf out = linear::int8::coded_at(memory, rows, hidden);
   if (rows > 0) {
-    rms_norm_quantize_int8_kernel<<<rows, 320, 0, stream>>>(h, weight, eps, out.codes, out.scale);
+    dispatch_hidden(
+        hidden,
+        [&]<int H>() { rms_norm_quantize_int8_kernel<H><<<rows, H / 16, 0, stream>>>(h, weight, eps, out.codes, out.scale); },
+        [&] { rms_norm_quantize_int8_generic_kernel<<<rows, k_block_threads, 0, stream>>>(h, weight, hidden, eps, out.codes, out.scale); });
     CUDA_CHECK(cudaGetLastError());
   }
   return out.view();
 }
 
-void rms_norm_f32_to_bf16(const float* h, const __nv_bfloat16* weight, int rows, float eps, __nv_bfloat16* out,
-                          cudaStream_t stream) {
+void rms_norm_f32_to_bf16(const float* h, const __nv_bfloat16* weight, int rows, int hidden, float eps,
+                          __nv_bfloat16* out, cudaStream_t stream) {
   if (rows <= 0) return;
   if (!h || !weight || !out) throw std::invalid_argument("rms_norm_f32_to_bf16: null pointer");
-  rms_norm_f32_to_bf16_kernel<<<rows, 320, 0, stream>>>(h, weight, eps, out);
+  if (hidden <= 0 || (hidden % 16) != 0)
+    throw std::invalid_argument("rms_norm_f32_to_bf16: hidden must be a positive multiple of 16, got " +
+                                std::to_string(hidden));
+  dispatch_hidden(
+      hidden,
+      [&]<int H>() { rms_norm_f32_to_bf16_kernel<H><<<rows, H / 16, 0, stream>>>(h, weight, eps, out); },
+      [&] { rms_norm_f32_to_bf16_generic_kernel<<<rows, k_block_threads, 0, stream>>>(h, weight, hidden, eps, out); });
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -520,20 +631,20 @@ void dequantize_nvfp4_coded_f32(const linear::Coded& x, linear::Path path, float
   if (x.rows <= 0) return;
   if (!x.codes || !x.block_scale || !out || (path == linear::Path::base && !x.scale))
     throw std::invalid_argument("dequantize_nvfp4_coded_f32: null pointer");
-  const bool h16 = (x.hadamard == linear::nvfp4::k_block_elems);
-  if (path == linear::Path::w4a8) {
-    const int s_stride = x.scale_stride > 0 ? x.scale_stride : linear::nvfp4::mxfp8_scale_stride(x.rows);
-    const auto* codes = static_cast<const std::uint8_t*>(x.codes);
-    const auto* sfs = reinterpret_cast<const std::uint16_t*>(x.block_scale);
-    if (h16) dequantize_coded_mxfp8_kernel<true><<<x.rows, k_block_threads, 0, stream>>>(codes, sfs, out, x.cols, s_stride);
-    else dequantize_coded_mxfp8_kernel<false><<<x.rows, k_block_threads, 0, stream>>>(codes, sfs, out, x.cols, s_stride);
-  } else {
-    const int s_stride = x.scale_stride > 0 ? x.scale_stride : linear::nvfp4::scale_row_stride(x.rows);
-    const auto* codes = static_cast<const std::uint8_t*>(x.codes);
-    const auto* sfs = reinterpret_cast<const std::uint32_t*>(x.block_scale);
-    if (h16) dequantize_coded_nvfp4_kernel<true><<<x.rows, k_block_threads, 0, stream>>>(codes, sfs, x.scale, out, x.cols, s_stride);
-    else dequantize_coded_nvfp4_kernel<false><<<x.rows, k_block_threads, 0, stream>>>(codes, sfs, x.scale, out, x.cols, s_stride);
-  }
+  const auto* codes = static_cast<const std::uint8_t*>(x.codes);
+  auto launch = [&]<bool H16>() {
+    if (path == linear::Path::w4a8) {
+      const int s_stride = x.scale_stride > 0 ? x.scale_stride : linear::nvfp4::mxfp8_scale_stride(x.rows);
+      dequantize_coded_mxfp8_kernel<H16><<<x.rows, k_block_threads, 0, stream>>>(
+          codes, reinterpret_cast<const std::uint16_t*>(x.block_scale), out, x.cols, s_stride);
+    } else {
+      const int s_stride = x.scale_stride > 0 ? x.scale_stride : linear::nvfp4::scale_row_stride(x.rows);
+      dequantize_coded_nvfp4_kernel<H16><<<x.rows, k_block_threads, 0, stream>>>(
+          codes, reinterpret_cast<const std::uint32_t*>(x.block_scale), x.scale, out, x.cols, s_stride);
+    }
+  };
+  if (x.hadamard == linear::nvfp4::k_block_elems) launch.template operator()<true>();
+  else launch.template operator()<false>();
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -542,8 +653,8 @@ void dual_swiglu_f32_to_bf16(const float* gate_up, __nv_bfloat16* out, int rows,
   if (!gate_up || !out || (half_cols % 4) != 0)
     throw std::invalid_argument("dual_swiglu_f32_to_bf16: invalid pointer or half_cols");
   const std::size_t vecs = std::size_t(rows) * (half_cols / 4);
-  dual_swiglu_f32_to_bf16_kernel<<<blocks_for(vecs, k_block_threads), k_block_threads, 0, stream>>>(
-      gate_up, out, rows, half_cols);
+  dual_swiglu_f32_to_bf16_kernel<<<blocks_for(vecs, k_block_threads), k_block_threads, 0, stream>>>(gate_up, out, rows,
+                                                                                                    half_cols);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -573,38 +684,43 @@ void unpack_w4_to_i8(const std::uint8_t* codes, const std::uint16_t* params, int
 }
 
 void reduce_prompt_attn(const __nv_bfloat16* clip_qkv, const __nv_bfloat16* prefix_k, int cached_rows, int clip_rows,
-                        int prompt_begin, float* out_attn, cudaStream_t stream) {
+                        int prompt_begin, int q_heads, int kv_heads, float* out_attn, cudaStream_t stream) {
   const int prompt_len = clip_rows - prompt_begin;
   if (prompt_len <= 0 || !out_attn) return;
   const int q_stride = div_up(prompt_len, 64);
   const int q_samples = (prompt_len + q_stride - 1) / q_stride;
   dim3 grid(q_samples, q_heads);
-  reduce_prompt_attn_kernel<<<grid, head_dim, 0, stream>>>(clip_qkv, prefix_k, cached_rows, prompt_begin,
-                                                           q_stride, q_samples, out_attn);
+  reduce_prompt_attn_kernel<<<grid, k_head_dim, 0, stream>>>(clip_qkv, prefix_k, cached_rows, prompt_begin, q_stride,
+                                                             q_samples, q_heads, kv_heads, out_attn);
   CUDA_CHECK(cudaGetLastError());
 }
 
 namespace vision_ops {
 
 void patchify_span(const std::uint8_t* rgb0, int h0, int w0, const std::uint8_t* rgb1, int h1, int w1, int grid_h,
-                   int grid_w, float* out, cudaStream_t stream) {
+                   int grid_w, int patch_size, int temporal_patch, int spatial_merge, float* out, cudaStream_t stream) {
   const int patches = grid_h * grid_w;
   if (patches == 0) return;
-  patchify_span_kernel<<<patches, k_block_threads, 0, stream>>>(rgb0, h0, w0, rgb1, h1, w1, grid_h, grid_w, out);
+  patchify_span_kernel<<<patches, k_block_threads, 0, stream>>>(rgb0, h0, w0, rgb1, h1, w1, grid_h, grid_w, patch_size,
+                                                                temporal_patch, spatial_merge, out);
   CUDA_CHECK(cudaGetLastError());
 }
 
-void build_rope(const std::int32_t* segs, const int2* grids, int span_count, int patches, float2* rope,
-                cudaStream_t stream) {
+void build_rope(const std::int32_t* segs, const int2* grids, int span_count, int patches, int vision_head_dim,
+                int spatial_merge, float2* rope, cudaStream_t stream) {
   if (patches == 0) return;
-  build_rope_kernel<<<patches, 64, 0, stream>>>(segs, grids, span_count, rope);
+  const int half_dim = vision_head_dim / 2;
+  const int threads = int(round_up(std::size_t(half_dim), 32));
+  build_rope_kernel<<<patches, threads, 0, stream>>>(segs, grids, span_count, half_dim, spatial_merge, rope);
   CUDA_CHECK(cudaGetLastError());
 }
 
-void add_pos_embed(const float* patch_out, const __nv_bfloat16* pos_table, const std::int32_t* segs,
-                   const int2* grids, int span_count, int patches, float* x, cudaStream_t stream) {
+void add_pos_embed(const float* patch_out, const __nv_bfloat16* pos_table, const std::int32_t* segs, const int2* grids,
+                   int span_count, int patches, int vision_hidden, int pos_grid, int spatial_merge, float* x,
+                   cudaStream_t stream) {
   if (patches == 0) return;
-  add_pos_embed_kernel<<<patches, k_block_threads, 0, stream>>>(patch_out, pos_table, segs, grids, span_count, x);
+  add_pos_embed_kernel<<<patches, k_block_threads, 0, stream>>>(patch_out, pos_table, segs, grids, span_count,
+                                                                vision_hidden, pos_grid, spatial_merge, x);
   CUDA_CHECK(cudaGetLastError());
 }
 

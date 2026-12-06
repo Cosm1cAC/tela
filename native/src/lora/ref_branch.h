@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 namespace h3::lora {
@@ -21,6 +22,7 @@ struct RefDims {
   int ffn = 0;
   int heads = 0;
   int head_dim = 0;
+  std::string_view ref_block_prefix = "transformer_blocks.";
 
   int inner_dim() const noexcept { return heads * head_dim; }
   int qkv_dim() const noexcept { return 3 * inner_dim(); }

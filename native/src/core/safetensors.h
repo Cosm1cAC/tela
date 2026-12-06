@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <initializer_list>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -29,6 +30,7 @@ struct TensorView {
   std::vector<std::int64_t> shape;
   const std::byte* data = nullptr;
   std::size_t bytes = 0;
+  std::uint16_t shard = 0;
 };
 
 class Safetensors {
@@ -39,19 +41,28 @@ class Safetensors {
   Safetensors& operator=(const Safetensors&) = delete;
   Safetensors(Safetensors&& other) noexcept;
 
+  static std::filesystem::path resolve_checkpoint_path(const std::filesystem::path& path);
+
   bool has(std::string_view name) const;
   const TensorView& at(std::string_view name) const;
-  const os::MappedFile& mapped() const noexcept { return map_; }
+  const os::MappedFile& mapped() const;
+  std::size_t shard_count() const noexcept { return maps_.size(); }
+  const os::MappedFile& shard(std::size_t index) const;
+  std::size_t total_bytes() const noexcept;
   ByteSource slice(const TensorView& v) const noexcept;
   ByteSource slice(const void* ptr, std::size_t bytes) const noexcept;
   const std::filesystem::path& path() const noexcept { return file_; }
+  std::filesystem::path config_dir() const { return file_.parent_path(); }
   const std::vector<std::string>& names() const { return names_; }
   const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }
   void advise_dontneed(const std::byte* data = nullptr, std::size_t bytes = 0) const noexcept;
 
  private:
+  void load_shard(const std::filesystem::path& shard_path, std::uint16_t shard_idx);
+  void load_index(const std::filesystem::path& index_path);
+
   std::filesystem::path file_;
-  os::MappedFile map_;
+  std::vector<std::unique_ptr<os::MappedFile>> maps_;
   std::vector<std::string> names_;
   std::unordered_map<std::string, TensorView> tensors_;
   std::unordered_map<std::string, std::string> metadata_;

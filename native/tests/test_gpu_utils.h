@@ -3,6 +3,7 @@
 #include "check.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/ring.h"
 #include "int8_oracle.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
@@ -41,6 +42,28 @@ inline int run(const char* name, Fn&& fn) {
     fn();
   });
 }
+
+struct VramScope {
+  bool discrete = false;
+  std::size_t pins0 = 0, free0 = 0;
+
+  VramScope() : pins0(h3::Pinned::total_pinned_bytes()) {
+    int dev = 0, integrated = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
+    discrete = (integrated == 0);
+    std::size_t total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free0, &total));
+  }
+
+  void check_clean(const char* label) const {
+    check::require(h3::Pinned::total_pinned_bytes() == pins0, std::string(label) + ": pinned bytes leaked");
+    if (!discrete) return;
+    std::size_t free_now = 0, total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_now, &total));
+    check::require(free_now + (std::size_t(64) << 20) >= free0, std::string(label) + ": VRAM leaked");
+  }
+};
 
 template <class T>
 inline std::vector<T> download_vec(const void* dev_ptr, std::size_t count, cudaStream_t stream = 0) {

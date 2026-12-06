@@ -2,6 +2,7 @@
 #include "core/math.h"
 #include "core/safetensors.h"
 #include "lora/lora.h"
+#include "models/h3/lora_policy.h"
 #include "models/h3/dit.h"
 
 #include <cuda_bf16.h>
@@ -90,7 +91,7 @@ int main() {
       write_tensors(kohya_path, bufs);
 
       const std::vector<lora::File> files = {{kohya_path, 0.8f, lora::Apply::branch}};
-      const lora::Stack stack = lora::open(files, linears);
+      const lora::Stack stack = lora::open(files, linears, model::lora_policy());
       require(lora::factor_bytes(stack, lora::Apply::branch, "diffusion_model.blocks.0.attn.qkv_proj") ==
                   expected_pair_bytes(21504, 5376, r),
               "Kohya blocks.0.attn.qkv_proj factor_bytes");
@@ -124,7 +125,7 @@ int main() {
           {diffusers_path, 1.0f, lora::Apply::fold},
           {kohya_path, 0.5f, lora::Apply::fold},
       };
-      const lora::Stack stack = lora::open(files, linears);
+      const lora::Stack stack = lora::open(files, linears, model::lora_policy());
       require(lora::factor_bytes(stack, lora::Apply::fold, "diffusion_model.blocks.0.attn.qkv_proj") ==
                   expected_pair_bytes(21504, 5376, r_diff) + expected_pair_bytes(21504, 5376, 16),
               "mixed Diffusers + Kohya stack sums factor_bytes");
@@ -138,7 +139,7 @@ int main() {
       write_tensors(bad_key, bufs);
       const std::string err = check::error_of([&] {
         const std::vector<lora::File> f = {{bad_key, 1.0f, lora::Apply::fold}};
-        (void)lora::open(f, linears);
+        (void)lora::open(f, linears, model::lora_policy());
       });
       require(err.find("names no linear") != std::string::npos, "unknown Kohya block must throw, got: " + err);
     }
@@ -150,7 +151,7 @@ int main() {
       write_tensors(bad_shape, bufs);
       const std::string err = check::error_of([&] {
         const std::vector<lora::File> f = {{bad_shape, 1.0f, lora::Apply::fold}};
-        (void)lora::open(f, linears);
+        (void)lora::open(f, linears, model::lora_policy());
       });
       require(err.find("14336") != std::string::npos, "mismatched Kohya shape must throw, got: " + err);
     }
@@ -161,7 +162,7 @@ int main() {
       write_tensors(missing_up, bufs);
       const std::string err = check::error_of([&] {
         const std::vector<lora::File> f = {{missing_up, 1.0f, lora::Apply::fold}};
-        (void)lora::open(f, linears);
+        (void)lora::open(f, linears, model::lora_policy());
       });
       require(err.find(".lora_up.weight") != std::string::npos, "missing lora_up must throw, got: " + err);
     }
@@ -172,7 +173,7 @@ int main() {
       write_tensors(orphan_alpha, bufs);
       const std::string err = check::error_of([&] {
         const std::vector<lora::File> f = {{orphan_alpha, 1.0f, lora::Apply::fold}};
-        (void)lora::open(f, linears);
+        (void)lora::open(f, linears, model::lora_policy());
       });
       require(err.find("has no lora_A or lora_down") != std::string::npos, "orphan alpha must throw, got: " + err);
     }
@@ -197,7 +198,7 @@ int main() {
       write_tensors(diff_pih3, bufs);
 
       const std::vector<lora::File> files = {{diff_pih3, 0.75f, lora::Apply::fold}};
-      const lora::Stack stack = lora::open(files, linears);
+      const lora::Stack stack = lora::open(files, linears, model::lora_policy());
       require(lora::factor_bytes(stack, lora::Apply::fold, "diffusion_model.blocks.0.attn.out_proj") ==
                   expected_pair_bytes(5376, 7168, r),
               "Diffusers to_out.0 factor_bytes");
@@ -243,7 +244,7 @@ int main() {
       add_f16_halves(cbufs, "blocks.0.mlp.fc1.lora_A.weight", r, 5376, 1.f, 1.f);
       add_f16_halves(cbufs, "blocks.0.mlp.fc1.lora_B.weight", 28672, r, 1.25f, -3.5f);
       write_tensors(comfy_fc1, cbufs);
-      const lora::Stack cstack = lora::open(std::vector<lora::File>{{comfy_fc1, 1.f, lora::Apply::fold}}, linears);
+      const lora::Stack cstack = lora::open(std::vector<lora::File>{{comfy_fc1, 1.f, lora::Apply::fold}}, linears, model::lora_policy());
       const auto cfc1 = lora::read_host(cstack, lora::Apply::fold, "diffusion_model.blocks.0.mlp.fc1");
       require(cfc1.size() == 1 && std::fabs(__bfloat162float(cfc1[0].b[0]) - 1.25f) < 1e-3f &&
                   std::fabs(__bfloat162float(cfc1[0].b.back()) - (-3.5f)) < 1e-3f,

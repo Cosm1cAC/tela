@@ -1,6 +1,8 @@
+#include "cli.h"
 #include "serve.h"
 
 #include "engine/options.h"
+#include "engine/pipeline.h"
 
 #include <cuda_runtime.h>
 
@@ -169,7 +171,9 @@ HttpRequest read_http(Socket fd) {
 struct ServerState {
   h3_engine* engine = nullptr;
   int device = 0;
-  std::vector<std::string> base_options, last_options;
+  ServeOptionPolicy policy;
+  std::vector<std::string> last_options;
+  std::vector<parse::ModelRoot> model_roots;
   engine::VideoEncodeOptions video_encode{};
   std::mutex render_mu;
 };
@@ -229,10 +233,20 @@ struct ProgressGuard {
   ~ProgressGuard() { if (engine) h3_set_progress(engine, nullptr, nullptr); }
 };
 
+std::string find_option_value(std::span<const std::string> opts, std::string_view key) {
+  std::string out;
+  for (const std::string& o : opts) {
+    const auto [k, v, has_eq] = parse::split_pair(o, true);
+    if (has_eq && k == key) out = std::string(v);
+  }
+  return out;
+}
+
 RenderResult execute_render(ServerState& st, const RenderJob& job, const ProgressFn& on_progress) {
   const auto wall_t0 = Clock::now();
   ParsedRefs refs;
-  std::vector<std::string> eff_options = st.base_options;
+  std::vector<std::string> job_opts;
+  std::vector<std::string> eff_options;
   int width = job.width, height = job.height;
   const fs::path out_path(job.out);
   const int frames = (job.frames == 0 && is_image_output_ext(out_path)) ? 1 : job.frames;
@@ -242,17 +256,25 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
   try {
     engine::validate_video_encode(encode);
     refs = parse_refs(job.refs);
-    if (!job.size.empty()) apply_size_spec(job.size, width, height, eff_options, "size");
-    if ((width != 0 || height != 0) && (width <= 0 || height <= 0 || width % 32 != 0 || height % 32 != 0))
-      throw std::runtime_error("width and height must both be positive multiples of 32");
-    if (!job.audio.empty()) eff_options.push_back("audio=" + job.audio);
-    eff_options.insert(eff_options.end(), job.options.begin(), job.options.end());
-    std::vector<std::string_view> views(eff_options.begin(), eff_options.end());
-    const engine::Options parsed = engine::parse(views);
-    if ((!parsed.first_frame.empty() || !parsed.last_frame.empty()) && (!refs.sheets.empty() || !refs.guides.empty()))
-      throw std::runtime_error("first_frame/last_frame cannot be combined with ref images or guide video");
-    if ((!parsed.first_frame.empty() || !parsed.last_frame.empty()) && frames == 1)
-      throw std::runtime_error("first_frame/last_frame require video generation (frames >= 5)");
+    if (!job.size.empty()) apply_size_spec(job.size, width, height, job_opts, "size");
+    if ((width != 0 || height != 0) && (width <= 0 || height <= 0))
+      throw std::runtime_error("width and height must both be positive");
+    if (!job.audio.empty()) job_opts.push_back("audio=" + job.audio);
+    job_opts.insert(job_opts.end(), job.options.begin(), job.options.end());
+
+    std::string resolved_ckpt = st.policy.startup_checkpoint;
+    std::string target_family = st.policy.startup_family;
+    const std::string req_ckpt = find_option_value(job_opts, "checkpoint");
+    if (!req_ckpt.empty()) {
+      const fs::path ckpt_path = parse::resolve_model(req_ckpt, "diffusion_models", st.model_roots, "checkpoint");
+      resolved_ckpt = ckpt_path.string();
+      if (const auto probed = probe_cached(ckpt_path); probed && probed->family) {
+        target_family = probed->spec.family ? std::string(probed->spec.family) : std::string(probed->family->name);
+      } else {
+        target_family.clear();
+      }
+    }
+    eff_options = build_effective_options(st.policy, resolved_ckpt, target_family, job_opts);
   } catch (const std::exception& e) {
     throw BadRequest(e.what());
   }
@@ -264,7 +286,7 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
   for (const SheetRef& s : refs.sheets) sheet_imgs.push_back(engine::read_picture(s.path));
   for (std::size_t i = 0; i < refs.sheets.size(); ++i)
     sheet_views.push_back({sheet_imgs[i].rgb.data(), sheet_imgs[i].width, sheet_imgs[i].height, refs.sheets[i].mp});
-  const int max_clip_frames = frames > 0 ? engine::round_up_frames(frames) : 0;
+  const int max_clip_frames = frames > 0 ? frames + 32 : 0;
   const std::vector<engine::Clip> clips = read_clips_parallel(refs.guides, max_clip_frames);
   const std::vector<h3_video> guide_views = make_guide_views(clips, refs.guides);
   const engine::Pcm sound = refs.audio.empty() ? engine::Pcm{} : engine::read_pcm(refs.audio);
@@ -275,6 +297,7 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
 
   OwnedOutput owned;
   double dit_ms = 0;
+  double out_fps = double(k_default_video_fps);
   {
     std::lock_guard<std::mutex> lock(st.render_mu);
     if (eff_options != st.last_options) {
@@ -292,30 +315,21 @@ RenderResult execute_render(ServerState& st, const RenderJob& job, const Progres
     h3_outputs out{};
     if (h3_render(st.engine, &inputs, &out)) throw std::runtime_error(h3_error(st.engine));
     if (out.step_ms && out.steps > 0) dit_ms = std::accumulate(out.step_ms, out.step_ms + out.steps, 0.0);
+    h3_output_spec spec{};
+    h3_get_output_spec(st.engine, &spec);
+    if (spec.fps > 0.f) out_fps = double(spec.fps);
     owned = copy_output(out);
   }
 
   const auto io_out_t0 = Clock::now();
   if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path());
   const h3_outputs v = owned.view();
-  write_output_media(v, out_path, encode);
+  write_output_media(v, out_path, encode, out_fps);
   return RenderResult{
       job.out, since_ms(wall_t0), dit_ms, v.encode_ms, v.pack_ms, v.restore_ms,
       v.sample_ms, v.decode_ms, io_in_ms + since_ms(io_out_t0), v.is_cache_hit != 0,
       v.frame_count, v.width, v.height, v.audio_samples, v.audio_rate,
   };
-}
-
-std::string find_option_value(const std::vector<std::string>& opts, std::string_view key) {
-  std::string out;
-  for (const std::string& o : opts) {
-    const std::size_t eq = o.find('=');
-    if (eq == std::string::npos) continue;
-    std::string k = ascii_lower(std::string_view(o).substr(0, eq));
-    std::replace(k.begin(), k.end(), '_', '-');
-    if (k == key) out = o.substr(eq + 1);
-  }
-  return out;
 }
 
 void handle_client(Socket client_fd, ApiRouter& router) {
@@ -417,34 +431,61 @@ int serve(const ServeConfig& cfg) {
   ServerState st;
   st.device = cfg.device;
   st.video_encode = cfg.video_encode;
-  st.base_options.push_back("preload_codecs=on");
-  st.base_options.insert(st.base_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
-  st.last_options = st.base_options;
+  partition_startup_options(cfg.engine_options, st.policy);
+
+  std::vector<std::string> open_options;
+  open_options.push_back("preload-codecs=on");
+  open_options.insert(open_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
 
   std::vector<const char*> ptrs;
-  ptrs.reserve(st.base_options.size());
-  for (const std::string& o : st.base_options) ptrs.push_back(o.c_str());
+  ptrs.reserve(open_options.size());
+  for (const std::string& o : open_options) ptrs.push_back(o.c_str());
   st.engine = h3_open(ptrs.data(), int(ptrs.size()));
   if (!st.engine) throw std::runtime_error(h3_error(nullptr));
   struct EngineGuard { h3_engine*& p; ~EngineGuard() { if (p) h3_close(p); } } eng_guard{st.engine};
+
+  h3_output_spec init_spec{};
+  h3_get_output_spec(st.engine, &init_spec);
+  st.policy.startup_family = init_spec.family ? init_spec.family : "";
+  st.policy.startup_checkpoint = engine::resolved_checkpoint(st.engine).string();
+  st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
 
   cudaDeviceProp props{};
   const std::string gpu_name = (cudaGetDeviceProperties(&props, cfg.device) == cudaSuccess)
                                    ? parse::clean_gpu_name(props.name)
                                    : "CUDA GPU";
 
-  const std::string ckpt_opt = find_option_value(st.base_options, "checkpoint");
-  const std::string explicit_models = find_option_value(st.base_options, "models");
+  const std::string explicit_models = find_option_value(open_options, "models");
   const fs::path models_dir = parse::resolve_models_dir(explicit_models);
-  const std::string active_model = !ckpt_opt.empty() ? fs::path(ckpt_opt).filename().string()
-                                                     : engine::render_meta(st.engine).model;
+  st.model_roots = parse::model_search_roots(explicit_models);
+  const std::string active_model = !st.policy.startup_checkpoint.empty()
+                                       ? fs::path(st.policy.startup_checkpoint).filename().string()
+                                       : engine::render_meta(st.engine).model;
+
+  const engine::ModelSpec startup_spec = [&] {
+    if (!st.policy.startup_checkpoint.empty()) {
+      if (auto p = probe_cached(st.policy.startup_checkpoint)) return p->spec;
+    }
+    engine::ModelSpec s{};
+    s.family = init_spec.family ? init_spec.family : "";
+    s.latent_channels = init_spec.latent_c;
+    s.default_fps = init_spec.fps;
+    s.supports_video = init_spec.fps > 0.f;
+    return s;
+  }();
 
   RenderBackend backend;
   backend.gpu_name = gpu_name;
   backend.default_model = active_model;
   backend.models_dir = models_dir;
-  backend.model_roots = parse::model_search_roots(explicit_models);
+  backend.model_roots = st.model_roots;
   backend.preload_codecs = serves_preloaded_codecs(cfg.engine_options);
+  backend.resolve_spec = [startup_spec, default_model = active_model,
+                          roots = st.model_roots](std::string_view model) -> std::optional<engine::ModelSpec> {
+    const std::string low = ascii_lower(model);
+    if (model.empty() || low == "default" || low == "tela" || model == default_model) return startup_spec;
+    return probe_model_in_roots(model, roots);
+  };
   backend.vram_mb = [&] { return query_vram_mb(st.device); };
   backend.free_vram = [&] {
     std::lock_guard<std::mutex> lock(st.render_mu);
@@ -489,6 +530,30 @@ int serve(const ServeConfig& cfg) {
                static_cast<unsigned long long>(router.renders()));
   std::fflush(stderr);
   return 0;
+}
+
+namespace http {
+
+int run(const std::vector<std::string>& args) {
+  ServeConfig cfg;
+  bool has_crf = false;
+  for (FlagCursor cur{args, 0, false}; !cur.done();) {
+    auto [key, eq] = cur.next();
+    if (key == "port") {
+      cfg.port = parse_flag_int<int>(key, cur.need(key, eq));
+      if (cfg.port <= 0 || cfg.port > 65535) usage("--port must be in 1..65535");
+    } else if (key == "listen") std::tie(cfg.host, cfg.port) = parse_listen_addr(cur.need(key, eq));
+    else if (key == "device") {
+      const std::string val = cur.need(key, eq);
+      cfg.device = parse_flag_int<int>(key, val);
+      cfg.engine_options.push_back("device=" + val);
+    } else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, has_crf))
+      push_engine_opt(cfg.engine_options, key, cur.opt(eq));
+  }
+  resolve_video_encode(cfg.video_encode, has_crf);
+  return serve(cfg);
+}
+
 }
 
 }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "plan/layout.h"
+
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -23,6 +25,7 @@ struct Layout {
   std::vector<std::int32_t> engine_row;
   int reusable_begin = 0;
   int ref_video_begin = 0, ref_video_end = 0;
+  plan::Layout plan;
 };
 
 Layout regroup(std::span<const Segment> segments, std::span<const double> positions, std::span<const std::uint8_t> tags);

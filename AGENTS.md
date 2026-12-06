@@ -11,24 +11,30 @@ Before editing `native/src/` or `native/apps/`, follow both core engineering gui
 - **[docs/HOUSE/GENERAL_OF_PRS.md](docs/HOUSE/GENERAL_OF_PRS.md)** — mandatory persona for PR reviews (verifies real problem/value, hunts code debt and `if/else` sprawl, scores `0–10`, and proposes a cleaner `CODING_STYLE.md` design for any PR below `9.0`).
 - **3 Coding Auditors (Architecture & Refactor Decisions):** When deciding how to structure or refactor code, run 3 independent coding auditors: (1) **Simplicity**, (2) **Maintainability**, and (3) **Composability / Extensibility**.
 
-## Canonical `native/src/` Layout
+## Canonical `native/src/` & `native/apps/tela/` Layout
 
-Keep the five-layer dependency DAG strictly acyclic (`core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/`):
+Keep the five-layer dependency DAG strictly acyclic (`core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> apps/tela/`):
+
+- **Rule of Two:** Keep code used by 1 model inside `models/<family>/`; once 2+ models need it, promote it to `models/common/` or a shared encoder folder (`models/<encoder>/`).
+- **Strict isolation:** Only `engine/registry.cpp` includes `models/<family>/` headers. `native/src/` has **zero `argc`/`argv` parsing** (pass flat value structs like `engine::RefModBuild` across the `engine/` boundary).
+- **Single source of truth:** Derive shared encoder shapes via `Config::load(const Safetensors&)`; keep shared options in `engine::Options` and family options in `models/<family>/options.{h,cpp}`; keep generic BPE + `Tokenizer::special_id()` in `models/common/tokenizer.{h,cpp}` and chat templates in per-family `models/<family>/prompt_format.{h,cpp}`.
 
 ```text
-native/src/
-├── core/              # OS, GPU RAII, Arena/Bump/Heap/Ring, Safetensors, PinnedUploader
-├── layout/            # Token layouts and regrouping
-├── kernels/           # Hand-tuned CUDA/PTX kernels (linear/, flash/, attn/, norm/, conv/, embed/)
-├── gpu/               # Hardware facts and precision/path selection
-├── plan/              # Attention/reuse scheduling and Spark reblock cache
-├── lora/              # LoRA folding and :branch fusion kernels
-├── nn/                # One primitive per file pair (tensor.h, ctx.h, norm, linear, mlp, flash.h)
-├── models/
-│   ├── common/        # 100% model-agnostic runtime (graph, sampler, quantize, hessian, tokenizer, fit, tile, resample)
-│   ├── h3/            # MiniMax-H3 family (dit*, dwd_head, video_vae*, image_vae, audio_vae*, kernels/)
-│   └── qwen3vl/       # Qwen3-VL 32B family (qwen3vl*, kernels/)
-└── engine/            # Pipeline, codecs, CLI options, cache, and C ABI
+native/
+├── src/
+│   ├── core/              # OS, GPU RAII, Arena/Bump/Heap/Ring, Safetensors, PinnedUploader
+│   ├── kernels/           # Hand-tuned CUDA/PTX kernels (linear/, flash/, attn/, norm/, conv/, embed/)
+│   ├── gpu/               # Hardware facts and precision/path selection
+│   ├── plan/              # Attention/reuse scheduling and Spark reblock cache
+│   ├── lora/              # LoRA folding and :branch fusion kernels
+│   ├── nn/                # One primitive per file pair (tensor.h, ctx.h, norm, linear, mlp, flash.h)
+│   ├── models/
+│   │   ├── common/        # 100% model-agnostic runtime (graph, sampler, quantize, hessian, tokenizer, fit, tile, resample)
+│   │   ├── qwen3vl/       # Shared Qwen-VL text/vision encoder (Config::load(Safetensors), qwen3vl*, kernels/)
+│   │   └── h3/            # MiniMax-H3 family (pipeline, options, prompt_format, layout, dit*, dwd_head, video/image/audio_vae*, refmod*, kernels/)
+│   └── engine/            # Family-agnostic pipeline.h (Family/Pipeline/ModelSpec), engine::Options, registry.cpp, media, inpaint, C ABI
+└── apps/
+    └── tela/              # Thin CLI & HTTP server (1 file per subcommand: main, render, quantize, refmod, serve, doctor, preview, output_name)
 ```
 
 ## Performance Engineering & Verification Tools

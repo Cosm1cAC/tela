@@ -1,6 +1,7 @@
 #include "test_gpu_utils.h"
 #include "core/check.h"
 #include "models/h3/dit_weights_internal.h"
+#include "models/h3/lora_policy.h"
 
 #include <algorithm>
 #include <array>
@@ -102,7 +103,7 @@ int main() {
     write_safetensors(lora_path, Tensors{{"blocks.0.mlp.fc1.lora_A.weight", view(ab, Dtype::bf16, rank, side)},
                                         {"blocks.0.mlp.fc1.lora_B.weight", view(ab, Dtype::bf16, side, rank)}});
     check_weights(base, nullptr, lora::open(std::array{lora::File{lora_path, 1.f, lora::Apply::fold}},
-                                           std::span(&lin, 1)), false, 0x4110, 0x4110);
+                                           std::span(&lin, 1), model::lora_policy()), false, 0x4110, 0x4110);
 
     std::fill(data.begin(), data.end(), 0x4200);  // F16 3 must convert to BF16 0x4040
     write_safetensors(base, Tensors{{key, view(data, Dtype::f16, side, side)}});

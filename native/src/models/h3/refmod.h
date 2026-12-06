@@ -12,6 +12,11 @@
 #include <string_view>
 #include <vector>
 
+namespace h3::engine {
+struct RefModBuild;
+struct RefModSummary;
+}
+
 namespace h3::refmod {
 
 inline constexpr int k_max_bundle_members = 256;
@@ -113,5 +118,6 @@ std::filesystem::path resolve_save_path(std::string_view out_spec, const std::fi
 std::vector<Item> load(const std::filesystem::path& path, ComponentFilter filter = ComponentFilter::all);
 void save(const std::filesystem::path& path, std::span<const Item> items, std::string_view bundle_name = {},
           Dtype store_dtype = Dtype::f32);
+engine::RefModSummary build_bundle(const engine::RefModBuild& req);
 
 }

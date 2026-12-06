@@ -57,8 +57,15 @@ __global__ void __launch_bounds__(threads)
 
 void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream) {
   for (const Factors& f : factors) {
-    if (f.rank < 1 || !f.a || !f.b) throw std::runtime_error("lora fold: factors with rank " + std::to_string(f.rank) + " or no data");
-    patch<<<dim3(div_up(cols, tile), div_up(rows, tile)), dim3(lanes, lanes), 0, stream>>>(w, f.a, f.b, rows, cols, f.rank, f.scale);
+    if (f.rank < 1 || !f.a || !f.b)
+      throw std::runtime_error("lora fold: factors with rank " + std::to_string(f.rank) + " or no data");
+    const int eff_rows = f.out_rows > 0 ? f.out_rows : rows;
+    if (f.row_offset < 0 || eff_rows <= 0 || f.row_offset + eff_rows > rows)
+      throw std::out_of_range("lora fold: row slice [" + std::to_string(f.row_offset) + ", " +
+                              std::to_string(f.row_offset + eff_rows) + ") exceeds rows " + std::to_string(rows));
+    float* dst = w + std::size_t(f.row_offset) * std::size_t(cols);
+    patch<<<dim3(div_up(cols, tile), div_up(eff_rows, tile)), dim3(lanes, lanes), 0, stream>>>(
+        dst, f.a, f.b, eff_rows, cols, f.rank, f.scale);
     CUDA_CHECK(cudaGetLastError());
   }
 }

@@ -154,16 +154,6 @@ bool all_qkv_stats_valid(const Buffers& b) {
 
 }
 
-bool DitGraphCache::is_warmed(const WarmShapeKey& shape) const {
-  return std::find(warmed_shapes.begin(), warmed_shapes.end(), shape) != warmed_shapes.end();
-}
-
-void DitGraphCache::mark_warmed(const WarmShapeKey& shape) {
-  if (is_warmed(shape)) return;
-  if (warmed_shapes.size() >= k_max_warm_shapes) warmed_shapes.erase(warmed_shapes.begin());
-  warmed_shapes.push_back(shape);
-}
-
 void DitGraphCache::evict_branch(int cfg_branch) noexcept {
   evict_if([&](const GraphEntry& e) { return e.key.cfg_branch == cfg_branch; });
 }
@@ -179,12 +169,12 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
 
   const layout::Layout& layout = request.layout;
   if (((plan::reuse_max_blocks(attention, block_count) > 0 && step >= attention.reuse_anchor) ||
-       plan::ref_cache_active(attention, layout)) &&
-      plan::reusable_begin(layout) < layout.rows) {
+       plan::ref_cache_active(attention, layout.plan)) &&
+      plan::reusable_begin(layout.plan) < layout.rows) {
     return {false, "reuse_cache"};
   }
 
-  const plan::Position at0{.step = step, .steps = steps, .block = 0, .blocks = block_count, .layout = &layout};
+  const plan::Position at0{.step = step, .steps = steps, .block = 0, .blocks = block_count, .layout = &layout.plan};
   if (!plan::is_dense_step(attention, at0)) return {false, "spark_reblock"};
 
   const int ref_begin = layout.ref_video_begin;

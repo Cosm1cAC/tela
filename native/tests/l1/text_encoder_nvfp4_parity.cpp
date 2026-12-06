@@ -1,5 +1,6 @@
 #include "check.h"
 #include "core/check.h"
+#include "models/h3/prompt_format.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "test_gpu_utils.h"
 
@@ -26,16 +27,17 @@ struct CosineStats {
 };
 
 CosineStats compare_states(const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bfloat16>& b) {
-  check::require(a.size() == b.size() && (a.size() % te::hidden) == 0, "hidden state shape mismatch");
-  const std::size_t rows = a.size() / te::hidden;
+  constexpr int k_hidden = te::Config::qwen3vl_32b().hidden;
+  check::require(a.size() == b.size() && (a.size() % k_hidden) == 0, "hidden state shape mismatch");
+  const std::size_t rows = a.size() / k_hidden;
   double g_dot = 0.0, g_na = 0.0, g_nb = 0.0, g_err = 0.0;
   std::vector<double> rcos;
   rcos.reserve(rows);
   for (std::size_t r = 0; r < rows; ++r) {
     double dot = 0.0, na = 0.0, nb = 0.0;
-    for (int c = 0; c < te::hidden; ++c) {
-      const double x = te::detail::bf16_to_f32(a[r * te::hidden + c]);
-      const double y = te::detail::bf16_to_f32(b[r * te::hidden + c]);
+    for (int c = 0; c < k_hidden; ++c) {
+      const double x = te::detail::bf16_to_f32(a[r * k_hidden + c]);
+      const double y = te::detail::bf16_to_f32(b[r * k_hidden + c]);
       dot += x * y;
       na += x * x;
       nb += y * y;
@@ -99,11 +101,14 @@ int main() {
     std::vector<te::Prompt> oracle_prompts;
     {
       const auto t0 = std::chrono::steady_clock::now();
-      auto enc_i8 = te::open(int8_path, tok_dir, te::WeightPrecision::int8);
+      auto enc_i8 = te::open(
+          int8_path, tok_dir,
+          te::OpenOptions{.precision = te::WeightPrecision::int8, .added_tokens = model::prompt_format::added_tokens()});
       const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       std::printf("INT8 load: %.2f s\n", load_s);
       for (const te::Clip& clip : clips) {
-        auto batch = te::encode(*enc_i8, std::span<const te::Picture>{}, std::span(&clip, 1), std::nullopt, stream, false);
+        auto batch = model::prompt_format::encode(*enc_i8, std::span<const te::Picture>{}, std::span(&clip, 1),
+                                                  std::nullopt, stream, false);
         oracle_prompts.push_back(std::move(batch.prompts[0]));
       }
     }
@@ -122,13 +127,15 @@ int main() {
     double best_min_cos = 0.0;
     for (const Mode& m : modes) {
       const auto t0 = std::chrono::steady_clock::now();
-      auto enc_fp4 = te::detail::open_nvfp4_emulated(nvfp4_path, tok_dir, m.proj, m.down);
+      auto enc_fp4 =
+          te::detail::open_nvfp4_emulated(nvfp4_path, tok_dir, m.proj, m.down, model::prompt_format::added_tokens());
       const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       double mode_min_cos = 1.0;
       double mode_mean_cos = 0.0;
       for (std::size_t i = 0; i < clips.size(); ++i) {
         const auto te0 = std::chrono::steady_clock::now();
-        auto batch = te::encode(*enc_fp4, std::span<const te::Picture>{}, std::span(&clips[i], 1), std::nullopt, stream, false);
+        auto batch = model::prompt_format::encode(*enc_fp4, std::span<const te::Picture>{}, std::span(&clips[i], 1),
+                                                  std::nullopt, stream, false);
         const double enc_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - te0).count();
         const CosineStats st = compare_states(batch.prompts[0].states, oracle_prompts[i].states);
         mode_min_cos = std::min(mode_min_cos, st.global_cos);

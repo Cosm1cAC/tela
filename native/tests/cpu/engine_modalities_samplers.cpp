@@ -1,8 +1,8 @@
 #include "check.h"
-#include "engine/cache.h"
 #include "engine/media.h"
-#include "engine/pack.h"
-#include "engine/stages.h"
+#include "models/h3/cache.h"
+#include "models/h3/pack.h"
+#include "models/h3/stages.h"
 #include "models/h3/dwd_head.h"
 #include "models/h3/dit_sampler.h"
 

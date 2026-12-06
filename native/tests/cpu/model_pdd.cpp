@@ -1,11 +1,11 @@
 #include "check.h"
 #include "core/safetensors.h"
-#include "engine/options.h"
-#include "engine/stages.h"
+#include "models/h3/options.h"
+#include "models/h3/stages.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "models/h3/dit.h"
 #include "models/common/tokenizer.h"
-#include "models/qwen3vl/qwen3vl_tokens.h"
+#include "models/h3/prompt_format.h"
 
 #include <algorithm>
 #include <cmath>
@@ -131,8 +131,8 @@ int main() {
 
     {
       const std::vector<float> pdd_sigmas = {1.0f, 0.9675237f, 0.8875485f, 0.75f, 0.5327739f, 0.2320089f, 0.0f};
-      engine::Options img_opts;
-      engine::apply_pdd_defaults(img_opts, 6, pdd_sigmas, false);
+      model::Options img_opts;
+      model::apply_pdd_defaults(img_opts, 6, pdd_sigmas, false);
       require(img_opts.pack.knots == pdd_sigmas, "PDD default knots");
       require(img_opts.pack.sampler == model::Sampler::euler && img_opts.sampler_name == "euler", "PDD default euler");
       require(img_opts.cfg_scale == 1.0f, "PDD default cfg=1.0");
@@ -161,8 +161,8 @@ int main() {
 
       const std::vector<std::string_view> custom_pairs = {
           "knots=1.0,0.5,0.0", "sampler=lcm", "cfg=3.5", "megapixels=1.0", "audio=generate", "image_vae=off"};
-      engine::Options custom = engine::parse(custom_pairs);
-      engine::apply_pdd_defaults(custom, 6, pdd_sigmas, false);
+      model::Options custom = model::parse(custom_pairs);
+      model::apply_pdd_defaults(custom, 6, pdd_sigmas, false);
       require(custom.pack.knots.size() == 3, "explicit knots preserved");
       require(custom.pack.sampler == model::Sampler::lcm, "explicit sampler preserved");
       require(custom.cfg_scale == 3.5f, "explicit cfg preserved");
@@ -170,8 +170,8 @@ int main() {
       require(custom.pack.audio_mode == engine::AudioMode::generate, "explicit audio mode preserved");
       require(custom.image_vae.empty(), "explicit image_vae=off preserved");
 
-      engine::Options vid_opts;
-      engine::apply_pdd_defaults(vid_opts, 1, {}, true);
+      model::Options vid_opts;
+      model::apply_pdd_defaults(vid_opts, 1, {}, true);
       require(!vid_opts.pack.is_image_model && vid_opts.pack.megapixels == 0.92, "video checkpoint keeps 0.92 MP");
     }
 
@@ -204,10 +204,11 @@ int main() {
     }
 
     {
-      const text_encoder::Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), text_encoder::h3_added_tokens());
+      const auto cfg = text_encoder::Config::qwen3vl_32b();
+      const text_encoder::Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), model::prompt_format::added_tokens());
       const text_encoder::Picture pic{nullptr, 512, 512, {}};
-      const text_encoder::Tokens t_video = text_encoder::present(tok, pic);
-      const text_encoder::Tokens t_image = text_encoder::present(tok, pic, "Picture %d: ");
+      const text_encoder::Tokens t_video = model::prompt_format::format_sheets(tok, pic, cfg);
+      const text_encoder::Tokens t_image = model::prompt_format::format_sheets(tok, pic, cfg, "Picture %d: ");
       const std::vector<std::int32_t> want_video = tok.encode("<Picture 1>: ");
       const std::vector<std::int32_t> want_image = tok.encode("Picture 1: ");
       require(want_video != want_image, "video and image picture prefixes must tokenize differently");
@@ -222,17 +223,17 @@ int main() {
         std::FILE* f = std::fopen(p.string().c_str(), "wb");
         if (f) std::fclose(f);
       };
-      touch(tmp.dir / "vae" / engine::k_minimax_image_vae_file);
-      require(engine::find_default_image_vae(tmp.dir).filename() == engine::k_minimax_image_vae_file,
+      touch(tmp.dir / "vae" / model::k_minimax_image_vae_file);
+      require(model::find_default_image_vae(tmp.dir).filename() == model::k_minimax_image_vae_file,
               "falls back to official minimax_h3_image_vae_fp16 when ostris is absent");
-      touch(tmp.dir / "vae" / engine::k_ostris_image_vae_file);
-      require(engine::find_default_image_vae(tmp.dir).filename() == engine::k_ostris_image_vae_file,
+      touch(tmp.dir / "vae" / model::k_ostris_image_vae_file);
+      require(model::find_default_image_vae(tmp.dir).filename() == model::k_ostris_image_vae_file,
               "prefers ostris_h3_image_vae_fp16 over official minimax_h3_image_vae_fp16");
-      engine::Options o;
+      model::Options o;
       o.models = tmp.dir;
       o.image_vae = "auto";
-      engine::apply_pdd_defaults(o, 6, {}, false);
-      require(o.image_vae.filename() == engine::k_ostris_image_vae_file,
+      model::apply_pdd_defaults(o, 6, {}, false);
+      require(o.image_vae.filename() == model::k_ostris_image_vae_file,
               "apply_pdd_defaults picks ostris_h3_image_vae_fp16 by default");
     }
 
