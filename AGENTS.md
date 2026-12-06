@@ -99,15 +99,35 @@ Printed automatically to `stderr` at the end of every `tela render` run:
 
 Do **not** invent one-off random prompts or subjects (random clockmakers, random cyberpunk alleys, random mugs) for A/B benchmarks, visual parity checks, or README showcases when a canonical `tela` README asset fits. Reusing the same canonical subjects makes visual regressions immediately obvious side-by-side.
 
-**Single source of truth for locked prompts, seeds, HF URLs, and local paths:** **[docs/calibration/canonical_scenes.md](docs/calibration/canonical_scenes.md)**. Every task below MUST pull its exact inputs, prompt, and seed directly from that table:
+**Single source of truth for locked prompts, seeds, HF URLs, and local paths:** **[docs/calibration/canonical_scenes.md](docs/calibration/canonical_scenes.md)**.
+**Permanent HuggingFace canonical folder:** [`https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/canonical`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/canonical)
+
+| Asset | HuggingFace Download URL (`canonical/`) | RTX 3090 (`workstation`) | RTX 4090 (`workstation-4090-remote`) |
+| --- | --- | --- | --- |
+| `refs/dama_sheet_dressed_2x.png` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/refs/dama_sheet_dressed_2x.png` | `/media/zuppif/Cancro/tela-assets/canonical/dama_sheet_dressed_2x.png` | `~/h3-engine-data/showcase/sheets/dama_sheet_dressed_2x.png` |
+| `refs/dama_4mp_milan_cafe.png` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/refs/dama_4mp_milan_cafe.png` | — | `~/h3-engine-data/showcase/4090/dama_4mp_milan_cafe.png` |
+| `refs/cara-face.png` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/refs/cara-face.png` | `/media/zuppif/Cancro/tela-assets/canonical/cara-face.png` | `~/h3-engine-data/showcase/sheets/cara-face.png` |
+| `guides/guide-crush-3s.mp4` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/guides/guide-crush-3s.mp4` | `/media/zuppif/Cancro/tela-assets/canonical/guide-crush-3s.mp4` | `~/h3-engine-data/r5-opsd05-viz/guide-crush-3s.mp4` |
+| `guides/drive-car-night-3s.mp4` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/guides/drive-car-night-3s.mp4` | `/media/zuppif/Cancro/tela-assets/canonical/drive-car-night-3s.mp4` | `~/h3-engine-data/r5-night-car/drive-car-night-3s.mp4` |
+| `guides/dama_bridge_source_90f.mp4` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/guides/dama_bridge_source_90f.mp4` | — | — |
+| `guides/dama_cafe_1mp_base.mp4` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/guides/dama_cafe_1mp_base.mp4` | — | — |
+| `guides/small_face_2_src.mp4` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/guides/small_face_2_src.mp4` | — | — |
+| `guides/face_small_src.mp4` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/guides/face_small_src.mp4` | — | — |
+| `prompts/01_dama_crush_ref2va.txt` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/01_dama_crush_ref2va.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/01_dama_crush_ref2va.txt` | `~/h3-engine-data/showcase/canonical/prompts/01_dama_crush_ref2va.txt` |
+| `prompts/02_dama_night_car_ref2va.txt` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/02_dama_night_car_ref2va.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/02_dama_night_car_ref2va.txt` | `~/h3-engine-data/showcase/canonical/prompts/02_dama_night_car_ref2va.txt` |
+| `prompts/03_dama_milan_cafe_i2v.txt` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/03_dama_milan_cafe_i2v.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/03_dama_milan_cafe_i2v.txt` | `~/h3-engine-data/showcase/canonical/prompts/03_dama_milan_cafe_i2v.txt` |
+| `prompts/04_cara_bed_whisper_ugc.txt` | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/04_cara_bed_whisper_ugc.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/04_cara_bed_whisper_ugc.txt` | `~/h3-engine-data/showcase/canonical/prompts/04_cara_bed_whisper_ugc.txt` |
+
+Every task below MUST pull its exact inputs, prompt, and seed directly from that registry:
 
 - **Primary Ref2VA Benchmarks (`2 · crush` & `3 · Night Car`):** **La Dama** (`dama_sheet_dressed_2x.png`) with `guide-crush-3s.mp4` (`seed 1489`, `73 f`) and `drive-car-night-3s.mp4` (`seed 1490`, `73 f`).
 - **Photorealistic UGC Speech / Quant Parity:** **Cara Bed Whisper — *"You know... I do not exist."*** (`cara-face.png`, `MMH3-RealismSlider-V1.safetensors:1.0`, `seed 42`, optional `7200K` Apple Neutral curve).
-- **RefMod / Storyboard / Inpainting / FaceFix / Long Talking-Head:** **La Dama** (`dama_sheet_dressed_2x.png`, `dama_4mp_milan_cafe.png`, `~/.tela/models/refmods/la_dama_1mp.safetensors`) paired with `dama_cafe_1mp_base.mp4`, `small_face_2_ref2va.mp4`, `face_small_ref2va.mp4`, or `dama_bridge_source_90f.mp4`.
+- **RefMod / Storyboard / Inpainting / FaceFix / Long Talking-Head:** **La Dama** (`dama_sheet_dressed_2x.png`, `dama_4mp_milan_cafe.png`, `~/.tela/models/refmods/la_dama_1mp.safetensors`) paired with `dama_cafe_1mp_base.mp4`, `small_face_2_src.mp4`, `face_small_src.mp4`, or `dama_bridge_source_90f.mp4`.
 - **H3-Image Stills:** **La Dama Milan Café** (`dama_4mp_milan_cafe.png`) or **Cara** (`cara-face.png` / README Section 2 stills).
 - **Viggle Remake:** Official author clips (`pineapple_source_226f.mp4`, `edit_turbines_source_226f.mp4`) or **La Dama · Brooklyn Bridge** (`dama_bridge_source_90f.mp4`).
 - **T2V / FL2VA:** Reuse the canonical prompts in `docs/calibration/video_audio_prompts.txt`, `docs/calibration/image_prompts.txt`, or `README.md` (and match `1.0 MP` resolution whenever showcasing video quality).
 - **Mandatory MiniMax-H3 Prompt Gate (No Gibberish / No Slop):**
   - **NEVER** prompt H3 to speak/talk/sing in a language without putting exact verbatim dialogue inside `<d>[Language] ... </d>` with `(S1)` — otherwise H3 hallucinates gibberish audio.
+  - Language rule: **La Dama speaks Italian** (`<d>[Italian] ...</d>`); other subjects like **Cara** speak English (`<d>[English] ...</d>`) unless explicitly requested otherwise.
   - **ALWAYS** use the 6-section H3 template (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`).
   - For photorealistic UGC/human clips, **avoid** golden-hour glow, shallow bokeh, and fake freckles; use flat/slightly-cool overcast daylight, deep front-camera focus, matte phone exposure, and optional `MMH3-RealismSlider-V1:0.5`.

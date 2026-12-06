@@ -2,21 +2,26 @@
 
 Every benchmark, quantization A/B test, parity check, and README showcase in `tela` **must reuse these locked canonical assets, prompts, and seeds** instead of inventing one-off scenes.
 
-All inputs are permanently hosted on HuggingFace at [`sfumato-ai/tela-showcase`](https://huggingface.co/datasets/sfumato-ai/tela-showcase).
+All canonical inputs (ref images, guide/canvas videos, and locked `.txt` prompts) are permanently hosted in one clean folder on HuggingFace:
+**[`https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/canonical`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/canonical)**
 
 ## Asset Registry
 
-| Asset | HuggingFace URL | RTX 4090 (`workstation-4090-remote`) | RTX 3090 (`workstation`) |
+| Category & Asset | HuggingFace Download URL (`canonical/`) | RTX 3090 (`workstation`) | RTX 4090 (`workstation-4090-remote`) |
 | --- | --- | --- | --- |
-| **La Dama Sheet** (`2x`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/stills/dama_sheet_dressed_2x.png` | `~/h3-engine-data/showcase/sheets/dama_sheet_dressed_2x.png` | `/media/zuppif/Cancro/tela-assets/canonical/dama_sheet_dressed_2x.png` |
-| **La Dama Milan Café** (`4 MP` still) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/stills/dama_4mp_milan_cafe.png` | `~/h3-engine-data/showcase/4090/dama_4mp_milan_cafe.png` | — |
-| **Guide `2 · crush`** (`3.0 s · 73 f`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/videos/guide-crush-3s.mp4` | `/home/lurenss/h3-engine-data/r5-opsd05-viz/guide-crush-3s.mp4` | `/media/zuppif/Cancro/tela-assets/canonical/guide-crush-3s.mp4` |
-| **Guide `3 · Night Car`** (`3.0 s · 73 f`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/videos/drive-car-night-3s.mp4` | `/home/lurenss/h3-engine-data/r5-night-car/drive-car-night-3s.mp4` | `/media/zuppif/Cancro/tela-assets/canonical/drive-car-night-3s.mp4` |
-| **La Dama Brooklyn Bridge** (`90 f` Viggle guide) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/viggle/dama_bridge_source_90f.mp4` | — | `/media/zuppif/Cancro/tela-models/...` |
-| **La Dama Café Base** (`1.0 MP · 56 f` Inpaint canvas) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/refmod/dama_cafe_1mp_base.mp4` | — | — |
-| **Cara Portrait** (`cara-face.png`, `1122×1402`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/stills/cara-face.png` | `~/h3-engine-data/showcase/sheets/cara-face.png` | `/media/zuppif/Cancro/tela-assets/canonical/cara-face.png` |
-| **Real-Video `--facefix` Clip 1** (`small-face-2`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/facefix/small_face_2_ref2va.mp4` | — | `/media/zuppif/Cancro/tela-assets/canonical/` |
-| **Real-Video `--facefix` Clip 2** (`face-small`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/facefix/face_small_ref2va.mp4` | — | `/media/zuppif/Cancro/tela-assets/canonical/` |
+| **Ref · La Dama Sheet** (`2x`, `3328×2496`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/refs/dama_sheet_dressed_2x.png` | `/media/zuppif/Cancro/tela-assets/canonical/dama_sheet_dressed_2x.png` | `~/h3-engine-data/showcase/sheets/dama_sheet_dressed_2x.png` |
+| **Ref · La Dama Milan Café** (`4 MP`, `1728×2368`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/refs/dama_4mp_milan_cafe.png` | — | `~/h3-engine-data/showcase/4090/dama_4mp_milan_cafe.png` |
+| **Ref · Cara Portrait** (`1122×1402`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/refs/cara-face.png` | `/media/zuppif/Cancro/tela-assets/canonical/cara-face.png` | `~/h3-engine-data/showcase/sheets/cara-face.png` |
+| **Guide · `2 · crush`** (`3.0 s · 73 f`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/guides/guide-crush-3s.mp4` | `/media/zuppif/Cancro/tela-assets/canonical/guide-crush-3s.mp4` | `~/h3-engine-data/r5-opsd05-viz/guide-crush-3s.mp4` |
+| **Guide · `3 · Night Car`** (`3.0 s · 73 f`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/guides/drive-car-night-3s.mp4` | `/media/zuppif/Cancro/tela-assets/canonical/drive-car-night-3s.mp4` | `~/h3-engine-data/r5-night-car/drive-car-night-3s.mp4` |
+| **Guide · La Dama Brooklyn Bridge** (`90 f` Viggle) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/guides/dama_bridge_source_90f.mp4` | — | — |
+| **Canvas · La Dama Café Base** (`1.0 MP · 56 f` Inpaint) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/guides/dama_cafe_1mp_base.mp4` | — | — |
+| **Guide · `--facefix` Clip 1** (`small_face_2_src`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/guides/small_face_2_src.mp4` | — | — |
+| **Guide · `--facefix` Clip 2** (`face_small_src`) | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/guides/face_small_src.mp4` | — | — |
+| **Prompt · Scene 1 (`2 · crush`, seed `1489`)** | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/01_dama_crush_ref2va.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/01_dama_crush_ref2va.txt` | `~/h3-engine-data/showcase/canonical/prompts/01_dama_crush_ref2va.txt` |
+| **Prompt · Scene 2 (`3 · Night Car`, seed `1490`)** | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/02_dama_night_car_ref2va.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/02_dama_night_car_ref2va.txt` | `~/h3-engine-data/showcase/canonical/prompts/02_dama_night_car_ref2va.txt` |
+| **Prompt · Scene 3 (La Dama Milan Café, seed `1494`)** | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/03_dama_milan_cafe_i2v.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/03_dama_milan_cafe_i2v.txt` | `~/h3-engine-data/showcase/canonical/prompts/03_dama_milan_cafe_i2v.txt` |
+| **Prompt · Scene 4 (Cara Bed Whisper, seed `42`)** | `https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/canonical/prompts/04_cara_bed_whisper_ugc.txt` | `/media/zuppif/Cancro/tela-assets/canonical/prompts/04_cara_bed_whisper_ugc.txt` | `~/h3-engine-data/showcase/canonical/prompts/04_cara_bed_whisper_ugc.txt` |
 
 ## Task → Locked Scene Routing (Mandatory)
 
