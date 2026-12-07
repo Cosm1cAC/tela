@@ -23,6 +23,9 @@ void evaluate_with_capture(Model& model, const Request& request, int step, const
 void step_euler(const Request& request, const Latents& latents, int step, const float* denoised, float* x,
                 cudaStream_t stream);
 
+void step_res_multistep(const Request& request, const Latents& latents, int step, const float* denoised,
+                        const float* prev_denoised, float* x, cudaStream_t stream);
+
 struct PinSpan {
   int begin = 0;
   int end = 0;

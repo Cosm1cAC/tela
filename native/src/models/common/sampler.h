@@ -21,6 +21,8 @@ void mask_output(const float* clean, const float* mask, float* denoised, std::si
 void lcm(const float* denoised, const float* step_noise, float* x, std::size_t floats, float sigma_next,
          cudaStream_t stream);
 void euler(const float* denoised, float* x, std::size_t floats, float sigma, float sigma_next, cudaStream_t stream);
+void res_multistep(const float* denoised, const float* prev_denoised, float* x, std::size_t floats, float sigma,
+                   float sigma_next, float sigma_prev, cudaStream_t stream);
 void cfg_combine(float* cond_in_out, const float* uncond, float cfg_scale, std::size_t floats, cudaStream_t stream);
 
 }

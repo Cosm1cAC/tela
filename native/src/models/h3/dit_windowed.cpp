@@ -691,7 +691,12 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
     if (detached) model.plan.reblock_cache = std::move(detached);
     mask_output(ctx.win_reqs[wi], b.latents, step, b.denoised, stream);
     if (is_lcm) step_lcm(base, b.latents, step, b.denoised, b.x, stream);
+    else if (base.sampler == Sampler::res_multistep)
+      step_res_multistep(base, b.latents, step, b.denoised, step > 0 ? b.res_prev : nullptr, b.x, stream);
     else step_euler(base, b.latents, step, b.denoised, b.x, stream);
+    if (b.res_prev != nullptr)
+      CUDA_CHECK(cudaMemcpyAsync(b.res_prev, b.denoised, ctx.win_floats * sizeof(float), cudaMemcpyDeviceToDevice,
+                                 stream));
     if (defer) {
       marks[std::size_t(step + 1)].record(stream);
     } else {
@@ -880,6 +885,8 @@ void normalize_and_step_windowed(const Request& base, const WindowContext& ctx, 
       const std::vector<float>& na = base.step_noise_audio[step];
       for (std::size_t i = 0; i < ctx.total_a_floats; ++i) x_audio[i] = blend_f32(sigma_next, na[i], 1.f - sigma_next, acc_audio[i]);
     }
+  } else if (base.sampler == Sampler::res_multistep) {
+    throw std::runtime_error("sampler: res_multistep is not supported with blended windowing; use chain windows or euler");
   } else {
     if (!(sigma_cur > 0.f)) throw std::runtime_error("sampler: render_windowed requires positive sigma_cur for Euler/piFlow step");
     const float dt = sigma_next - sigma_cur;

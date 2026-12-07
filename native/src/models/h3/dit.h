@@ -39,9 +39,13 @@ enum class Sampler : std::uint8_t {
   lcm,
   euler,
   piflow,
+  res_multistep,
 };
 inline constexpr std::pair<std::string_view, Sampler> sampler_names[] = {
-    {"lcm", Sampler::lcm}, {"euler", Sampler::euler}, {"piflow", Sampler::piflow}};
+    {"lcm", Sampler::lcm},
+    {"euler", Sampler::euler},
+    {"piflow", Sampler::piflow},
+    {"res_multistep", Sampler::res_multistep}};
 int noise_count(Sampler sampler, int steps);
 
 struct Request {
@@ -144,7 +148,7 @@ struct Buffers {
   double* positions = nullptr;
   float* curve_t = nullptr;
 
-  float *x = nullptr, *x_in = nullptr, *denoised = nullptr;
+  float *x = nullptr, *x_in = nullptr, *denoised = nullptr, *res_prev = nullptr;
   __nv_bfloat16* text = nullptr;
   __nv_bfloat16* rope = nullptr;
   float* curve = nullptr;

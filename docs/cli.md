@@ -592,8 +592,8 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--width <px>`, `--height <px>` | from `--size` | Explicit width and height in pixels, multiples of 32 |
 | `--frames <N>` | auto: `1` for image ext, guide length for guided video, `73` otherwise | Frame count: `1` for stills, `17k+5` such as `73`, `124`, `209`, `243` for video |
 | `--seed <N>` | `0` | Deterministic RNG seed; `-1` picks a cryptographic random seed |
-| `--sampler <name>` | `lcm` | `lcm`, `euler`, or `piflow` (`piflow` defaults to the `pi-H3 1.5` schedule: `max_raw_t=1.0`, `final_step_size_scale=0.5`) |
-| `--steps <N>` | schedule length | Step count for `euler`, `lcm`, and `piflow` (e.g. `25` for base models, `4` for `pi-H3`); automatically generates the shifted sigma schedule from `--shift` (preferred over hand-copied `--knots` for standard base-model runs) |
+| `--sampler <name>` | `lcm` | `lcm`, `euler`, `piflow`, or `res_multistep` (`piflow` defaults to the `pi-H3 1.5` schedule: `max_raw_t=1.0`, `final_step_size_scale=0.5`; `res_multistep` is ComfyUI's second-order exponential integrator and enables distilled LoRAs trained against `res_multistep`) |
+| `--steps <N>` | schedule length | Step count for `euler`, `lcm`, `piflow`, and `res_multistep` (e.g. `25` for base models, `4` for `pi-H3`); automatically generates the shifted sigma schedule from `--shift` (preferred over hand-copied `--knots` for standard base-model runs) |
 | `--knots <csv>` | Pika 6-step ladder | Comma-separated sigma schedule ending in `0.0`; overrides `--shift` for the **video** schedule while `--shift` still controls the `video -> audio` sigma mapping (use for custom distilled ladders like LightX2V 8-step, Viggle Remake, or legacy `pi-H3 1.0`) |
 | `--cfg <float>` | `1.0` | Classifier-free guidance scale; `>1.0` enables `--prompt-neg` |
 | `--shift <V/A>` | `12/3` | Dual-clock video/audio flow shift; `12/3` for default and `pi-H3`, `6/3` for LightX2V 8-step FL2VA |

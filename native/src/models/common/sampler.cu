@@ -3,6 +3,8 @@
 #include "core/check.h"
 #include "core/math.h"
 
+#include <cmath>
+
 namespace h3::model {
 namespace {
 
@@ -49,6 +51,16 @@ __global__ void step_euler_kernel(const float* __restrict__ denoised, float* __r
   if (i < floats) {
     const float v = __fdiv_rn(__fsub_rn(x[i], denoised[i]), sigma);
     x[i] = __fadd_rn(x[i], __fmul_rn(dt, v));
+  }
+}
+
+__global__ void step_res_multistep_kernel(const float* __restrict__ denoised,
+                                          const float* __restrict__ prev_denoised, float* __restrict__ x,
+                                          std::size_t floats, float decay, float h, float b1, float b2) {
+  const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
+  if (i < floats) {
+    const float d = __fadd_rn(__fmul_rn(b1, denoised[i]), __fmul_rn(b2, prev_denoised[i]));
+    x[i] = __fadd_rn(__fmul_rn(decay, x[i]), __fmul_rn(h, d));
   }
 }
 
@@ -101,6 +113,28 @@ void euler(const float* denoised, float* x, std::size_t floats, float sigma, flo
   if (floats == 0) return;
   const float dt = sigma_next - sigma;
   step_euler_kernel<<<blocks_for(floats, k_threads), k_threads, 0, stream>>>(denoised, x, floats, sigma, dt);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void res_multistep(const float* denoised, const float* prev_denoised, float* x, std::size_t floats, float sigma,
+                   float sigma_next, float sigma_prev, cudaStream_t stream) {
+  if (prev_denoised == nullptr || sigma <= 0.f || sigma_next <= 0.f || sigma_prev <= 0.f) {
+    euler(denoised, x, floats, sigma, sigma_next, stream);
+    return;
+  }
+  if (floats == 0) return;
+  const float h = std::log(sigma / sigma_next);
+  const float c2 = std::log(sigma / sigma_prev) / h;
+  if (!(h > 0.f) || !(std::fabs(c2) > 1e-12f)) {
+    euler(denoised, x, floats, sigma, sigma_next, stream);
+    return;
+  }
+  const float phi1 = (1.f - std::exp(-h)) / h;
+  const float phi2 = (1.f - phi1) / h;
+  const float b2 = phi2 / c2;
+  const float b1 = phi1 - b2;
+  step_res_multistep_kernel<<<blocks_for(floats, k_threads), k_threads, 0, stream>>>(
+      denoised, prev_denoised, x, floats, std::exp(-h), h, b1, b2);
   CUDA_CHECK(cudaGetLastError());
 }
 

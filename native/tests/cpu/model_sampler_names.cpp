@@ -12,6 +12,10 @@ int main() {
     check::require(h3::parse::name_of(sampler_names, Sampler::euler) == "euler", "sampler_names does not print Sampler::euler as \"euler\"");
     check::require(h3::parse::named("sampler", "piflow", sampler_names) == Sampler::piflow, "sampler_names does not parse \"piflow\" as Sampler::piflow");
     check::require(h3::parse::name_of(sampler_names, Sampler::piflow) == "piflow", "sampler_names does not print Sampler::piflow as \"piflow\"");
+    check::require(h3::parse::named("sampler", "res_multistep", sampler_names) == Sampler::res_multistep,
+                   "sampler_names does not parse \"res_multistep\" as Sampler::res_multistep");
+    check::require(h3::parse::name_of(sampler_names, Sampler::res_multistep) == "res_multistep",
+                   "sampler_names does not print Sampler::res_multistep as \"res_multistep\"");
     const std::string refused = check::error_of([] { h3::parse::named("sampler", "heun", sampler_names); });
     check::require(refused.find("heun") != std::string::npos && refused.find("lcm") != std::string::npos,
                    "an unknown sampler must throw naming it and the samplers there are; it said: '" + refused + "'");
@@ -19,6 +23,7 @@ int main() {
 
     check::require(noise_count(Sampler::lcm, 6) == 5, "noise_count(lcm, 6) != 5");
     check::require(noise_count(Sampler::lcm, 1) == 0, "noise_count(lcm, 1) != 0");
+    check::require(noise_count(Sampler::res_multistep, 20) == 0, "noise_count(res_multistep, 20) != 0");
     check::require(!check::error_of([] { noise_count(Sampler::lcm, 0); }).empty(), "noise_count(lcm, 0) must throw");
   });
 }

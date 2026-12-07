@@ -69,7 +69,7 @@ void apply_sampler(Options& options, std::string_view key, std::string_view valu
       return;
     }
   }
-  fail(key, value, "must be one of lcm euler piflow");
+  fail(key, value, "must be one of lcm euler piflow res_multistep");
 }
 
 void apply_text_quant(Options& options, std::string_view raw_value, std::string_view type) {

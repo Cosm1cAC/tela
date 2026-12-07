@@ -2,6 +2,7 @@
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "models/h3/dit.h"
+#include "models/h3/dit_sampler.h"
 
 #include <algorithm>
 #include <cmath>
@@ -48,8 +49,40 @@ void expect(const char* what, int step, const Distance& d) {
 
 }  // namespace
 
+void res_multistep_oracle() {
+  Request request;
+  request.sigmas = {1.f, 0.5f, 0.2f, 0.f};
+  const std::size_t n = 257;
+  std::vector<float> x0(n), model(n), prev(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    x0[i] = 0.3f * float(i % 17) - 0.7f;
+    model[i] = 0.11f * float(i % 13) - 0.4f;
+    prev[i] = -0.2f * float(i % 7) + 0.05f;
+  }
+  DeviceBuf<float> x(x0), denoised(model), previous(prev);
+  Latents none{};
+  none.floats = n;
+  for (int step = 1; step < 3; ++step) {
+    step_res_multistep(request, none, step, denoised.ptr, previous.ptr, x.ptr, nullptr);
+    const double sigma = request.sigmas[step], sigma_next = request.sigmas[step + 1], sigma_prev = request.sigmas[step - 1];
+    std::vector<float> want(n);
+    if (sigma_next <= 0.0) {
+      want = model;
+    } else {
+      const double h = std::log(sigma / sigma_next), c2 = std::log(sigma / sigma_prev) / h;
+      const double phi1 = (1.0 - std::exp(-h)) / h, phi2 = (1.0 - phi1) / h;
+      const double b1 = phi1 - phi2 / c2, b2 = phi2 / c2;
+      for (std::size_t i = 0; i < n; ++i)
+        want[i] = float(std::exp(-h) * double(x0[i]) + h * (b1 * double(model[i]) + b2 * double(prev[i])));
+    }
+    expect("res_multistep", step, distance(x.download(), want));
+  }
+}
+
+
 int main() {
   return test_gpu::run("model_sampler", [] {
+    res_multistep_oracle();
     const Safetensors captured(check::data("p01/crush-05mp/request.safetensors"));
     const Safetensors steps(check::data("p01/crush-05mp/steps.safetensors"));
 

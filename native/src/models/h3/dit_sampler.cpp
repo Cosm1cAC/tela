@@ -88,7 +88,8 @@ int noise_count(Sampler sampler, int steps) {
   switch (sampler) {
     case Sampler::lcm: return steps - 1;
     case Sampler::euler:
-    case Sampler::piflow: return 0;
+    case Sampler::piflow:
+    case Sampler::res_multistep: return 0;
   }
   throw std::runtime_error("sampler: unknown sampler");
 }
@@ -131,12 +132,15 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
   return out;
 }
 
-void run_step(const Request& request, const Latents& latents, int step, const float* denoised, float* x,
-              cudaStream_t stream) {
+void run_step(const Request& request, const Latents& latents, int step, const float* denoised,
+              const float* prev_denoised, float* x, cudaStream_t stream) {
   switch (request.sampler) {
     case Sampler::lcm: step_lcm(request, latents, step, denoised, x, stream); return;
     case Sampler::euler:
     case Sampler::piflow: step_euler(request, latents, step, denoised, x, stream); return;
+    case Sampler::res_multistep:
+      step_res_multistep(request, latents, step, denoised, prev_denoised, x, stream);
+      return;
   }
 }
 
@@ -404,7 +408,10 @@ struct StepCacheRunner {
       plan::forecast_x0_gpu(prev_dev, prev2_dev, b.denoised, active_floats, attention.taylor_alpha, stream);
     }
     mask_output(request, b.latents, step, b.denoised, stream);
-    run_step(request, b.latents, step, b.denoised, b.x, stream);
+    run_step(request, b.latents, step, b.denoised, step > 0 ? b.res_prev : nullptr, b.x, stream);
+    if (b.res_prev != nullptr)
+      CUDA_CHECK(cudaMemcpyAsync(b.res_prev, b.denoised, b.latents.floats * sizeof(float), cudaMemcpyDeviceToDevice,
+                                 stream));
     ++consec_skips;
   }
 
@@ -549,6 +556,7 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   slots.add(b.x, floats, setup, head);
   slots.add(b.x_in, floats, setup, head);
   slots.add(b.denoised, floats, setup, head);
+  slots.add(b.res_prev, request.sampler == Sampler::res_multistep ? floats : 0, setup, head);
   slots.add(b.text, std::size_t(text) * hidden, setup, head);
   slots.add(b.rope, std::size_t(rows) * 3 * rope_freqs * 4, setup, head);
   slots.add(b.curve, std::size_t(steps) * timesteps * curve_dim, setup, head);
@@ -733,7 +741,9 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     }
     mask_output(request, b.latents, step, b.denoised, stream);
     if (step + 1 < steps) cache.snapshot(b, stream);
-    run_step(request, b.latents, step, b.denoised, b.x, stream);
+    run_step(request, b.latents, step, b.denoised, step > 0 ? b.res_prev : nullptr, b.x, stream);
+    if (b.res_prev != nullptr)
+      CUDA_CHECK(cudaMemcpyAsync(b.res_prev, b.denoised, floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
     cache.consec_skips = 0;
   };
 
@@ -815,6 +825,16 @@ void step_euler(const Request& request, const Latents& latents, int step, const 
   const float sigma = sigma_at(request, step);
   const float sigma_next = sigma_at(request, step + 1);
   steps::euler(denoised, x, latents.floats, sigma, sigma_next, stream);
+}
+
+void step_res_multistep(const Request& request, const Latents& latents, int step, const float* denoised,
+                        const float* prev_denoised, float* x, cudaStream_t stream) {
+  const float sigma = sigma_at(request, step);
+  const float sigma_next = sigma_at(request, step + 1);
+  const float sigma_prev = step > 0 ? sigma_at(request, step - 1) : sigma;
+  if (step > 0 && prev_denoised == nullptr)
+    throw std::runtime_error("step_res_multistep: previous denoised buffer is missing");
+  steps::res_multistep(denoised, prev_denoised, x, latents.floats, sigma, sigma_next, sigma_prev, stream);
 }
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
