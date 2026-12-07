@@ -574,7 +574,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   if (audio_floats > 0) r.audio = noise_scaling(r.sigmas.front(), r.noise_audio, r.clean_audio);
 
   r.sampler = settings.sampler;
-  const int noises = model::noise_count(settings.sampler, int(r.sigmas.size()) - 1);
+  const int noises = model::noise_count(settings.sampler, r.sigmas);
   for (int i = 0; i < noises; ++i) {
     r.step_noise_video.push_back(normal(video_floats, seed, step_noise_stream + 2 * i));
     if (audio_floats > 0) r.step_noise_audio.push_back(normal(audio_floats, seed, step_noise_stream + 2 * i + 1));
@@ -993,6 +993,13 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
     fail("pack_windows: --keyframe-until > 0 with keyframes is not supported with windowed MultiDiffusion; set --keyframe-until 0 or increase --window-frames");
   if (g.has_guides() && (c.ref_tokens_mode != RefTokensMode::full || c.has_ref_mask))
     fail("windowed MultiDiffusion does not support --ref-tokens codec/pcrg or --ref-mask; pass --ref-tokens full or increase --window-frames");
+  if (model::history_count(c.sampler) > 0) {
+    const int steps = std::max(1, c.steps);
+    const WindowSchedule ws = resolve_window_schedule(c.window_blend, steps, g.has_guides());
+    if (ws.seq_steps < steps)
+      fail("sampler: " + std::string(parse::name_of(model::sampler_names, c.sampler)) +
+           " is not supported with blended windowing; use --window-blend pin or a 0-history sampler (lcm, euler, euler_ancestral)");
+  }
 }
 
 WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const PackSettings& settings,
