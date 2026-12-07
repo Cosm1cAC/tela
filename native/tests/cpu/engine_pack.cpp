@@ -59,6 +59,7 @@ std::string bytes_of(const model::Request& request) {
   engine::request::write(request, file);
   std::ifstream in(file, std::ios::binary);
   std::string bytes((std::istreambuf_iterator<char>(in)), {});
+  in.close();
   std::filesystem::remove(file);
   return bytes;
 }
