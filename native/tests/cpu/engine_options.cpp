@@ -595,17 +595,36 @@ int main() {
         dr.gpu_name = "RTX 4090";
         dr.cc = 89;
         dr.support_status = "supported";
+        dr.cuda_toolkit = "13.4";
+        dr.l2_hints = true;
         dr.vram_free_bytes = 22ull << 30;
         dr.vram_total_bytes = 24ull << 30;
         dr.cache_dir = "/cache/w4a4";
         dr.cache_writable = true;
         dr.cache_keys = {{"e38f4820c0320894", "", "W4A4", 10ull << 30}};
         const std::string doc_plain = cli::format_doctor_text(dr, false);
-        require(doc_plain.find("sfumato - tela doctor") != std::string::npos && doc_plain.find("1 keys (10.0 GB)") != std::string::npos && doc_plain.find('\x1b') == std::string::npos,
-                "doctor plain text has no ANSI");
+        require(doc_plain.find("sfumato - tela doctor") != std::string::npos && doc_plain.find("1 keys (10.0 GB)") != std::string::npos &&
+                    doc_plain.find("CUDA 13.4 | l2_hints=on") != std::string::npos && doc_plain.find('\x1b') == std::string::npos,
+                "doctor plain text has no ANSI and reports build info");
         const std::string doc_col = cli::format_doctor_text(dr, true);
         require(doc_col.find("sfumato \xc2\xb7 tela doctor") != std::string::npos && doc_col.find("238;75;43") == std::string::npos,
                 "doctor coloured text is monochrome Sfumato with zero cinnabar");
+        const auto dj_on = cli::doctor::to_json(dr);
+        require(dj_on["build"]["cuda_toolkit"] == "13.4" && dj_on["build"]["l2_hints"] == true &&
+                    !dj_on["build"].contains("l2_hints_reason"),
+                "doctor json reports l2_hints=true cleanly");
+
+        cli::DoctorReport dr_off = dr;
+        dr_off.cuda_toolkit = cli::format_cuda_version(12080);
+        dr_off.l2_hints = false;
+        dr_off.l2_hints_reason = cli::l2_hints_off_reason(12080, dr_off.cuda_toolkit);
+        const std::string doc_off = cli::format_doctor_text(dr_off, false);
+        require(doc_off.find("CUDA 12.8 | l2_hints=off (built with CUDA 12.8, needs 13.4+)") != std::string::npos,
+                "doctor off text reports exact toolkit reason: " + doc_off);
+        const auto dj_off = cli::doctor::to_json(dr_off);
+        require(dj_off["build"]["cuda_toolkit"] == "12.8" && dj_off["build"]["l2_hints"] == false &&
+                    dj_off["build"]["l2_hints_reason"] == "built with CUDA 12.8, needs 13.4+",
+                "doctor json reports l2_hints=false reason");
       }
 
       {

@@ -7,6 +7,7 @@
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
 #include "h3/engine.h"
+#include "kernels/common/l2.h"
 #include "serve.h"
 
 #include <cuda_runtime.h>
@@ -41,9 +42,9 @@ struct DoctorFileEntry {
 };
 
 struct DoctorReport {
-  bool cuda_ok = false, ffmpeg_ok = false, ffprobe_ok = false, codec_gazer = false;
+  bool cuda_ok = false, ffmpeg_ok = false, ffprobe_ok = false, codec_gazer = false, l2_hints = false;
   int device = 0, cc = 0, driver_version = 0, runtime_version = 0;
-  std::string gpu_name, support_status = "unknown", ffmpeg_version;
+  std::string gpu_name, support_status = "unknown", ffmpeg_version, cuda_toolkit, l2_hints_reason;
   std::uint64_t vram_free_bytes = 0, vram_total_bytes = 0, ram_total_bytes = 0, ram_avail_bytes = 0;
   std::filesystem::path models_dir, write_dir, preset_path, cache_dir;
   std::vector<DoctorRootEntry> roots;
@@ -112,11 +113,26 @@ inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> activ
   std::sort(r.checkpoints.begin(), r.checkpoints.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
 }
 
+inline std::string format_cuda_version(int ver) {
+  if (ver <= 0) return {};
+  return std::format("{}.{}", ver / 1000, (ver % 1000) / 10);
+}
+
+inline std::string l2_hints_off_reason(int cuda_toolkit_ver, const std::string& cuda_toolkit) {
+  if (cuda_toolkit_ver >= 13040) return "disabled at build time (TELA_L2_HINTS=0)";
+  if (cuda_toolkit.empty()) return "needs CUDA 13.4+ toolkit";
+  return std::format("built with CUDA {}, needs 13.4+", cuda_toolkit);
+}
+
 inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem::path& models_override = {}) {
   namespace fs = std::filesystem;
   DoctorReport r;
   r.device = device;
   r.codec_gazer = engine::codec_gazer_available();
+  const int toolkit_ver = l2::cuda_toolkit_version();
+  r.cuda_toolkit = format_cuda_version(toolkit_ver);
+  r.l2_hints = l2::hints_enabled();
+  if (!r.l2_hints) r.l2_hints_reason = l2_hints_off_reason(toolkit_ver, r.cuda_toolkit);
 
   int count = 0;
   if (cudaGetDeviceCount(&count) == cudaSuccess && count > 0 && device >= 0 && device < count &&
@@ -186,9 +202,15 @@ inline nlohmann::json to_json(const DoctorReport& r) {
     ckpts.push_back(std::move(item));
   }
   for (const auto& k : r.cache_keys) keys.push_back({{"key", k.name}, {"bytes", k.bytes}});
+  nlohmann::json build_json = {
+      {"cuda_toolkit", r.cuda_toolkit},
+      {"l2_hints", r.l2_hints},
+  };
+  if (!r.l2_hints && !r.l2_hints_reason.empty()) build_json["l2_hints_reason"] = r.l2_hints_reason;
   return {
       {"ok", r.is_healthy()},
       {"abi_version", h3_abi_version()},
+      {"build", std::move(build_json)},
       {"gpu", {{"ok", r.cuda_ok}, {"device", r.device}, {"name", r.gpu_name}, {"cc", r.cc},
                {"support", r.support_status}, {"vram_free_mb", r.vram_free_bytes >> 20},
                {"vram_total_mb", r.vram_total_bytes >> 20}, {"driver_version", r.driver_version},
@@ -223,7 +245,12 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
   out += row(1, "gpu", r.cuda_ok ? std::format("{} (sm_{}){}{} / {} free{}{}", r.gpu_name, r.cc, sep,
                                                fmt_gb(r.vram_free_bytes), fmt_gb(r.vram_total_bytes), sep, r.support_status)
                                  : std::string("not detected (CUDA device unavailable)"));
-  out += row(2, "host", r.ram_total_bytes > 0 ? std::format("{} / {} free RAM", fmt_gb(r.ram_avail_bytes), fmt_gb(r.ram_total_bytes)) : "unknown");
+  const std::string cuda_str = r.cuda_toolkit.empty() ? std::string("CUDA unknown") : std::format("CUDA {}", r.cuda_toolkit);
+  const std::string l2_str =
+      r.l2_hints ? std::string("l2_hints=on")
+                 : std::format("l2_hints=off ({})", r.l2_hints_reason.empty() ? "needs CUDA 13.4+ toolkit" : r.l2_hints_reason);
+  out += row(2, "build", std::format("{}{}{}", cuda_str, sep, l2_str));
+  out += row(3, "host", r.ram_total_bytes > 0 ? std::format("{} / {} free RAM", fmt_gb(r.ram_avail_bytes), fmt_gb(r.ram_total_bytes)) : "unknown");
   std::string roots_str;
   for (std::size_t i = 0; i < r.roots.size(); ++i) {
     if (i) roots_str += ", ";
@@ -231,7 +258,7 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
   }
   if (roots_str.empty()) roots_str = r.models_dir.string();
   const std::string write_part = r.write_dir.empty() ? std::string{} : (std::string(sep) + "write=" + r.write_dir.string());
-  out += row(3, "models",
+  out += row(4, "models",
              roots_str.empty()
                  ? std::string("not found (create ~/.tela/models/{diffusion_models,text_encoders,vae,loras}, set TELA_MODELS / COMFYUI_MODELS, or pass --models <dir>)")
                  : std::format("{}{}{}{} checkpoints", roots_str, write_part, sep, r.checkpoints.size()));
@@ -252,7 +279,7 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
                           c.source.empty() ? "" : (std::string(sep) + c.source), sh);
     }
     if (r.checkpoints.size() > show) list += std::format(" (+{} more)", r.checkpoints.size() - show);
-    out += row(4, "weights", list);
+    out += row(5, "weights", list);
   }
   std::uint64_t cache_bytes = 0;
   for (const auto& k : r.cache_keys) cache_bytes += k.bytes;
@@ -265,10 +292,10 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
     if (r.cache_keys.size() > show) cache_str += ", ...";
     cache_str += "]";
   }
-  out += row(5, "cache", cache_str);
-  out += row(6, "assets", std::format("preset={}", r.preset_path.empty() ? "none" : r.preset_path.string()));
+  out += row(6, "cache", cache_str);
+  out += row(7, "assets", std::format("preset={}", r.preset_path.empty() ? "none" : r.preset_path.string()));
   const std::string ff_short = r.ffmpeg_ok ? r.ffmpeg_version.substr(0, r.ffmpeg_version.find(" Copyright")) : "missing";
-  out += row(7, "media", std::format("ffmpeg={} ({}ffprobe={})", r.ffmpeg_ok ? "ok" : "missing",
+  out += row(8, "media", std::format("ffmpeg={} ({}ffprobe={})", r.ffmpeg_ok ? "ok" : "missing",
                                      r.ffmpeg_ok ? ff_short + std::string(sep) : std::string{},
                                      r.ffprobe_ok ? "ok" : "missing"));
   return out;

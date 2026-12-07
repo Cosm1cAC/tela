@@ -418,7 +418,7 @@ tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors --qua
 
 ### 1. Install the Binary
 
-Prebuilt Linux and Windows releases ship as multi-arch fatbins for `sm_86`, `sm_89`, and `sm_120`. They require an NVIDIA driver supporting CUDA 12.8+ and `ffmpeg` and `ffprobe` on `PATH`.
+Prebuilt Linux and Windows releases ship as multi-arch fatbins for `sm_86`, `sm_89`, and `sm_120` in two CUDA builds: `cu134` (CUDA 13.0+ driver, L2 cache hints on) and `cu128` (CUDA 12.8+ driver fallback). The installers inspect `nvidia-smi` to pick the matching build automatically and require `ffmpeg` and `ffprobe` on `PATH`.
 
 ```bash
 # Linux (x86_64)
@@ -430,15 +430,15 @@ curl -fsSL https://raw.githubusercontent.com/sfumato-ai/tela/main/install.sh | s
 irm https://raw.githubusercontent.com/sfumato-ai/tela/main/install.ps1 | iex
 ```
 
-Optional environment variables: `TELA_VERSION` (default `latest`) and `TELA_INSTALL_DIR` (default `~/.local` on Linux, `%LOCALAPPDATA%\tela` on Windows).
+Optional environment variables: `TELA_CUDA` (`cu134` or `cu128`, or pass `--cuda` / `-Cuda`), `TELA_VERSION` (default `latest`), and `TELA_INSTALL_DIR` (default `~/.local` on Linux, `%LOCALAPPDATA%\tela` on Windows).
 
 <details>
 <summary><strong>Manual tarball / zip download</strong></summary>
 
-Download `tela-linux-x86_64.tar.gz` or `tela-windows-x86_64.zip` from [GitHub Releases](https://github.com/sfumato-ai/tela/releases/latest):
+Download `tela-linux-x86_64-cu134.tar.gz` or `tela-windows-x86_64-cu134.zip` for CUDA 13.0+ drivers (recommended), or the `-cu128` archives for CUDA 12.8+ drivers, from [GitHub Releases](https://github.com/sfumato-ai/tela/releases/latest):
 
 ```bash
-tar -xzf tela-linux-x86_64.tar.gz -C ~/.local
+tar -xzf tela-linux-x86_64-cu134.tar.gz -C ~/.local
 export PATH="$HOME/.local/bin:$PATH"
 tela doctor
 ```

@@ -1,4 +1,10 @@
+param(
+  [string]$Cuda = ""
+)
+
 & {
+  param([string]$RequestedCuda)
+
   $ErrorActionPreference = "Stop"
   $ProgressPreference = "SilentlyContinue"
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -8,8 +14,53 @@
     throw "tela requires Windows x86_64 (detected $Arch)."
   }
 
+  $ExplicitCuda = if ($RequestedCuda) { $RequestedCuda } elseif ($env:TELA_CUDA) { $env:TELA_CUDA } else { "" }
+  if ($ExplicitCuda) {
+    $CudaVariant = $ExplicitCuda.Trim().ToLowerInvariant()
+    if ($CudaVariant -eq "cu134") {
+      Write-Host "Using requested CUDA variant: cu134 (L2 hints ON; requires NVIDIA driver CUDA 13.0+)"
+    } elseif ($CudaVariant -eq "cu128") {
+      Write-Host "Using requested CUDA variant: cu128 (CUDA 12.8+ driver)"
+    } else {
+      throw "Invalid CUDA variant '$ExplicitCuda' (expected 'cu134' or 'cu128')."
+    }
+  } else {
+    $DriverCuda = ""
+    $DriverMajor = 0
+    $SmiCmd = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    $SmiExe = if ($SmiCmd) { $SmiCmd.Source } elseif ($env:ProgramFiles) { Join-Path $env:ProgramFiles "NVIDIA Corporation\NVSMI\nvidia-smi.exe" } else { "" }
+    if ($SmiExe -and (Test-Path $SmiExe)) {
+      $PrevEap = $ErrorActionPreference
+      try {
+        $ErrorActionPreference = "Continue"
+        $SmiOut = (& $SmiExe 2>$null | Out-String)
+        if ($SmiOut -match 'CUDA Version:\s*(\d+)\.(\d+)') {
+          $DriverMajor = [int]$Matches[1]
+          $DriverCuda = "$($Matches[1]).$($Matches[2])"
+        }
+      } catch {
+        $DriverCuda = ""
+      } finally {
+        $ErrorActionPreference = $PrevEap
+      }
+    }
+
+    if ($DriverCuda) {
+      if ($DriverMajor -ge 13) {
+        $CudaVariant = "cu134"
+        Write-Host "Detected NVIDIA driver CUDA $DriverCuda -> installing cu134 (L2 hints ON)"
+      } else {
+        $CudaVariant = "cu128"
+        Write-Host "Detected NVIDIA driver CUDA $DriverCuda -> installing cu128 (CUDA 12.x driver fallback)"
+      }
+    } else {
+      $CudaVariant = "cu128"
+      Write-Host "nvidia-smi unavailable -> defaulting to cu128 (override with TELA_CUDA=cu134 or -Cuda cu134)"
+    }
+  }
+
   $Repo = "sfumato-ai/tela"
-  $Asset = "tela-windows-x86_64.zip"
+  $Asset = "tela-windows-x86_64-$CudaVariant.zip"
   $Version = if ($env:TELA_VERSION) { $env:TELA_VERSION } else { "latest" }
   $InstallDir = if ($env:TELA_INSTALL_DIR) { $env:TELA_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "tela" }
 
@@ -61,4 +112,4 @@
   if (-not $HasUserPath) {
     Write-Host "`nAdded $BinDir to User PATH (restart open terminals to pick it up)."
   }
-}
+} -RequestedCuda $Cuda
