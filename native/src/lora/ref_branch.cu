@@ -134,13 +134,17 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, co
     throw std::invalid_argument("RefBranch::open: model dimensions must be positive");
   if (dims.ref_block_prefix.empty())
     throw std::invalid_argument("RefBranch::open: ref_block_prefix must not be empty");
+  const Safetensors st(file);
+  const auto& names = st.names();
+  if (std::any_of(names.begin(), names.end(), is_kron_tensor))
+    throw std::runtime_error(file.string() + ": LoKr supports :fold and :branch only.");
+
   auto rb = std::unique_ptr<RefBranch>(new RefBranch());
   rb->dims_ = dims;
   rb->blocks_.resize(std::size_t(dims.blocks));
   rb->piece_index_.assign(std::size_t(dims.blocks), -1);
   const auto targets = target_specs(dims);
 
-  const Safetensors st(file);
   std::optional<float> meta_alpha;
   if (const auto it = st.metadata().find("lora_alpha"); it != st.metadata().end() && !it->second.empty())
     meta_alpha = std::stof(it->second);
@@ -185,7 +189,7 @@ std::unique_ptr<RefBranch> RefBranch::open(const std::filesystem::path& file, co
     total_host += off;
   }
 
-  for (const std::string& name : st.names())
+  for (const std::string& name : names)
     if (!consumed.contains(name))
       throw std::runtime_error(file.string() + ": unexpected tensor '" + name + "' in ref-row LoRA");
   if (total_host == 0)

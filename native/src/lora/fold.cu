@@ -80,6 +80,19 @@ __global__ void apply_delta_vec4(float* __restrict__ w, const __nv_bfloat16* __r
   }
 }
 
+__global__ void __launch_bounds__(threads)
+    patch_kron(float* w, const __nv_bfloat16* w1, const __nv_bfloat16* w2, int rows, int cols,
+               int r2, int c2, int c1, int row_shift, float scale) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= std::size_t(rows) * std::size_t(cols)) return;
+  const int row = int(i / std::size_t(cols)), col = int(i % std::size_t(cols));
+  const int src_row = row < rows - row_shift ? row + row_shift : row - (rows - row_shift);
+  const float delta = __bfloat162float(w1[std::size_t(src_row / r2) * c1 + col / c2]) *
+                      __bfloat162float(w2[std::size_t(src_row % r2) * c2 + col % c2]);
+  float& value = w[i];
+  value = round_bf16(round_bf16(value) + round_bf16(scale * round_bf16(delta)));
+}
+
 __global__ void apply_delta_scalar(float* __restrict__ w, const __nv_bfloat16* __restrict__ delta, std::size_t n,
                                    float scale) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -154,26 +167,39 @@ void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaSt
   if (!work || work_bytes < std::size_t(cols) * sizeof(__nv_bfloat16)) {
     std::size_t max_delta = 0;
     for (const Factors& f : factors) {
+      if (f.w1) continue;
       const int eff_rows = f.out_rows > 0 ? f.out_rows : rows;
       max_delta = std::max(max_delta, std::size_t(std::max(0, eff_rows)) * std::size_t(cols) * sizeof(__nv_bfloat16));
     }
     const std::size_t need = std::min(k_default_scratch_bytes, round_up(max_delta, std::size_t(256)) + k_blas_ws_bytes);
-    if (need > 0 && local_arena.try_resize(need)) {
+    if (max_delta > 0 && local_arena.try_resize(need)) {
       work = local_arena.at(0);
       work_bytes = local_arena.capacity();
     }
   }
   for (const Factors& f : factors) {
-    if (f.rank < 1 || !f.a || !f.b)
-      throw std::runtime_error("lora fold: factors with rank " + std::to_string(f.rank) + " or no data");
     const int eff_rows = f.out_rows > 0 ? f.out_rows : rows;
-    if (f.row_offset < 0 || eff_rows <= 0 || f.row_offset + eff_rows > rows)
+    const auto end = std::int64_t(f.row_offset) + eff_rows;
+    if (f.row_offset < 0 || eff_rows <= 0 || end > rows)
       throw std::out_of_range("lora fold: row slice [" + std::to_string(f.row_offset) + ", " +
-                              std::to_string(f.row_offset + eff_rows) + ") exceeds rows " + std::to_string(rows));
+                              std::to_string(end) + ") exceeds rows " + std::to_string(rows));
     float* dst = w + std::size_t(f.row_offset) * std::size_t(cols);
-    if (try_fold_gemm(dst, f, eff_rows, cols, work, work_bytes, stream)) continue;
-    patch<<<dim3(div_up(cols, tile), div_up(eff_rows, tile)), dim3(lanes, lanes), 0, stream>>>(
-        dst, f.a, f.b, eff_rows, cols, f.rank, f.scale);
+    if (f.w1) {
+      if (!f.w2 || f.r1 < 1 || f.r2 < 1 || f.c1 < 1 || f.c2 < 1 ||
+          std::int64_t(f.r1) * f.r2 != eff_rows || std::int64_t(f.c1) * f.c2 != cols ||
+          (f.swap_kron_halves && eff_rows % 2 != 0))
+        throw std::runtime_error("lora fold: invalid kron factor shape");
+      const int row_shift = f.swap_kron_halves ? eff_rows / 2 : 0;
+      const std::size_t n = std::size_t(eff_rows) * std::size_t(cols);
+      patch_kron<<<blocks_for(n, threads), threads, 0, stream>>>(
+          dst, f.w1, f.w2, eff_rows, cols, f.r2, f.c2, f.c1, row_shift, f.scale);
+    } else {
+      if (f.rank < 1 || !f.a || !f.b)
+        throw std::runtime_error("lora fold: factors with rank " + std::to_string(f.rank) + " or no data");
+      if (try_fold_gemm(dst, f, eff_rows, cols, work, work_bytes, stream)) continue;
+      patch<<<dim3(div_up(cols, tile), div_up(eff_rows, tile)), dim3(lanes, lanes), 0, stream>>>(
+          dst, f.a, f.b, eff_rows, cols, f.rank, f.scale);
+    }
     CUDA_CHECK(cudaGetLastError());
   }
   if (local_arena.capacity() > 0) gpu::sync_setup(stream);

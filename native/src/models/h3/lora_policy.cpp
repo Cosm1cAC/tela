@@ -7,14 +7,8 @@
 namespace h3::model {
 namespace {
 
-bool is_lora_tensor_name(std::string_view sv) noexcept {
-  return sv.ends_with(".lora_A.weight") || sv.ends_with(".lora_B.weight") ||
-         sv.ends_with(".lora_down.weight") || sv.ends_with(".lora_up.weight") ||
-         sv.ends_with(".alpha");
-}
-
 bool is_dit_overlay_tensor_name(std::string_view name) noexcept {
-  if (name.starts_with("dwd_") || is_lora_tensor_name(name)) return false;
+  if (name.starts_with("dwd_") || lora::is_adapter_tensor(name)) return false;
   const std::string_view bare = lora::strip_prefixes(name);
   if (bare == "adaln_t_table" || bare == "rope.inv_freq" || bare == "time_embedder.table") return true;
   static constexpr std::string_view k_prefixes[] = {
@@ -88,7 +82,7 @@ bool has_dit_overlay_tensors(const std::filesystem::path& path) {
 
 bool has_dit_adapter_tensors(const std::filesystem::path& path) {
   return any_tensor_name(path, [](std::string_view name) {
-    return is_dit_overlay_tensor_name(name) || (!name.starts_with("dwd_") && is_lora_tensor_name(name));
+    return is_dit_overlay_tensor_name(name) || (!name.starts_with("dwd_") && lora::is_adapter_tensor(name));
   });
 }
 

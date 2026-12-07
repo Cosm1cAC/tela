@@ -50,6 +50,10 @@ struct Factors {
   int out_rows = 0;
   float scale = 0;
   int row_offset = 0;
+  const __nv_bfloat16* w1 = nullptr;
+  const __nv_bfloat16* w2 = nullptr;
+  int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+  bool swap_kron_halves = false;
 };
 
 struct HostFactors {
@@ -59,6 +63,10 @@ struct HostFactors {
   int out_rows = 0;
   float scale = 0;
   int row_offset = 0;
+  std::vector<__nv_bfloat16> w1;
+  std::vector<__nv_bfloat16> w2;
+  int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+  bool swap_kron_halves = false;
 };
 
 struct Linear {
@@ -88,6 +96,8 @@ struct Stack {
 };
 
 Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPolicy policy = {});
+bool is_adapter_tensor(std::string_view name) noexcept;
+bool is_kron_tensor(std::string_view name) noexcept;
 
 inline std::string_view strip_prefixes(std::string_view sv) noexcept {
   for (std::string_view pfx : {"model.", "diffusion_model.", "transformer."}) {
@@ -116,7 +126,9 @@ void gate_slice(const linear::Gate& gate, const __nv_bfloat16* delta, int row_be
 
 inline bool can_branch_down(std::span<const Factors> factors, int full_out_rows = 0) noexcept {
   for (const Factors& f : factors) {
-    if (f.rank <= 0 || f.scale == 0.f) continue;
+    if (f.scale == 0.f) continue;
+    if (f.w1) return false;
+    if (f.rank <= 0) continue;
     if (f.row_offset != 0) return false;
     if (full_out_rows > 0 && f.out_rows != full_out_rows) return false;
   }
@@ -130,6 +142,8 @@ int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int ro
                 linear::SwiGLUBranch* out, int max_out, cudaStream_t stream);
 void branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
             __nv_bfloat16* y, void* scratch, cudaStream_t stream, int out_cols = 0);
+bool try_branch_swiglu(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
+                       __nv_bfloat16* fc1, __nv_bfloat16* out, void* scratch, cudaStream_t stream, int out_cols);
 void branch_gate(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
                  const linear::Gate& gate, void* scratch, cudaStream_t stream, int out_cols = 0);
 

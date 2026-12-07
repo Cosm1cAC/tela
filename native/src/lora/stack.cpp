@@ -18,7 +18,9 @@ constexpr std::size_t alignment = 256;
 struct SuffixPair {
   std::string_view down, up;
 };
-constexpr SuffixPair suffix_pairs[] = {{".lora_A.weight", ".lora_B.weight"}, {".lora_down.weight", ".lora_up.weight"}};
+constexpr SuffixPair kron_pair{".lokr_w1", ".lokr_w2"};
+constexpr SuffixPair suffix_pairs[] = {
+    {".lora_A.weight", ".lora_B.weight"}, {".lora_down.weight", ".lora_up.weight"}, kron_pair};
 constexpr std::string_view alpha_suffix = ".alpha", dm_prefix = "diffusion_model.", kohya_prefix = "lora_unet_";
 
 std::string shape_text(const TensorView& v) {
@@ -99,31 +101,46 @@ struct BranchGroup {
   std::vector<BranchItem> items;
 };
 
-template <class Fn>
-void for_each_factor(const Stack& stack, Apply apply, std::string_view key, Fn&& fn) {
+std::span<const StackEntry> target_entries(const Stack& stack, std::string_view key) {
   auto it = stack.by_target.find(std::string(key));
   if (it == stack.by_target.end() && !key.starts_with(dm_prefix))
     it = stack.by_target.find(std::string(dm_prefix) + std::string(key));
-  if (it == stack.by_target.end()) return;
-  for (const StackEntry& entry : it->second) {
-    if (stack.files[entry.file_idx].apply != apply) continue;
+  return it == stack.by_target.end() ? std::span<const StackEntry>{} : std::span<const StackEntry>{it->second};
+}
+
+bool pack_branch(const Stack& stack, Apply apply, std::span<const StackEntry> entries) {
+  return apply == Apply::branch && std::none_of(entries.begin(), entries.end(), [&](const StackEntry& entry) {
+    const File& file = stack.files[entry.file_idx];
+    return entry.down_suffix == kron_pair.down && file.apply == Apply::branch && file.strength != 0.f;
+  });
+}
+
+template <class Fn>
+void for_each_factor(const Stack& stack, Apply apply, std::span<const StackEntry> entries, Fn&& fn) {
+  for (const StackEntry& entry : entries) {
+    const File& file = stack.files[entry.file_idx];
+    if (file.apply != apply) continue;
     const Safetensors& map = stack.maps[entry.file_idx];
     const std::string a_name = entry.stem + std::string(entry.down_suffix);
     const std::string b_name = entry.stem + std::string(entry.up_suffix);
-    const std::string alpha_name = entry.stem + std::string(alpha_suffix);
     const TensorView &a = map.at(a_name), &b = map.at(b_name);
+    if (entry.down_suffix == kron_pair.down) {
+      fn(map, entry, a_name, a, b_name, b, 0, file.strength);
+      continue;
+    }
+    const std::string alpha_name = entry.stem + std::string(alpha_suffix);
     const int rank = int(a.shape[0]), pad_r = padded_rank(apply, rank);
     double alpha = double(rank);
     if (map.has(alpha_name)) alpha = read_alpha(map, alpha_name);
-    else if (const auto meta = metadata_alpha(map, stack.files[entry.file_idx].path)) alpha = *meta;
-    const float scale = float(double(stack.files[entry.file_idx].strength) * (alpha / double(rank)));
+    else if (const auto meta = metadata_alpha(map, file.path)) alpha = *meta;
+    const float scale = float(double(file.strength) * (alpha / double(rank)));
     fn(map, entry, a_name, a, b_name, b, pad_r, scale);
   }
 }
 
-std::vector<BranchGroup> collect_branch_groups(const Stack& stack, std::string_view key) {
+std::vector<BranchGroup> collect_branch_groups(const Stack& stack, std::span<const StackEntry> entries) {
   std::vector<BranchGroup> groups;
-  for_each_factor(stack, Apply::branch, key,
+  for_each_factor(stack, Apply::branch, entries,
                   [&](const Safetensors& map, const StackEntry& entry, const std::string& a_name, const TensorView& a,
                       const std::string& b_name, const TensorView& b, int, float scale) {
                     if (scale == 0.f) return;
@@ -200,6 +217,28 @@ void check_factors(const File& file, const Safetensors& map, const Linear& linea
   }
 }
 
+void check_kron(const File& file, const Safetensors& map, const Linear& linear, std::string_view stem,
+                int row_offset, bool from_alias) {
+  const std::string where = file.path.string() + ": key '" + std::string(stem) + "': ";
+  const std::string w2_name = std::string(stem) + std::string(kron_pair.up);
+  if (!map.has(w2_name)) throw std::runtime_error(where + "lokr_w1 has no lokr_w2");
+  const auto& w1 = map.at(std::string(stem) + std::string(kron_pair.down));
+  const auto& w2 = map.at(w2_name);
+  if (!is_factor_dtype(w1.dtype) || !is_factor_dtype(w2.dtype))
+    throw std::runtime_error(where + "the kron factors are not BF16, F16 or F32");
+  if (w1.shape.size() != 2 || w2.shape.size() != 2)
+    throw std::runtime_error(where + "the kron factors are " + shape_text(w1) + " and " + shape_text(w2) +
+                             ", both must be 2-D");
+  const auto r1 = w1.shape[0], c1 = w1.shape[1], r2 = w2.shape[0], c2 = w2.shape[1];
+  if (r1 <= 0 || c1 <= 0 || r2 <= 0 || c2 <= 0 || row_offset < 0 || row_offset >= linear.rows ||
+      r1 > (linear.rows - row_offset) / r2 || (!from_alias && r1 * r2 != linear.rows) ||
+      linear.cols % c1 != 0 || linear.cols / c1 != c2)
+    throw std::runtime_error(where + "kron(" + shape_text(w1) + ", " + shape_text(w2) +
+                             ") at row_offset " + std::to_string(row_offset) +
+                             " does not match the weight, the linear is " +
+                             std::to_string(linear.rows) + " x " + std::to_string(linear.cols));
+}
+
 std::vector<__nv_bfloat16> read_factor_host(const Safetensors& map, const std::string& name, const TensorView& view,
                                             std::int64_t dst_rows, std::int64_t dst_cols, bool swap_row_halves) {
   const std::size_t sr = std::size_t(view.shape[0]), sc = std::size_t(view.shape[1]);
@@ -249,6 +288,10 @@ ClassifiedTensor classify_tensor_suffix(std::string_view sv) noexcept {
 
 }
 
+bool is_adapter_tensor(std::string_view name) noexcept { return classify_tensor_suffix(name).kind != TensorKind::none; }
+
+bool is_kron_tensor(std::string_view name) noexcept { return name.ends_with(kron_pair.down) || name.ends_with(kron_pair.up); }
+
 Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPolicy policy) {
   std::unordered_map<std::string, const Linear*> by_key;
   by_key.reserve(linears.size() * 3);
@@ -270,7 +313,8 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
       if (ct.kind == TensorKind::none) {
         if (is_overlay_tensor(sv, policy, by_key)) continue;
         throw std::runtime_error(file.path.string() + ": tensor '" + name +
-                                 "' is not <key>.lora_A/.lora_B.weight, <key>.lora_down/.lora_up.weight or <key>.alpha");
+                                 "' is not <key>.lora_A/.lora_B.weight, <key>.lora_down/.lora_up.weight, "
+                                 "<key>.lokr_w1/.lokr_w2 or <key>.alpha");
       }
       const std::string_view raw_key = sv.substr(0, sv.size() - ct.suffix.size());
       const std::string_view canonical = strip_prefixes(raw_key);
@@ -289,7 +333,11 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
         throw std::runtime_error(file.path.string() + ": tensor '" + name + "' (key '" + std::string(raw_key) +
                                  "') names no linear of the model");
       if (ct.kind == TensorKind::down) {
-        check_factors(file, map, *target, raw_key, ct.pair, row_offset, from_alias);
+        if (ct.pair.down == kron_pair.down) {
+          check_kron(file, map, *target, raw_key, row_offset, from_alias);
+        } else {
+          check_factors(file, map, *target, raw_key, ct.pair, row_offset, from_alias);
+        }
         stack.by_target[target->key].push_back(
             {file_idx, std::string(raw_key), ct.pair.down, ct.pair.up, row_offset, swap_up_halves});
       } else if (ct.kind == TensorKind::up) {
@@ -308,27 +356,29 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
 }
 
 std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key) {
+  const auto entries = target_entries(stack, key);
   std::size_t bytes = 0;
-  if (apply == Apply::branch) {
-    for (const BranchGroup& g : collect_branch_groups(stack, key)) {
+  if (pack_branch(stack, apply, entries)) {
+    for (const BranchGroup& g : collect_branch_groups(stack, entries)) {
       bytes += round_up(bf16_bytes(g.pad_rank, g.in_cols), alignment) +
                round_up(bf16_bytes(g.out_rows, g.pad_rank), alignment);
     }
     return bytes;
   }
-  for_each_factor(stack, apply, key,
+  for_each_factor(stack, apply, entries,
                   [&](const Safetensors&, const StackEntry&, const std::string&, const TensorView& a,
                       const std::string&, const TensorView& b, int pad_r, float) {
-                    bytes += round_up(bf16_bytes(pad_r, a.shape[1]), alignment) +
-                             round_up(bf16_bytes(b.shape[0], pad_r), alignment);
+                    bytes += round_up(bf16_bytes(pad_r ? pad_r : a.shape[0], a.shape[1]), alignment) +
+                             round_up(bf16_bytes(b.shape[0], pad_r ? pad_r : b.shape[1]), alignment);
                   });
   return bytes;
 }
 
 std::vector<HostFactors> read_host(const Stack& stack, Apply apply, std::string_view key) {
+  const auto entries = target_entries(stack, key);
   std::vector<HostFactors> out;
-  if (apply == Apply::branch) {
-    for (const BranchGroup& g : collect_branch_groups(stack, key)) {
+  if (pack_branch(stack, apply, entries)) {
+    for (const BranchGroup& g : collect_branch_groups(stack, entries)) {
       HostFactors hf{};
       build_group_host(g, hf.a, hf.b, hf.scale);
       hf.rank = g.pad_rank;
@@ -338,9 +388,19 @@ std::vector<HostFactors> read_host(const Stack& stack, Apply apply, std::string_
     }
     return out;
   }
-  for_each_factor(stack, apply, key,
+  for_each_factor(stack, apply, entries,
                   [&](const Safetensors& map, const StackEntry& entry, const std::string& a_name, const TensorView& a,
                       const std::string& b_name, const TensorView& b, int pad_r, float scale) {
+                    if (pad_r == 0) {
+                      out.push_back({.out_rows = int(a.shape[0] * b.shape[0]),
+                                     .scale = scale, .row_offset = entry.row_offset,
+                                     .w1 = read_factor_host(map, a_name, a, a.shape[0], a.shape[1], false),
+                                     .w2 = read_factor_host(map, b_name, b, b.shape[0], b.shape[1], false),
+                                     .r1 = int(a.shape[0]), .c1 = int(a.shape[1]),
+                                     .r2 = int(b.shape[0]), .c2 = int(b.shape[1]),
+                                     .swap_kron_halves = entry.swap_up_halves});
+                      return;
+                    }
                     out.push_back({.a = read_factor_host(map, a_name, a, pad_r, a.shape[1], false),
                                    .b = read_factor_host(map, b_name, b, b.shape[0], pad_r, entry.swap_up_halves),
                                    .rank = pad_r,
@@ -353,6 +413,7 @@ std::vector<HostFactors> read_host(const Stack& stack, Apply apply, std::string_
 
 std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key, void* memory,
                                   cudaStream_t stream, PinnedUploader* uploader) {
+  const auto entries = target_entries(stack, key);
   std::vector<Factors> factors;
   std::vector<DevCopy> batch;
   std::vector<std::vector<__nv_bfloat16>> conv_bufs;
@@ -383,8 +444,8 @@ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_v
     }
     return upload_vec(read_factor_host(map, name, view, dst_rows, dst_cols, swap_row_halves));
   };
-  if (apply == Apply::branch) {
-    for (const BranchGroup& g : collect_branch_groups(stack, key)) {
+  if (pack_branch(stack, apply, entries)) {
+    for (const BranchGroup& g : collect_branch_groups(stack, entries)) {
       if (g.items.size() == 1) {
         const BranchItem& it = g.items[0];
         factors.push_back({.a = upload(*it.map, it.a_name, *it.a, g.pad_rank, g.in_cols, false),
@@ -408,9 +469,19 @@ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_v
     if (uploader && !batch.empty()) uploader->upload_batch(batch, stream);
     return factors;
   }
-  for_each_factor(stack, apply, key,
+  for_each_factor(stack, apply, entries,
                   [&](const Safetensors& map, const StackEntry& entry, const std::string& a_name, const TensorView& a,
                       const std::string& b_name, const TensorView& b, int pad_r, float scale) {
+                    if (pad_r == 0) {
+                      factors.push_back({.out_rows = int(a.shape[0] * b.shape[0]),
+                                         .scale = scale, .row_offset = entry.row_offset,
+                                         .w1 = upload(map, a_name, a, a.shape[0], a.shape[1], false),
+                                         .w2 = upload(map, b_name, b, b.shape[0], b.shape[1], false),
+                                         .r1 = int(a.shape[0]), .c1 = int(a.shape[1]),
+                                         .r2 = int(b.shape[0]), .c2 = int(b.shape[1]),
+                                         .swap_kron_halves = entry.swap_up_halves});
+                      return;
+                    }
                     factors.push_back({.a = upload(map, a_name, a, pad_r, a.shape[1], false),
                                        .b = upload(map, b_name, b, b.shape[0], pad_r, entry.swap_up_halves),
                                        .rank = pad_r,

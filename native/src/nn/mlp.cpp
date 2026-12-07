@@ -206,7 +206,10 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
         perf::state().swiglu_quant.hit(false, sq_reason, !fc1.has_branch() && !chunk_post_fc1);
       }
       linear::multiply(fc1.format, fc1.path, fc1_in.coded, fc1.w, fc1_out.data, c.stream);
-      if (fc1.has_branch())
+      const bool branch_act = need_sw_strip && !chunk_post_fc1 && fc1.has_branch() &&
+                              lora::try_branch_swiglu(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_out.data,
+                                                      act_buf.data, fc1_br_ws.data, c.stream, fc1.out_features());
+      if (fc1.has_branch() && !branch_act)
         lora::branch(fc1.branch, linear::Input::plain, fc1_in.plain.data, n, in_cols, fc1_out.data, fc1_br_ws.data,
                      c.stream, fc1.out_features());
       if (chunk_post_fc1)
@@ -214,7 +217,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                           chunk_r0, n, fc1_out, nullptr, fc1_in.plain, linear::Input::plain, c.stream);
       if (mlp.act == Activation::swiglu) {
         if (need_sw_strip) {
-          lora::swiglu_strip(fc1_out.data, 0, n, fc2.in_features(), act_buf.data, c.stream);
+          if (!branch_act) lora::swiglu_strip(fc1_out.data, 0, n, fc2.in_features(), act_buf.data, c.stream);
           fc2_plain = act_buf;
         } else {
           fc2_plain = fc1_out;

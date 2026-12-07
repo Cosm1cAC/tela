@@ -14,6 +14,7 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -91,22 +92,30 @@ __global__ void __launch_bounds__(kNormThreads, 1)
   }
 }
 
+template <int Vec>
 __global__ void __launch_bounds__(256)
-    gate_slice_kernel(uint4* __restrict__ h, const uint4* __restrict__ delta, const float* __restrict__ gate,
+    gate_slice_kernel(__nv_bfloat16* __restrict__ h, const __nv_bfloat16* __restrict__ delta,
+                      const float* __restrict__ gate,
                       int stride, const norm::Range* __restrict__ ranges, int range_count,
                       const std::int32_t* __restrict__ row_mod, int row_begin, int row_count, int width) {
-  const std::size_t vecs = std::size_t(width) >> 3;
+  const int vecs = width / Vec;
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= std::size_t(row_count) * vecs) return;
   const int row = row_begin + int(idx / vecs), vcol = int(idx % vecs);
   const std::size_t h_idx = std::size_t(row) * vecs + vcol;
-  float hv[8], dv[8], gv[8];
-  linear::unpack_bf16(h[h_idx], hv);
-  linear::unpack_bf16(delta[idx], dv);
-  load_f8(gate + std::size_t(norm::find_mod(ranges, range_count, row_mod, row)) * stride + vcol * 8, gv);
+  const float* g = gate + std::size_t(norm::find_mod(ranges, range_count, row_mod, row)) * stride + vcol * Vec;
+  if constexpr (Vec == kVec) {
+    float hv[kVec], dv[kVec], gv[kVec];
+    auto& dst = reinterpret_cast<uint4*>(h)[h_idx];
+    linear::unpack_bf16(dst, hv);
+    linear::unpack_bf16(reinterpret_cast<const uint4*>(delta)[idx], dv);
+    load_f8(g, gv);
 #pragma unroll
-  for (int j = 0; j < 8; ++j) hv[j] = fmaf(dv[j], gv[j], hv[j]);
-  h[h_idx] = detail::pack8_bf16(hv);
+    for (int j = 0; j < kVec; ++j) hv[j] = fmaf(dv[j], gv[j], hv[j]);
+    dst = detail::pack8_bf16(hv);
+  } else {
+    h[h_idx] = __float2bfloat16_rn(fmaf(__bfloat162float(delta[idx]), *g, __bfloat162float(h[h_idx])));
+  }
 }
 
 __global__ void __launch_bounds__(256)
@@ -556,13 +565,455 @@ __global__ void __launch_bounds__(256, 2)
   }
 }
 
+template <int K, int Groups>
+__device__ __forceinline__ void kron_dot8(const __nv_bfloat16* x, const __nv_bfloat16* w, int c1, int stride,
+                                          std::ptrdiff_t w_stride, float (&sum)[Groups][kVec]) {
+  for (int k = 0; k < (K != 0 ? K : c1); ++k) {
+    float v[kVec];
+    linear::unpack_bf16(*reinterpret_cast<const uint4*>(x + std::size_t(k) * stride), v);
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+      const float weight = __bfloat162float(w[g * w_stride + k]);
+#pragma unroll
+      for (int j = 0; j < kVec; ++j) sum[g][j] = fmaf(weight, v[j], sum[g][j]);
+    }
+  }
+}
+
+template <int K>
+__device__ __forceinline__ uint4 kron_activate(const __nv_bfloat16* x, const __nv_bfloat16* w, int c1,
+                                              int stride, std::ptrdiff_t w_stride,
+                                              uint4 base_gate, uint4 base_up, float scale) {
+  float sum[2][kVec]{};
+  kron_dot8<K>(x, w, c1, stride, w_stride, sum);
+  float gate[kVec], up[kVec];
+  linear::unpack_bf16(base_gate, gate);
+  linear::unpack_bf16(base_up, up);
+#pragma unroll
+  for (int j = 0; j < kVec; ++j) {
+    const float g = __bfloat162float(__float2bfloat16_rn(fmaf(scale, sum[0][j], gate[j])));
+    const float u = __bfloat162float(__float2bfloat16_rn(fmaf(scale, sum[1][j], up[j])));
+    gate[j] = linear::swiglu(g, u);
+  }
+  return detail::pack8_bf16(gate);
+}
+
+template <int K>
+__global__ void __launch_bounds__(256)
+    kron_swiglu(const __nv_bfloat16* __restrict__ mid, const __nv_bfloat16* __restrict__ w1,
+                const uint4* __restrict__ fc1, uint4* __restrict__ out,
+                int rows, int cols, int c1, int r2, bool swap_halves, float scale) {
+  const int vecs = cols / kVec;
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= std::size_t(rows) * vecs) return;
+  const int row = int(i / vecs), vcol = int(i % vecs), col = vcol * kVec;
+  const std::ptrdiff_t half_w = std::ptrdiff_t(cols / r2) * c1;
+  const auto* w = w1 + std::size_t(col / r2) * c1 + (swap_halves ? half_w : 0);
+  const auto* x = mid + std::size_t(row) * c1 * r2 + col % r2;
+  const std::size_t at = std::size_t(row) * (2 * vecs) + vcol;
+  out[i] = kron_activate<K>(x, w, c1, r2, swap_halves ? -half_w : half_w, fc1[at], fc1[at + vecs], scale);
+}
+
+template <int Vec, int K = 0>
+__global__ void __launch_bounds__(256)
+    kron_mix(const __nv_bfloat16* __restrict__ mid, const __nv_bfloat16* __restrict__ w1,
+             __nv_bfloat16* y, linear::Gate gate, int gate_row, int rows, int out_rows, int row_offset,
+             int ldy, int c1, int r2, int col_shift, float scale, bool accum) {
+  const int vecs = out_rows / Vec;
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= std::size_t(rows) * vecs) return;
+  const int row = int(i / vecs), col = int(i % vecs) * Vec, dst_col = row_offset + col;
+  const int src = col < out_rows - col_shift ? col + col_shift : col - (out_rows - col_shift);
+  const auto* w = w1 + std::size_t(src / r2) * c1;
+  const auto* x = mid + std::size_t(row) * c1 * r2 + src % r2;
+  float sum[1][Vec]{};
+  if constexpr (Vec == kVec) {
+    kron_dot8<K>(x, w, c1, r2, 0, sum);
+  } else {
+    for (int k = 0; k < c1; ++k)
+      sum[0][0] = fmaf(__bfloat162float(w[k]), __bfloat162float(x[std::size_t(k) * r2]), sum[0][0]);
+  }
+  auto* dst = y ? y + std::size_t(row) * ldy + dst_col
+                : gate.h + std::size_t(gate_row + row) * ldy + dst_col;
+  float base[Vec]{};
+  if (accum) {
+    if constexpr (Vec == kVec) linear::unpack_bf16(*reinterpret_cast<const uint4*>(dst), base);
+    else base[0] = __bfloat162float(*dst);
+  }
+  if (gate.h) {
+    const int mod = norm::find_mod(gate.ranges, gate.count, gate.row_mod, gate_row + row);
+    const auto* table = gate.table + std::size_t(mod) * gate.stride + dst_col;
+    float g[Vec];
+    if constexpr (Vec == kVec) load_f8(table, g);
+    else g[0] = *table;
+#pragma unroll
+    for (int j = 0; j < Vec; ++j)
+      base[j] = fmaf(__bfloat162float(__float2bfloat16_rn(scale * sum[0][j])), g[j], base[j]);
+  } else {
+#pragma unroll
+    for (int j = 0; j < Vec; ++j) base[j] = fmaf(scale, sum[0][j], base[j]);
+  }
+  if constexpr (Vec == kVec) *reinterpret_cast<uint4*>(dst) = detail::pack8_bf16(base);
+  else *dst = __float2bfloat16_rn(base[0]);
+}
+
+__device__ __forceinline__ void ldmatrix_x4_trans(std::uint32_t& r0, std::uint32_t& r1, std::uint32_t& r2,
+                                                  std::uint32_t& r3, const void* smem_ptr) {
+  const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+               : "r"(addr));
+}
+
+struct KronW1Args {
+  const __nv_bfloat16* x;
+  const __nv_bfloat16* w1;
+  __nv_bfloat16* y;
+  linear::Gate gate;
+  int gate_row;
+  int rows;
+  int r1;
+  int c1;
+  int inner;
+  int row_offset;
+  int out_stride;
+  float scale;
+  bool swap_halves;
+};
+
+template <int BM, bool Accum, bool Gated>
+__global__ void __launch_bounds__(BM == 64 ? 256 : 128, 2)
+    kron_w1_tc_kernel(KronW1Args args) {
+  using namespace linear::int4::detail;
+  constexpr int k_threads = (BM == 64) ? 256 : 128;
+  constexpr int k_bn = 64, k_bk = 32, k_out_ld = k_bn + 8;
+  constexpr int k_pass_m = 32;
+  constexpr int k_passes = BM / k_pass_m;
+
+  const int bm = int(blockIdx.x) * BM;
+  const int bn = int(blockIdx.y) * k_bn;
+  const int batch = int(blockIdx.z);
+  if (bm >= args.r1 || bn >= args.inner || batch >= args.rows) return;
+
+  const int tid = int(threadIdx.x);
+  const int warp = tid >> 5, lane = tid & 31;
+  const int wm = warp >> 1, wn = warp & 1;
+  const int gid = lane >> 2, t4 = lane & 3;
+  const int half_r1 = args.r1 >> 1;
+  const int num_k = (args.c1 + k_bk - 1) / k_bk;
+
+  __shared__ union {
+    struct {
+      alignas(128) std::uint8_t a[2][BM * k_bk * 2];
+      alignas(128) std::uint8_t b[2][k_bk * k_bn * 2];
+    } main;
+    alignas(128) float out[k_pass_m * k_out_ld];
+  } smem;
+  __shared__ int s_mod;
+  if constexpr (Gated) {
+    if (tid == 0) s_mod = norm::find_mod(args.gate.ranges, args.gate.count, args.gate.row_mod, args.gate_row + batch);
+  }
+
+  const std::uint64_t pf = l2::policy<l2::Evict::first>();
+  const std::uint64_t pl = l2::policy<l2::Evict::last>();
+  const __nv_bfloat16* x_batch = args.x + std::size_t(batch) * args.c1 * args.inner;
+  const bool a_async = ((args.c1 & 7) == 0) && ((reinterpret_cast<std::uintptr_t>(args.w1) & 15) == 0);
+  const bool b_async = ((args.inner & 7) == 0) && ((reinterpret_cast<std::uintptr_t>(x_batch) & 15) == 0);
+  const bool b_vec4 = ((args.inner & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(x_batch) & 7) == 0);
+
+  auto load_stage = [&](int kt, int st) {
+    const int k0 = kt * k_bk;
+    constexpr int k_a_chunks = BM * 4;
+#pragma unroll
+    for (int idx = tid; idx < k_a_chunks; idx += k_threads) {
+      const int r_loc = idx >> 2, k8 = idx & 3;
+      const int g_r = bm + r_loc, g_k = k0 + k8 * 8;
+      std::uint8_t* dst = smem.main.a[st] + swizzle64_offset(r_loc, k8);
+      if (a_async) {
+        if (g_r < args.r1 && g_k < args.c1) {
+          const int src_r = args.swap_halves ? (g_r < half_r1 ? g_r + half_r1 : g_r - half_r1) : g_r;
+          l2::cp_async16<l2::Evict::last>(dst, args.w1 + std::size_t(src_r) * args.c1 + g_k, pl);
+        } else {
+          cp_async_cg_16(dst, args.w1, false);
+        }
+      } else if (g_r < args.r1 && g_k < args.c1) {
+        const int src_r = args.swap_halves ? (g_r < half_r1 ? g_r + half_r1 : g_r - half_r1) : g_r;
+        const __nv_bfloat16* wp = args.w1 + std::size_t(src_r) * args.c1 + g_k;
+        auto* sp = reinterpret_cast<__nv_bfloat16*>(dst);
+        const __nv_bfloat16 zero = __float2bfloat16_rn(0.f);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sp[j] = (g_k + j < args.c1) ? wp[j] : zero;
+      } else {
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+      }
+    }
+#pragma unroll
+    for (int idx = tid; idx < 256; idx += k_threads) {
+      const int k_loc = idx >> 3, n8 = idx & 7;
+      const int g_k = k0 + k_loc, g_n = bn + n8 * 8;
+      std::uint8_t* dst = smem.main.b[st] + swizzle128_offset(k_loc, n8);
+      if (b_async) {
+        if (g_k < args.c1 && g_n < args.inner)
+          l2::cp_async16<l2::Evict::first>(dst, x_batch + std::size_t(g_k) * args.inner + g_n, pf);
+        else
+          cp_async_cg_16(dst, args.x, false);
+      } else if (g_k < args.c1 && g_n < args.inner) {
+        const __nv_bfloat16* xp = x_batch + std::size_t(g_k) * args.inner + g_n;
+        if (b_vec4 && g_n + 4 <= args.inner) {
+          const uint2 lo = *reinterpret_cast<const uint2*>(xp);
+          const uint2 hi = (g_n + 8 <= args.inner) ? *reinterpret_cast<const uint2*>(xp + 4) : make_uint2(0, 0);
+          *reinterpret_cast<uint4*>(dst) = make_uint4(lo.x, lo.y, hi.x, hi.y);
+        } else {
+          auto* sp = reinterpret_cast<__nv_bfloat16*>(dst);
+          const __nv_bfloat16 zero = __float2bfloat16_rn(0.f);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) sp[j] = (g_n + j < args.inner) ? xp[j] : zero;
+        }
+      } else {
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+      }
+    }
+    if (a_async || b_async) cp_async_commit();
+  };
+
+  float acc[4][4]{};
+  if (num_k > 0) {
+    load_stage(0, 0);
+    if (a_async || b_async) cp_async_wait<0>();
+    __syncthreads();
+  }
+
+  for (int kt = 0; kt < num_k; ++kt) {
+    const int st = kt & 1;
+    if (kt + 1 < num_k) load_stage(kt + 1, st ^ 1);
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      std::uint32_t a0, a1, a2, a3;
+      ldmatrix_x4(a0, a1, a2, a3, smem.main.a[st] + swizzle64_offset(wm * 16 + (lane & 15), ks * 2 + (lane >> 4)));
+#pragma unroll
+      for (int ni2 = 0; ni2 < 2; ++ni2) {
+        const int n_col8 = (wn * 32 + ni2 * 16) >> 3;
+        std::uint32_t b00, b10, b01, b11;
+        ldmatrix_x4_trans(b00, b10, b01, b11,
+                          smem.main.b[st] + swizzle128_offset(ks * 16 + (lane & 15), n_col8 + (lane >> 4)));
+        const int n0 = ni2 * 2, n1 = n0 + 1;
+        mma_bf16_m16n8k16(acc[n0][0], acc[n0][1], acc[n0][2], acc[n0][3], a0, a1, a2, a3, b00, b10);
+        mma_bf16_m16n8k16(acc[n1][0], acc[n1][1], acc[n1][2], acc[n1][3], a0, a1, a2, a3, b01, b11);
+      }
+    }
+    if (kt + 1 < num_k && (a_async || b_async)) cp_async_wait<0>();
+    __syncthreads();
+  }
+
+  __nv_bfloat16* dst_row = Gated ? (args.gate.h + std::size_t(args.gate_row + batch) * args.out_stride)
+                                 : (args.y + std::size_t(batch) * args.out_stride);
+  const float* gate_row_ptr = Gated ? (args.gate.table + std::size_t(s_mod) * args.gate.stride) : nullptr;
+  const bool out_vec8 = ((args.inner | args.row_offset | args.out_stride) & 7) == 0 &&
+                        ((reinterpret_cast<std::uintptr_t>(dst_row) & 15) == 0) &&
+                        (!Gated || ((args.gate.stride & 7) == 0));
+  const bool out_vec4 = ((args.inner | args.row_offset | args.out_stride) & 3) == 0 &&
+                        ((reinterpret_cast<std::uintptr_t>(dst_row) & 7) == 0) &&
+                        (!Gated || ((args.gate.stride & 3) == 0));
+
+#pragma unroll
+  for (int pass = 0; pass < k_passes; ++pass) {
+    if (k_passes == 1 || (wm >> 1) == pass) {
+      const int r0 = (wm & 1) * 16 + gid, r1 = r0 + 8;
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const int c = wn * 32 + ni * 8 + t4 * 2;
+        *reinterpret_cast<float2*>(smem.out + r0 * k_out_ld + c) =
+            make_float2(acc[ni][0] * args.scale, acc[ni][1] * args.scale);
+        *reinterpret_cast<float2*>(smem.out + r1 * k_out_ld + c) =
+            make_float2(acc[ni][2] * args.scale, acc[ni][3] * args.scale);
+      }
+    }
+    __syncthreads();
+
+    const int bm_pass = bm + pass * k_pass_m;
+    if (out_vec8) {
+#pragma unroll
+      for (int idx = tid; idx < 256; idx += k_threads) {
+        const int r_loc = idx >> 3, c_loc = (idx & 7) * 8;
+        const int g_r = bm_pass + r_loc, g_n = bn + c_loc;
+        if (g_r >= args.r1 || g_n >= args.inner) continue;
+        const int dst_col = args.row_offset + g_r * args.inner + g_n;
+        __nv_bfloat16* dp = dst_row + dst_col;
+        const float* sp = smem.out + r_loc * k_out_ld + c_loc;
+        const float4 s0 = *reinterpret_cast<const float4*>(sp);
+        const float4 s1 = *reinterpret_cast<const float4*>(sp + 4);
+        float dv[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+        if constexpr (Gated) {
+          float hv[8], gv[8];
+          linear::unpack_bf16(l2::ld_kv<l2::Evict::first>(dp, pf), hv);
+          load_f8(gate_row_ptr + dst_col, gv);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) dv[j] = fmaf(__bfloat162float(__float2bfloat16_rn(dv[j])), gv[j], hv[j]);
+        } else if constexpr (Accum) {
+          float yv[8];
+          linear::unpack_bf16(l2::ld_kv<l2::Evict::first>(dp, pf), yv);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) dv[j] += yv[j];
+        }
+        const uint4 out_u = detail::pack8_bf16(dv);
+        l2::store_f32x4_cs(reinterpret_cast<float*>(dp), *reinterpret_cast<const float4*>(&out_u));
+      }
+    } else if (out_vec4) {
+#pragma unroll
+      for (int idx = tid; idx < 512; idx += k_threads) {
+        const int r_loc = idx >> 4, c_loc = (idx & 15) * 4;
+        const int g_r = bm_pass + r_loc, g_n = bn + c_loc;
+        if (g_r >= args.r1 || g_n >= args.inner) continue;
+        const int dst_col = args.row_offset + g_r * args.inner + g_n;
+        __nv_bfloat16* dp = dst_row + dst_col;
+        const float4 sv = *reinterpret_cast<const float4*>(smem.out + r_loc * k_out_ld + c_loc);
+        struct alignas(8) Bf4 {
+          __nv_bfloat162 lo, hi;
+        };
+        __nv_bfloat162 o0, o1;
+        if constexpr (!Accum && !Gated) {
+          o0 = __floats2bfloat162_rn(sv.x, sv.y);
+          o1 = __floats2bfloat162_rn(sv.z, sv.w);
+        } else {
+          const Bf4 prev = *reinterpret_cast<const Bf4*>(dp);
+          const float2 pf0 = __bfloat1622float2(prev.lo);
+          const float2 pf1 = __bfloat1622float2(prev.hi);
+          if constexpr (Gated) {
+            const float4 gv = __ldg(reinterpret_cast<const float4*>(gate_row_ptr + dst_col));
+            o0 = __floats2bfloat162_rn(fmaf(__bfloat162float(__float2bfloat16_rn(sv.x)), gv.x, pf0.x),
+                                       fmaf(__bfloat162float(__float2bfloat16_rn(sv.y)), gv.y, pf0.y));
+            o1 = __floats2bfloat162_rn(fmaf(__bfloat162float(__float2bfloat16_rn(sv.z)), gv.z, pf1.x),
+                                       fmaf(__bfloat162float(__float2bfloat16_rn(sv.w)), gv.w, pf1.y));
+          } else {
+            o0 = __floats2bfloat162_rn(pf0.x + sv.x, pf0.y + sv.y);
+            o1 = __floats2bfloat162_rn(pf1.x + sv.z, pf1.y + sv.w);
+          }
+        }
+        *reinterpret_cast<Bf4*>(dp) = {o0, o1};
+      }
+    } else {
+      for (int idx = tid; idx < 256; idx += k_threads) {
+        const int r_loc = idx >> 3, c_loc = (idx & 7) * 8;
+        const int g_r = bm_pass + r_loc, g_n = bn + c_loc;
+        if (g_r >= args.r1 || g_n >= args.inner) continue;
+        const int dst_col = args.row_offset + g_r * args.inner + g_n;
+        const float* sp = smem.out + r_loc * k_out_ld + c_loc;
+        const int lim = min(8, args.inner - g_n);
+        for (int j = 0; j < lim; ++j) {
+          const float dv = sp[j];
+          __nv_bfloat16& dst = dst_row[dst_col + j];
+          if constexpr (Gated)
+            dst = __float2bfloat16_rn(
+                fmaf(__bfloat162float(__float2bfloat16_rn(dv)), gate_row_ptr[dst_col + j], __bfloat162float(dst)));
+          else if constexpr (Accum) dst = __float2bfloat16_rn(__bfloat162float(dst) + dv);
+          else dst = __float2bfloat16_rn(dv);
+        }
+      }
+    }
+    if (pass + 1 < k_passes) __syncthreads();
+  }
+}
+
+void launch_kron_w1_tc(const KronW1Args& args, bool accum, bool gated, cudaStream_t stream) {
+  auto go = [&]<int BM, bool Acc, bool Gat>() {
+    const dim3 grid(div_up(args.r1, BM), div_up(args.inner, 64), args.rows);
+    kron_w1_tc_kernel<BM, Acc, Gat><<<grid, (BM == 64 ? 256 : 128), 0, stream>>>(args);
+  };
+  auto dispatch_ag = [&]<int BM>() {
+    if (gated) go.template operator()<BM, true, true>();
+    else if (accum) go.template operator()<BM, true, false>();
+    else go.template operator()<BM, false, false>();
+  };
+  if (args.r1 <= 32) dispatch_ag.template operator()<32>();
+  else dispatch_ag.template operator()<64>();
+  CUDA_CHECK(cudaGetLastError());
+}
+
+bool can_kron_w1_first(const Factors& f, bool gated, int ldy) noexcept {
+  const std::int64_t w1_mid = std::int64_t(f.r1) * f.c2;
+  const std::int64_t w2_mid = std::int64_t(f.c1) * f.r2;
+  return !gated && f.row_offset == 0 && f.out_rows == ldy && (!f.swap_kron_halves || f.r1 % 2 == 0) &&
+         (w1_mid < w2_mid || (w1_mid == w2_mid && f.r1 > f.c1)) &&
+         (f.c2 % kVec == 0 || std::max(f.r1, f.c1) >= 16);
+}
+
+bool use_kron_tc(int r1, int c1, int inner, bool swap_halves) noexcept {
+  if (swap_halves && r1 % 2 != 0) return false;
+  return std::max(r1, c1) >= 32 || (inner % kVec != 0 && std::max(r1, c1) >= 8);
+}
+
+void apply_kron_w1(const __nv_bfloat16* x, const __nv_bfloat16* w1, __nv_bfloat16* y, const linear::Gate* gate,
+                   int gate_row, int rows, int r1, int c1, int inner, int row_offset, int ldy, bool swap_halves,
+                   float scale, bool accum, cudaStream_t stream) {
+  const auto g = gate ? *gate : linear::Gate{};
+  if (use_kron_tc(r1, c1, inner, swap_halves)) {
+    const KronW1Args args{x, w1, y, g, gate_row, rows, r1, c1, inner, row_offset, ldy, scale, swap_halves};
+    launch_kron_w1_tc(args, accum, gate != nullptr, stream);
+    return;
+  }
+  const int out_rows = r1 * inner;
+  const int shift = swap_halves ? out_rows / 2 : 0;
+  const bool vector = inner % kVec == 0 && shift % kVec == 0 && row_offset % kVec == 0 && ldy % kVec == 0 &&
+                      (!gate || gate->stride % kVec == 0);
+  auto launch = [&]<int Vec, int K>() {
+    const std::size_t n = std::size_t(rows) * (out_rows / Vec);
+    kron_mix<Vec, K><<<blocks_for(n, 256), 256, 0, stream>>>(x, w1, y, g, gate_row, rows, out_rows, row_offset, ldy, c1,
+                                                             inner, shift, scale, accum);
+  };
+  if (!vector) launch.template operator()<1, 0>();
+  else if (c1 == 8) launch.template operator()<8, 8>();
+  else if (c1 == 16) launch.template operator()<8, 16>();
+  else launch.template operator()<8, 0>();
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void apply_kron(const Factors& f, const __nv_bfloat16* x, int rows, int cols, __nv_bfloat16* y, int ldy, bool accum,
+                const linear::Gate* gate, int gate_row, __nv_bfloat16* mid, void* blas_ws, cudaStream_t stream,
+                __nv_bfloat16* swiglu_out = nullptr) {
+  if (!f.w2 || f.c1 <= 0 || f.r2 <= 0 || f.c2 <= 0 || f.r1 <= 0 ||
+      std::int64_t(f.c1) * f.c2 != cols || std::int64_t(f.r1) * f.r2 != f.out_rows ||
+      (f.swap_kron_halves && f.out_rows % 2 != 0))
+    throw std::runtime_error("lora branch: invalid kron factor shape");
+
+  if (can_kron_w1_first(f, gate != nullptr, ldy)) {
+    apply_kron_w1(x, f.w1, mid, nullptr, 0, rows, f.r1, f.c1, f.c2, 0, f.r1 * f.c2, f.swap_kron_halves, 1.f, false,
+                  stream);
+    detail::bf16_gemm(mid, f.w2, y, rows * f.r1, f.r2, f.c2, f.c2, f.r2, f.scale, accum ? 1.f : 0.f, blas_ws,
+                      detail::kBlasWsBytes, stream);
+    if (swiglu_out) swiglu_strip(y, 0, rows, ldy / 2, swiglu_out, stream);
+    return;
+  }
+
+  detail::bf16_gemm(x, f.w2, mid, rows * f.c1, f.r2, f.c2, f.c2, f.r2, 1.f, 0.f, blas_ws,
+                    detail::kBlasWsBytes, stream);
+  if (swiglu_out && !use_kron_tc(f.r1, f.c1, f.r2, f.swap_kron_halves)) {
+    const std::size_t n = std::size_t(rows) * (ldy / (2 * kVec));
+    auto launch = [&]<int K>() {
+      kron_swiglu<K><<<blocks_for(n, 256), 256, 0, stream>>>(
+          mid, f.w1, reinterpret_cast<const uint4*>(y), reinterpret_cast<uint4*>(swiglu_out),
+          rows, ldy / 2, f.c1, f.r2, f.swap_kron_halves, f.scale);
+    };
+    if (f.c1 == 8) launch.template operator()<8>();
+    else launch.template operator()<0>();
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+  apply_kron_w1(mid, f.w1, y, gate, gate_row, rows, f.r1, f.c1, f.r2, f.row_offset, ldy, f.swap_kron_halves, f.scale,
+                accum, stream);
+  if (swiglu_out) swiglu_strip(y, 0, rows, ldy / 2, swiglu_out, stream);
+}
+
 void apply_factor(const Factors& f, const __nv_bfloat16* x, int m, int cols, __nv_bfloat16* y, std::int64_t ldy,
                   float beta, const linear::Gate* gate, int gate_row, __nv_bfloat16* mid_buf, void* blas_ws,
                   cudaStream_t stream) {
-  if (!f.a || !f.b) throw std::runtime_error("lora branch: null factor pointer");
   if (f.out_rows <= 0) throw std::runtime_error("lora branch: factor out_rows must be positive");
   if (f.row_offset < 0 || std::int64_t(f.row_offset) + f.out_rows > ldy)
     throw std::out_of_range("lora branch: factor row slice exceeds output width");
+  if (f.w1) {
+    apply_kron(f, x, m, cols, y, int(ldy), beta != 0.f, gate, gate_row, mid_buf, blas_ws, stream);
+    return;
+  }
+  if (!f.a || !f.b) throw std::runtime_error("lora branch: null factor pointer");
   if (f.rank == 1 && (cols % 8 == 0) && (f.row_offset % 8 == 0) && (f.out_rows % 8 == 0) && (ldy % 8 == 0)) {
     rank1_dot_kernel<<<blocks_for(std::size_t(m) * 32, 256), 256, 0, stream>>>(x, f.a, mid_buf, m, cols);
     CUDA_CHECK(cudaGetLastError());
@@ -588,58 +1039,71 @@ void apply_factor(const Factors& f, const __nv_bfloat16* x, int m, int cols, __n
 }
 
 struct BranchLayout {
-  int max_rank = 0;
+  std::size_t mid_cols = 0;
   int total_rank = 0;
-  int active_count = 0;
   int max_end = 0;
   int ldy = 0;
+  int strip_limit = kPlainStrip;
   bool any_sliced = false;
   bool all_rank1 = false;
-  bool direct_gate_rank1 = false;
   bool fast_tc = false;
+  bool direct_gate = false;
   bool need_delta = false;
   std::size_t per_row_elems = 0;
   std::size_t act_bytes = 0;
   std::size_t mid_bytes = 0;
 };
 
+bool active(const Factors& f) noexcept { return (f.w1 || f.rank > 0) && f.scale != 0.f; }
+
 BranchLayout plan(std::span<const Factors> factors, int rows, int cols, linear::Input input, bool gated, int out_cols) {
   BranchLayout l{};
   if (factors.empty() || rows <= 0) return l;
   bool all_r8 = (cols > 0 && cols % 8 == 0);
+  int active_count = 0;
+  bool has_kron = false;
   for (const Factors& f : factors) {
-    if (f.rank <= 0 || f.scale == 0.f) continue;
-    if (f.row_offset < 0 || f.out_rows <= 0) throw std::invalid_argument("lora branch: invalid factor row slice");
-    l.max_rank = std::max(l.max_rank, f.rank);
+    if (!active(f)) continue;
+    ++active_count;
+    has_kron |= f.w1 != nullptr;
+    if (f.row_offset < 0 || f.out_rows <= 0 || std::int64_t(f.row_offset) + f.out_rows > INT_MAX)
+      throw std::invalid_argument("lora branch: invalid factor row slice");
+    if (!f.w1) l.mid_cols = std::max(l.mid_cols, std::size_t(f.rank));
     l.total_rank += f.rank;
-    l.active_count++;
     l.max_end = std::max(l.max_end, f.row_offset + f.out_rows);
     if (f.rank % 8 != 0) all_r8 = false;
   }
-  if (l.max_rank <= 0) return l;
+  if (active_count == 0) return l;
   if (out_cols > 0 && l.max_end > out_cols)
     throw std::out_of_range("lora branch: factor row slice exceeds out_cols");
   l.ldy = out_cols > 0 ? out_cols : l.max_end;
   l.all_rank1 = (cols > 0 && cols % 8 == 0 && l.ldy > 0 && l.ldy % 8 == 0);
   for (const Factors& f : factors) {
-    if (f.rank <= 0 || f.scale == 0.f) continue;
+    if (!active(f)) continue;
     if (f.row_offset != 0 || f.out_rows != l.ldy) l.any_sliced = true;
-    if (f.rank != 1 || (f.row_offset % 8 != 0) || (f.out_rows % 8 != 0)) l.all_rank1 = false;
+    if (f.w1 || f.rank != 1 || (f.row_offset % 8 != 0) || (f.out_rows % 8 != 0)) l.all_rank1 = false;
+    if (f.w1) {
+      const std::size_t mc =
+          can_kron_w1_first(f, gated, l.ldy) ? std::size_t(f.r1) * f.c2 : std::size_t(f.c1) * f.r2;
+      l.mid_cols = std::max(l.mid_cols, mc);
+    }
   }
-  l.fast_tc = all_r8 && l.active_count <= kMaxBatchedFactors && l.total_rank <= 128;
+  if (l.mid_cols == 0) return l;
+  l.fast_tc = !has_kron && all_r8 && active_count <= kMaxBatchedFactors && l.total_rank <= 128;
   if (l.fast_tc) {
     l.mid_bytes = round_up(std::size_t(rows) * std::size_t(l.total_rank) * sizeof(__nv_bfloat16), detail::kAlign);
     return l;
   }
+  if (has_kron) l.strip_limit = kSwigluStrip;
   const bool is_swiglu = (input == linear::Input::swiglu);
-  l.direct_gate_rank1 = (gated && l.all_rank1);
-  l.need_delta = (gated && !l.direct_gate_rank1);
+  l.direct_gate = gated && (l.all_rank1 || (has_kron && active_count == 1));
+  l.need_delta = gated && !l.direct_gate;
   l.per_row_elems = (is_swiglu ? std::size_t(cols) : 0) + (l.need_delta ? std::size_t(l.ldy) : 0);
   l.act_bytes = l.per_row_elems > 0
                     ? round_up(std::size_t(std::min(rows, kSwigluStrip)) * l.per_row_elems * sizeof(__nv_bfloat16),
                                detail::kAlign)
                     : 0;
-  l.mid_bytes = round_up(std::size_t(std::min(rows, kPlainStrip)) * std::size_t(l.max_rank) * sizeof(__nv_bfloat16),
+  l.mid_bytes = round_up(std::size_t(std::min(rows, l.strip_limit)) * l.mid_cols * sizeof(__nv_bfloat16),
                          detail::kAlign);
   return l;
 }
@@ -729,9 +1193,10 @@ void run_branch_fast(std::span<const Factors> factors, linear::Input input, cons
 }
 
 void run_branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
-                __nv_bfloat16* y, const linear::Gate* gate, void* scratch, cudaStream_t stream, int out_cols) {
+                __nv_bfloat16* y, const linear::Gate* gate, void* scratch, cudaStream_t stream, int out_cols,
+                const Factors* swiglu_tail = nullptr, __nv_bfloat16* swiglu_out = nullptr) {
   const BranchLayout l = plan(factors, rows, cols, input, gate != nullptr, out_cols);
-  if (l.max_rank <= 0) return;
+  if (l.mid_cols == 0) return;
   if (!scratch) throw std::runtime_error("lora branch: scratch buffer is null");
   const bool is_swiglu = (input == linear::Input::swiglu);
   if (is_swiglu && cols % 8 != 0) throw std::runtime_error("lora branch: swiglu cols must be divisible by 8");
@@ -746,12 +1211,12 @@ void run_branch(std::span<const Factors> factors, linear::Input input, const __n
   auto* mid = reinterpret_cast<__nv_bfloat16*>(base + l.act_bytes);
   void* blas_ws = base + l.act_bytes + l.mid_bytes;
 
-  const bool direct_gate_rank1 = l.direct_gate_rank1;
+  const bool direct_gate = l.direct_gate;
   const bool need_delta = l.need_delta;
   const int ldy = l.ldy;
   const int strip = l.per_row_elems > 0
-                        ? std::min({rows, kPlainStrip, std::max(1, int(l.act_bytes / (l.per_row_elems * sizeof(__nv_bfloat16))))})
-                        : std::min(rows, kPlainStrip);
+                        ? std::min({rows, l.strip_limit, std::max(1, int(l.act_bytes / (l.per_row_elems * sizeof(__nv_bfloat16))))})
+                        : std::min(rows, l.strip_limit);
 
   for (int r0 = 0; r0 < rows; r0 += strip) {
     const int m = std::min(strip, rows - r0);
@@ -762,8 +1227,11 @@ void run_branch(std::span<const Factors> factors, linear::Input input, const __n
       CUDA_CHECK(cudaMemsetAsync(delta, 0, std::size_t(m) * std::size_t(ldy) * sizeof(__nv_bfloat16), stream));
     bool first = true;
     for (const Factors& f : factors) {
-      if (f.rank <= 0 || f.scale == 0.f) continue;
-      if (direct_gate_rank1)
+      if (!active(f)) continue;
+      if (&f == swiglu_tail) {
+        const std::size_t at = std::size_t(r0) * ldy;
+        apply_kron(f, in, m, cols, y + at, ldy, true, nullptr, 0, mid, blas_ws, stream, swiglu_out + at / 2);
+      } else if (direct_gate)
         apply_factor(f, in, m, cols, nullptr, ldy, 1.f, gate, gate->begin + r0, mid, blas_ws, stream);
       else if (need_delta)
         apply_factor(f, in, m, cols, delta, ldy, (l.any_sliced || !first) ? 1.f : 0.f, nullptr, 0, mid, blas_ws, stream);
@@ -803,9 +1271,12 @@ void swiglu_strip(const __nv_bfloat16* fc1, int row_begin, int row_count, int co
 void gate_slice(const linear::Gate& gate, const __nv_bfloat16* delta, int row_begin, int row_count, int width,
                 cudaStream_t stream) {
   if (row_count <= 0) return;
-  gate_slice_kernel<<<blocks_for(std::size_t(row_count) * (std::size_t(width) >> 3), 256), 256, 0, stream>>>(
-      reinterpret_cast<uint4*>(gate.h), reinterpret_cast<const uint4*>(delta), gate.table, gate.stride, gate.ranges,
-      gate.count, gate.row_mod, row_begin, row_count, width);
+  const auto launch = [&]<int Vec>() {
+    gate_slice_kernel<Vec><<<blocks_for(std::size_t(row_count) * (width / Vec), 256), 256, 0, stream>>>(
+        gate.h, delta, gate.table, gate.stride, gate.ranges, gate.count, gate.row_mod, row_begin, row_count, width);
+  };
+  if (width % kVec == 0 && gate.stride % kVec == 0) launch.template operator()<kVec>();
+  else launch.template operator()<1>();
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -834,7 +1305,7 @@ void bf16_gemm(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y,
 std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int cols, linear::Input input,
                                  bool gated, int out_cols) {
   const BranchLayout l = plan(factors, rows, cols, input, gated, out_cols);
-  if (l.max_rank <= 0) return 0;
+  if (l.mid_cols == 0) return 0;
   return l.fast_tc ? l.mid_bytes : (l.act_bytes + l.mid_bytes + detail::kBlasWsBytes);
 }
 
@@ -907,6 +1378,16 @@ int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int ro
 void branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
             __nv_bfloat16* y, void* scratch, cudaStream_t stream, int out_cols) {
   run_branch(factors, input, x, rows, cols, y, nullptr, scratch, stream, out_cols);
+}
+
+bool try_branch_swiglu(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
+                       __nv_bfloat16* fc1, __nv_bfloat16* out, void* scratch, cudaStream_t stream, int out_cols) {
+  const auto tail = std::find_if(factors.rbegin(), factors.rend(), active);
+  if (tail == factors.rend() || !tail->w1 || tail->row_offset != 0 || tail->out_rows != out_cols ||
+      tail->r1 % 2 != 0 || tail->r2 % kVec != 0 || rows <= 0)
+    return false;
+  run_branch(factors, linear::Input::plain, x, rows, cols, fc1, nullptr, scratch, stream, out_cols, &*tail, out);
+  return true;
 }
 
 void branch_gate(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
