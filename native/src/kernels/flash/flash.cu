@@ -6,12 +6,10 @@
 
 #include <cuda_fp16.h>
 
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 
 namespace h3::flash {
 namespace {
@@ -308,14 +306,13 @@ __device__ __forceinline__ void compute_qk(uint32_t k_smem, const uint32_t (&qa)
 
 template <int D, int k_iters, int o_ntiles, class T>
 __device__ __forceinline__ void accumulate_pv_interleaved(uint32_t v_smem, const float (&s)[8][4], float scale_log2,
-                                                          const float (&m)[2], float (&l)[2], int v_key_in_16,
-                                                          int v_chunk_half, uint32_t (&pa0)[4], float (&sum)[2],
+                                                          const float (&m)[2], float (&l)[2], int lane,
+                                                          uint32_t (&pa)[2][4], float (&sum)[2],
                                                           float (&o)[o_ntiles][4]) {
   using Tr = Traits<T>;
+  const int v_key_in_16 = ((lane >> 3) & 1) * 8 + (lane & 7);
+  const int v_chunk_half = lane >> 4;
   const float ref0 = -m[0], ref1 = -m[1];
-  uint32_t pa[2][4];
-#pragma unroll
-  for (int i = 0; i < 4; ++i) pa[0][i] = pa0[i];
   uint32_t b[2][4];
   ldsm4_t(b[0], v_smem + swizzle<D>(v_key_in_16, v_chunk_half));
 #pragma unroll
@@ -413,14 +410,8 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   const int seg_len = seg_end - seg_begin;
   const uint32_t base = to_smem(smem);
 
-  const T* q_ptr = reinterpret_cast<const T*>(a.q);
-  const T* k_ptr = reinterpret_cast<const T*>(a.k);
-  const T* v_ptr = reinterpret_cast<const T*>(a.v);
-  const T* p_ptr = reinterpret_cast<const T*>(a.prefix);
-  T* o_ptr = reinterpret_cast<T*>(a.out);
-
-  const T* q_seg = q_ptr + std::size_t(seg_begin) * a.row_stride + std::size_t(h) * a.head_stride;
   {
+    const T* q_seg = reinterpret_cast<const T*>(a.q) + std::size_t(seg_begin) * a.row_stride + std::size_t(h) * a.head_stride;
     constexpr int q_chunks = Br * chunks;
 #pragma unroll
     for (int idx = tid; idx < q_chunks; idx += threads) {
@@ -446,11 +437,13 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   }
   __syncthreads();
 
+  const T* k_ptr = reinterpret_cast<const T*>(a.k);
+  const T* v_ptr = reinterpret_cast<const T*>(a.v);
+  const T* p_ptr = reinterpret_cast<const T*>(a.prefix);
   const int prefix_rows = (is_causal && p_ptr != nullptr && a.prefix_rows > 0) ? a.prefix_rows : 0;
   const int n_prefix_tiles = is_causal ? ((prefix_rows + k_tile - 1) / k_tile) : 0;
   const int max_seg_k = is_causal ? min(seg_len, q_local0 + Br) : seg_len;
-  const int n_seg_tiles = (max_seg_k + k_tile - 1) / k_tile;
-  const int total_tiles = n_prefix_tiles + n_seg_tiles;
+  const int total_tiles = n_prefix_tiles + (max_seg_k + k_tile - 1) / k_tile;
 
   const T* pk_base = (is_causal && prefix_rows > 0) ? (p_ptr + std::size_t(kv_h) * prefix_rows * D) : k_ptr;
   const T* pv_base = (is_causal && prefix_rows > 0) ? (p_ptr + std::size_t(a.kv_heads + kv_h) * prefix_rows * D) : v_ptr;
@@ -492,13 +485,6 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   float m[2] = {-3e38f, -3e38f};
   float l[2] = {0.f, 0.f};
 
-  const int q_row_0 = q_local0 + warp * 16 + gid;
-  const int q_row_1 = q_row_0 + 8;
-  const int k_key_in_16 = (lane >> 4) * 8 + (lane & 7);
-  const int k_chunk_half = (lane >> 3) & 1;
-  const int v_key_in_16 = ((lane >> 3) & 1) * 8 + (lane & 7);
-  const int v_chunk_half = lane >> 4;
-
   auto apply_mask = [&](int t, float (&s)[8][4]) {
     if constexpr (is_causal) {
       if (t < n_prefix_tiles) {
@@ -515,6 +501,8 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
       }
       const int k0 = (t - n_prefix_tiles) * k_tile;
       if (k0 + k_tile - 1 > q_local0) {
+        const int q_row_0 = q_local0 + warp * 16 + gid;
+        const int q_row_1 = q_row_0 + 8;
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
           const int c0 = k0 + nt * 8 + 2 * t4;
@@ -563,14 +551,13 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
 
       const uint32_t cur = base + uint32_t(slot * stage_bytes);
       float s[8][4];
-      compute_qk<D, k_iters, T>(cur, qa, k_key_in_16, k_chunk_half, s);
+      compute_qk<D, k_iters, T>(cur, qa, (lane >> 4) * 8 + (lane & 7), (lane >> 3) & 1, s);
       apply_mask(t, s);
       online_softmax_rescale<o_ntiles>(s, scale_log2, m, l, o);
-      uint32_t pa0[4];
+      uint32_t pa[2][4];
       float sum[2] = {0.f, 0.f};
-      pack_p_chunk<Traits<T>::pack2>(s, 0, scale_log2, -m[0], -m[1], sum, pa0);
-      accumulate_pv_interleaved<D, k_iters, o_ntiles, T>(cur + half_bytes, s, scale_log2, m, l, v_key_in_16,
-                                                         v_chunk_half, pa0, sum, o);
+      pack_p_chunk<Traits<T>::pack2>(s, 0, scale_log2, -m[0], -m[1], sum, pa[0]);
+      accumulate_pv_interleaved<D, k_iters, o_ntiles, T>(cur + half_bytes, s, scale_log2, m, l, lane, pa, sum, o);
       slot = (slot + 1 == stages) ? 0 : (slot + 1);
     }
     cp_wait<0>();
@@ -588,20 +575,20 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
       cp_commit();
 
       float s[8][4];
-      compute_qk<D, k_iters, T>(base + uint32_t(sk * half_bytes), qa, k_key_in_16, k_chunk_half, s);
+      compute_qk<D, k_iters, T>(base + uint32_t(sk * half_bytes), qa, (lane >> 4) * 8 + (lane & 7), (lane >> 3) & 1, s);
       apply_mask(t, s);
       online_softmax_rescale<o_ntiles>(s, scale_log2, m, l, o);
-      uint32_t pa0[4];
+      uint32_t pa[2][4];
       float sum[2] = {0.f, 0.f};
-      pack_p_chunk<Traits<T>::pack2>(s, 0, scale_log2, -m[0], -m[1], sum, pa0);
+      pack_p_chunk<Traits<T>::pack2>(s, 0, scale_log2, -m[0], -m[1], sum, pa[0]);
 
       cp_wait<1>();
       __syncthreads();
       if (t + 1 < total_tiles) issue_half(t + 1, true, base + uint32_t(sk * half_bytes));
       cp_commit();
 
-      accumulate_pv_interleaved<D, k_iters, o_ntiles, T>(base + uint32_t(sv * half_bytes), s, scale_log2, m, l,
-                                                         v_key_in_16, v_chunk_half, pa0, sum, o);
+      accumulate_pv_interleaved<D, k_iters, o_ntiles, T>(base + uint32_t(sv * half_bytes), s, scale_log2, m, l, lane,
+                                                         pa, sum, o);
       const int old_sk = sk, old_sv = sv, old_sf = sf;
       sk = old_sf;
       sv = old_sk;
@@ -615,6 +602,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
     l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2);
   }
+  T* o_ptr = reinterpret_cast<T*>(a.out);
 #pragma unroll
   for (int rr = 0; rr < 2; ++rr) {
     const int ql = q_local0 + warp * 16 + gid + 8 * rr;
@@ -627,20 +615,6 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
       *reinterpret_cast<Vec2*>(dst + nt * 8) = Tr::from_f2(o[nt][2 * rr] * inv, o[nt][2 * rr + 1] * inv);
     }
   }
-}
-
-int smem_per_sm_for_current_device() {
-  static std::atomic<int> cache[16]{};
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  if (dev >= 0 && dev < 16) {
-    const int smem = cache[dev].load(std::memory_order_relaxed);
-    if (smem > 0) return smem;
-  }
-  int smem = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
-  if (dev >= 0 && dev < 16) cache[dev].store(smem, std::memory_order_relaxed);
-  return smem;
 }
 
 template <int D, int warps, bool is_causal, class T>
@@ -672,7 +646,7 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
     else launch_attend<128, 4, false, T>(a, stream);
     return;
   } else {
-    if (smem_per_sm_for_current_device() >= 2 * smem_bytes_for<D, 8> + 1024) {
+    if (h3::kernels::device_smem_per_sm() >= 2 * smem_bytes_for<D, 8> + 1024) {
       if (a.mask == Mask::causal) launch_attend<D, 8, true, T>(a, stream);
       else launch_attend<D, 8, false, T>(a, stream);
       return;
