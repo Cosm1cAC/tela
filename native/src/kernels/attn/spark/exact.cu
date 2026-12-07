@@ -163,7 +163,9 @@ __device__ __forceinline__ void tile_softmax_pv_fp8(const float (&p)[k_score_til
   const bool need1 = (!is_guarded || has[1]) && (bmax[1] > m_r[1] + pv_tau);
   if (!__any_sync(0xffffffffu, need0 || need1)) return;
 
-  rescale_o16<is_guarded>(bmax, has, 0.75f, m_r, l_r, o16);
+  const bool up0 = (!is_guarded || has[0]) && (bmax[0] > m_r[0] + 0.75f);
+  const bool up1 = (!is_guarded || has[1]) && (bmax[1] > m_r[1] + 0.75f);
+  ptx::rescale_o16(up0, up1, bmax[0], bmax[1], m_r, l_r, o16);
 
   const float ref0 = (is_guarded && !has[0]) ? -3.0e38f : (7.0f - m_r[0]);
   const float ref1 = (is_guarded && !has[1]) ? -3.0e38f : (7.0f - m_r[1]);
@@ -623,11 +625,14 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
   }
 
   h3::kernels::pdl_launch_dependents();
-  const int local_row0 = int(blockIdx.x) * (d_warps * 16) + (tid >> 5) * 16 + (lane >> 2);
+  // Fresh %ctaid.x/%tid.x reads prevent ptxas spilling prologue row0 across the KV loop on sm_120 (0 spills).
+  int t_ep, bx_ep;
+  asm volatile("mov.u32 %0, %%tid.x; mov.u32 %1, %%ctaid.x;" : "=r"(t_ep), "=r"(bx_ep));
+  const int local_row0 = bx_ep * (d_warps * 16) + (t_ep >> 5) * 16 + ((t_ep & 31) >> 2);
   if constexpr (IsSplit)
-    store_split_part_o16(pm, int(blockIdx.z), h, local_row0, lane, m_r, l_r, o16);
+    store_split_part_o16(pm, int(blockIdx.z), h, local_row0, t_ep & 31, m_r, l_r, o16);
   else
-    store_epilogue_o16(pm, h, pm.sink_first * tile + local_row0, lane, l_r, o16);
+    store_epilogue_o16(pm, h, pm.sink_first * tile + local_row0, t_ep & 31, l_r, o16);
 }
 
 template <int d_warps, bool IsSplit>
