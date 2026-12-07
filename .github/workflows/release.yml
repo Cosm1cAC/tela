@@ -226,6 +226,7 @@ jobs:
           $helpOut = (& .\stage\bin\tela.exe --help 2>&1 | Out-String)
           if ($helpOut -notmatch "usage:") { throw "tela.exe --help did not print usage" }
           $doctorJson = (& .\stage\bin\tela.exe doctor --json 2>$null | Out-String)
+          $global:LASTEXITCODE = 0
           Write-Host $doctorJson
           if ($doctorJson -notmatch '"cuda_toolkit"\s*:\s*"${{ matrix.cuda_ver }}"') {
             throw "Expected cuda_toolkit=${{ matrix.cuda_ver }} in tela.exe doctor --json"
