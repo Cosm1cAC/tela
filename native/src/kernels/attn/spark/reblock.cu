@@ -22,10 +22,9 @@ using Key = unsigned long long;
 
 constexpr int leaf = tile;
 constexpr int landmarks = 32;
-constexpr int fanout = 16;
+constexpr int fanout = spark_fanout;
 constexpr int directions = fanout - 1;
 constexpr int max_node_rows = 4096;
-constexpr int max_node_rows_unsupervised = 8192;
 constexpr int route_smem_max_tokens = 90000;
 constexpr int big_level_threads = 1024, small_level_threads = 256, tiny_level_threads = 128;
 constexpr int root_threads = 1024;
@@ -764,7 +763,7 @@ struct LevelLayout {
   int rec_warps;
   bool direct_wanted;
 };
-__host__ __device__ inline LevelLayout level_layout(int rows, int max_children, bool has_teacher) {
+__host__ __device__ constexpr LevelLayout level_layout(int rows, int max_children, bool has_teacher) {
   std::size_t padded = 1;
   while (padded < std::size_t(rows)) padded *= 2;
   const bool direct_wanted = (max_children > 2);
@@ -798,6 +797,12 @@ __host__ __device__ inline LevelLayout level_layout(int rows, int max_children, 
   l.total = l.forced + (has_teacher ? rows : 0);
   return l;
 }
+
+static_assert(spark_max_node_rows % leaf == 0, "a node holds whole leaves");
+static_assert(level_layout(spark_max_node_rows, fanout, false).total <= spark_smem_ceiling,
+              "spark_max_node_rows overflows the per-block shared-memory opt-in ceiling");
+static_assert(level_layout(max_node_rows, fanout, true).total <= spark_smem_ceiling,
+              "max_node_rows overflows the per-block shared-memory opt-in ceiling");
 
 template <int Threads>
 __global__ void __launch_bounds__(Threads, Threads == tiny_level_threads ? 3 : 1) level_kernel(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_t* teacher,
@@ -990,7 +995,7 @@ void check_call(const Source& src, const Domain& domain) {
 void launch_level(const __nv_bfloat16* kp, std::int32_t* perm, const std::int32_t* teacher, float* scores, float* margin, int tokens,
                   int leaves, int level, const Level& shape, int h0, int g_heads, Quant quant, cudaStream_t stream) {
   const int rows = shape.max_leaves * leaf;
-  const int limit = teacher ? max_node_rows : max_node_rows_unsupervised;
+  const int limit = teacher ? max_node_rows : spark_max_node_rows;
   if (rows > limit) throw std::runtime_error("reblock: a node of " + std::to_string(rows) + " rows at level " + std::to_string(level) + " is over the " + std::to_string(limit) + " the planner sorts");
   const std::size_t bytes = level_layout(rows, shape.max_children, teacher != nullptr).total;
   const dim3 grid(1u << (4 * level), g_heads);

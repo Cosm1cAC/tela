@@ -9,6 +9,7 @@
 #include "core/ring.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/reuse.h"
+#include "kernels/attn/spark/reblock.h"
 #include "plan/cache.h"
 
 #include <algorithm>
@@ -50,7 +51,7 @@ using parse::fail;
 using parse::number;
 
 constexpr int k_spark_min_sparse_rows = 17 * attn::tile;
-constexpr int k_spark_max_sparse_rows = 16 * 8192;
+constexpr int k_spark_max_sparse_rows = attn::spark_max_sparse_rows;
 constexpr double k_ref_cache_auto_ratio = 0.35;
 
 bool spark_rows_in_range(const plan::Layout& layout) {
