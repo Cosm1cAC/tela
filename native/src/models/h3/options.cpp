@@ -287,8 +287,12 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
       for (const std::string_view tok : split(low, ' ')) {
         const std::string_view t = trim(tok);
         if (t.empty()) continue;
+        if (t == "none" || t == "off" || t == "-" || t == "x") {
+          options.pack.pins.push_back(-1);
+          continue;
+        }
         const int p = number<int>(key, value, t);
-        if (p < 0) fail(key, value, "pin frame indices must be 0 or more");
+        if (p < 0) fail(key, value, "pin frame indices must be 0 or more, or none to leave that reference unpinned");
         options.pack.pins.push_back(p);
       }
     }

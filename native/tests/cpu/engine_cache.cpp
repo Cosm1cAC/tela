@@ -251,6 +251,46 @@ int main() {
       g_non_rm.is_remake = false;
       log = logged([&] { is_hit = rm_cache.refresh(rm_in, g_non_rm, false, nullptr).is_hit; });
       check::require(!is_hit && rm_gd == 2, "toggling is_remake busts guide cache digest");
+
+      std::vector<std::uint8_t> sh_a(std::size_t(64) * 64 * 3, 11), sh_b(std::size_t(64) * 64 * 3, 22);
+      h3_picture two_pics[2] = {{sh_a.data(), 64, 64, 0.0}, {sh_b.data(), 64, 64, 0.0}};
+      h3_inputs two_in = rm_in;
+      two_in.sheets = two_pics, two_in.sheet_count = 2;
+      engine::PackSettings two_s = rm_s;
+      two_s.pins = {-1, 0};
+      const engine::Geometry g_tail = engine::geometry(two_in, two_s);
+      two_s.pins = {0, -1};
+      const engine::Geometry g_head = engine::geometry(two_in, two_s);
+      int two_kf = 0;
+      engine::Encoders two_enc{};
+      two_enc.prompt = [&](const h3_inputs&, const engine::Geometry&) {
+        return engine::Prompt{std::vector<__nv_bfloat16>(std::size_t(4) * model::text_dim), std::vector<std::uint8_t>(4, 1)};
+      };
+      two_enc.sheets = [&](const h3_inputs&, const engine::Geometry&) {
+        return std::vector<engine::Sheet>{{std::vector<float>(24 * 16, 1.f), 4, 4},
+                                          {std::vector<float>(24 * 16, 2.f), 4, 4}};
+      };
+      two_enc.guides = [&](const h3_inputs&, const engine::Geometry&) {
+        return std::vector<engine::Guide>{{std::vector<float>(24 * 2 * 16, 1.f), 2, 4, 4}};
+      };
+      two_enc.sound = [&](const h3_inputs&, const engine::Geometry& g) {
+        return engine::Sound{{}, {}, {std::vector<float>(std::size_t(64) * g.audio_t, 0.f), g.audio_t}};
+      };
+      two_enc.keyframes = [&](const engine::KeyframeInputs&, const engine::Geometry&) {
+        ++two_kf;
+        return std::vector<engine::Keyframe>{{0, std::vector<float>(24 * 16, 1.f), 1, 4, 4}};
+      };
+      engine::Cache two_cache("partial-pins-v1", std::move(two_enc));
+      log = logged([&] { is_hit = two_cache.refresh(two_in, g_tail, false, nullptr).is_hit; });
+      check::require(!is_hit && two_kf == 1, "partial --pins cold cache encodes the one pinned sheet");
+      expect_log(log, "prompt=miss sheet=miss guide=miss sound=miss keyframes=miss");
+      log = logged([&] { is_hit = two_cache.refresh(two_in, g_tail, false, nullptr).is_hit; });
+      check::require(is_hit && two_kf == 1, "partial --pins warm cache hits");
+      expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit keyframes=hit");
+      log = logged([&] { is_hit = two_cache.refresh(two_in, g_head, false, nullptr).is_hit; });
+      check::require(!is_hit && two_kf == 2,
+                     "moving the pin to the other --ref busts keyframes even though both compact to pins={0}");
+      expect_log(log, "prompt=hit sheet=hit guide=hit sound=hit keyframes=miss");
     }
 
     {

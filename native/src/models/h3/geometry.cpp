@@ -198,10 +198,15 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings, const Keyfr
     if (settings.pins.size() != pics.size())
       refuse("--pins must specify one frame index per reference image (" + std::to_string(settings.pins.size()) +
              " pins for " + std::to_string(pics.size()) + " refs)");
-    for (int pin : settings.pins)
-      if (pin < 0 || pin >= g.frames)
-        refuse("pin " + std::to_string(pin) + " must be in [0, " + std::to_string(g.frames) + ")");
-    g.pins = settings.pins;
+    for (std::size_t i = 0; i < settings.pins.size(); ++i) {
+      const int pin = settings.pins[i];
+      if (pin < -1 || pin >= g.frames)
+        refuse("pin " + std::to_string(pin) + " must be in [0, " + std::to_string(g.frames) + ") or none");
+      if (pin < 0) continue;
+      g.pins.push_back(pin);
+      g.pinned_sheets.push_back(int(i));
+    }
+    if (g.pins.empty()) refuse("--pins leaves every reference image unpinned; omit --pins instead");
   }
   if (in.width || in.height) {
     if (in.width % k_canvas_multiple || in.height % k_canvas_multiple || std::min(in.width, in.height) <= 0)

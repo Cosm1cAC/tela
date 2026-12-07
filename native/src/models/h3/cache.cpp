@@ -88,6 +88,7 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
   kh.update_len_str(identity_).update_val(is_remake).update_val(g.width).update_val(g.height).update_val(g.frames)
     .update_val(has_first).update_val(has_last).update_val(g.pins.size());
   for (int pin : g.pins) kh.update_val(pin);
+  for (int pinned : g.pinned_sheets) kh.update_val(pinned);
   if (!g.pins.empty()) kh.update_val(wanted[sheet]);
   if (g.has_first_frame && kf && kf->first.rgb) {
     kh.update_val(kf->first.width).update_val(kf->first.height);

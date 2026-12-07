@@ -983,9 +983,15 @@ int main() {
                     (parse({"pins=12 184"}).pack.pins == std::vector<int>{12, 184}) &&
                     !parse({"pins=0"}).pack.is_remake,
                 "empty/space pins parse and --pins does not silently toggle remake");
+        require((parse({"pins=none,0"}).pack.pins == std::vector<int>{-1, 0}) &&
+                    (parse({"pins=0,none"}).pack.pins == std::vector<int>{0, -1}) &&
+                    (parse({"pins=OFF, 12"}).pack.pins == std::vector<int>{-1, 12}) &&
+                    (parse({"pins=-,x,7"}).pack.pins == std::vector<int>{-1, -1, 7}),
+                "per-entry none/off/-/x leave that --ref unpinned while a bare none still clears every pin");
         expect_rejected("remake=maybe", "remake");
         expect_rejected("pins=-1", "pins");
         expect_rejected("pins=abc", "pins");
+        expect_rejected("pins=none,-2", "pins");
         expect_rejected("keyframe-until=-0.1", "keyframe-until");
         expect_rejected("keyframe-until=1.5", "keyframe-until");
         require(hlp_kf.output.find("--remake") != std::string::npos &&

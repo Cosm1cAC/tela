@@ -171,6 +171,7 @@ struct Geometry {
   bool is_remake = false;
   int visual_refmod_count = 0;
   std::vector<int> pins;
+  std::vector<int> pinned_sheets;
   AudioGeometry standalone_audio;
   int target_audio_samples = 0;
 

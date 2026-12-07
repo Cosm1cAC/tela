@@ -1258,7 +1258,11 @@ class H3Pipeline final : public engine::Pipeline {
           s.refmod_blocks.begin(), s.refmod_blocks.end(),
           [](const engine::RefModBlock& b) { return b.kind != refmod::Kind::audio; }));
     }
-    if (!s.eff_pack.pins.empty()) s.keyframes.pinned = engine::input_sheets(s.eff);
+    if (!s.eff_pack.pins.empty()) {
+      const std::vector<h3_picture> sheets = engine::input_sheets(s.eff);
+      for (std::size_t i = 0; i < std::min(sheets.size(), s.eff_pack.pins.size()); ++i)
+        if (s.eff_pack.pins[i] >= 0) s.keyframes.pinned.push_back(sheets[i]);
+    }
     s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
     if (s.geometry.frames == 1) {
       s.eff_pack.audio_mode = engine::AudioMode::none;

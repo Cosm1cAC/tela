@@ -158,7 +158,23 @@ int main() {
 
       rs.pins = {0, 45};
       const engine::Geometry rg_pins = engine::geometry(r_in, rs);
-      check::require(rg_pins.pins == std::vector<int>{0, 45}, "valid pins accepted");
+      check::require(rg_pins.pins == std::vector<int>{0, 45} &&
+                         rg_pins.pinned_sheets == std::vector<int>{0, 1},
+                     "valid pins accepted");
+
+      rs.pins = {-1, 45};
+      const engine::Geometry rg_tail = engine::geometry(r_in, rs);
+      rs.pins = {45, -1};
+      const engine::Geometry rg_head = engine::geometry(r_in, rs);
+      check::require(rg_tail.pins == std::vector<int>{45} && rg_tail.pinned_sheets == std::vector<int>{1} &&
+                         rg_head.pins == std::vector<int>{45} && rg_head.pinned_sheets == std::vector<int>{0},
+                     "a -1 pin drops that sheet while pinned_sheets keeps which sheet the pin belongs to");
+      rs.pins = {-1, -1};
+      check::require(check::error_of([&] { (void)engine::geometry(r_in, rs); }).find("unpinned") != std::string::npos,
+                     "rejects --pins that pins nothing");
+      rs.pins = {-2, 45};
+      check::require(check::error_of([&] { (void)engine::geometry(r_in, rs); }).find("pin -2") != std::string::npos,
+                     "rejects pins below -1");
 
       rs.pins = {0};
       check::require(check::error_of([&] { (void)engine::geometry(r_in, rs); }).find("--pins") != std::string::npos,
