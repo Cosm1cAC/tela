@@ -63,10 +63,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   for (FlagCursor cur{args, 0, true}; !cur.done();) {
     auto [key, eq] = cur.next();
     if (key == "ref") {
-      const ParsedRef ref = parse_ref_spec(cur.need(key, eq));
-      if (ref.kind == RefKind::image) cli.sheets.push_back({ref.path, ref.mp});
-      else if (ref.kind == RefKind::video) cli.guides.push_back({ref.path, ref.mp});
-      else cli.audio = ref.path;
+      append_ref(cur.need(key, eq), cli.sheets, cli.guides, cli.audio);
     } else if (key == "refmod") {
       const std::string val = cur.need(key, eq);
       const std::string low = ascii_lower(val);
@@ -91,9 +88,9 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       const std::string val = cur.need(key, eq);
       cli.last_frame = (val == "off" || val == "none") ? fs::path{} : fs::path(val);
       cli.options.push_back("last-frame=" + val);
-    } else if (key == "guide") cli.guides.push_back({cur.need(key, eq), 0.0});
+    } else if (key == "guide") cli.guides.push_back({cur.need(key, eq), 0.0, 0});
     else if (key == "guides") list.push_back(cur.need(key, eq));
-    else if (key == "sheet") cli.sheets.push_back({cur.need(key, eq), 0});
+    else if (key == "sheet") cli.sheets.push_back({cur.need(key, eq), 0, 0});
     else if (key == "audio") {
       const std::string val = cur.need(key, eq);
       if (is_audio_mode_word(val)) cli.options.push_back("audio=" + ascii_lower(val));
@@ -194,16 +191,10 @@ std::vector<ShotSpec> load_shots_json(const std::string& spec) {
       sh.refmods = std::move(rms);
     }
     if (obj.contains("ref")) {
-      auto add_ref = [&](const std::string& rspec) {
-        const ParsedRef pr = parse_ref_spec(rspec);
-        if (pr.kind == RefKind::image) sh.sheets.push_back({pr.path, pr.mp});
-        else if (pr.kind == RefKind::video) sh.guides.push_back({pr.path, pr.mp});
-        else sh.audio = pr.path;
-      };
-      if (obj["ref"].is_string()) add_ref(obj["ref"].get<std::string>());
+      if (obj["ref"].is_string()) append_ref(obj["ref"].get<std::string>(), sh.sheets, sh.guides, sh.audio);
       else if (obj["ref"].is_array())
         for (const auto& entry : obj["ref"])
-          if (entry.is_string()) add_ref(entry.get<std::string>());
+          if (entry.is_string()) append_ref(entry.get<std::string>(), sh.sheets, sh.guides, sh.audio);
     }
     shots.push_back(std::move(sh));
   }
@@ -399,10 +390,7 @@ void run_clips(const RenderCli& cli) {
   const engine::RenderMeta meta = engine::render_meta(engine.handle);
 
   InitialMedia init = init_fut.get();
-  std::vector<h3_picture> sheet_views;
-  sheet_views.reserve(cli.sheets.size());
-  for (std::size_t i = 0; i < cli.sheets.size(); ++i)
-    sheet_views.push_back({init.sheets[i].rgb.data(), init.sheets[i].width, init.sheets[i].height, cli.sheets[i].mp});
+  const std::vector<h3_picture> sheet_views = make_sheet_views(init.sheets, cli.sheets);
 
   std::future<void> pending_write;
   std::future<engine::Clip> next_clip_fut;
@@ -523,11 +511,9 @@ void run_shots(const RenderCli& cli) {
     const std::vector<h3_video> guide_views = make_guide_views(clips, sh.guides);
     engine::Pcm sound = sh.audio.empty() ? engine::Pcm{} : engine::read_pcm(sh.audio);
     std::vector<engine::Picture> pics;
-    std::vector<h3_picture> sheet_views;
-    for (const SheetRef& sr : sh.sheets) {
-      pics.push_back(engine::read_picture(sr.path));
-      sheet_views.push_back({pics.back().rgb.data(), pics.back().width, pics.back().height, sr.mp});
-    }
+    pics.reserve(sh.sheets.size());
+    for (const SheetRef& sr : sh.sheets) pics.push_back(engine::read_picture(sr.path));
+    const std::vector<h3_picture> sheet_views = make_sheet_views(pics, sh.sheets);
     const std::uint64_t seed = sh.seed.value_or(cli.seed + i);
     const float cfg = sh.cfg.value_or(cli.cfg);
     const std::string& pneg = sh.prompt_neg.empty() ? cli.prompt_neg : sh.prompt_neg;
