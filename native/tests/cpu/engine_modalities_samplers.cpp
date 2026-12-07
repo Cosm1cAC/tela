@@ -275,7 +275,8 @@ int main() {
       fs::remove(jpg);
       std::printf("media::write_image PNG (bit-exact lossless) + JPG ok\n");
     } catch (const std::exception& e) {
-      if (std::string(e.what()).find("ffmpeg") == std::string::npos) throw;
+      const std::string msg(e.what());
+      if (msg.find("ffmpeg") == std::string::npos && msg.find("ffprobe") == std::string::npos) throw;
       std::printf("media::write_image skipped (%s)\n", e.what());
     }
   });
