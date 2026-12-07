@@ -1,10 +1,12 @@
 #pragma once
 
 #include "core/cuda_raii.h"
+#include "core/os.h"
 
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <utility>
@@ -12,8 +14,17 @@
 
 namespace h3 {
 
-namespace os { class MappedFile; }
 class PinnedUploader;
+
+struct PinBudget {
+  std::size_t span_bytes = 0, headroom_bytes = 0, pinned_bytes = 0, pin_limit_bytes = 0;
+  os::HostMemInfo mem{};
+  os::HostRangeResidency residency{};
+  bool is_reserved = false;
+};
+
+enum class PinPlan : std::uint8_t { ok, trim_ws, low_host_ram, pin_limit };
+PinPlan check_pin_budget(const PinBudget& b) noexcept;
 
 struct Copy {
   const std::byte* host = nullptr;

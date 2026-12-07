@@ -315,14 +315,29 @@ void test_reserved_host_va() {
   require(base != nullptr, "reserve_host non-null");
   require(reinterpret_cast<std::uintptr_t>(base) % pg == 0, "reserve_host page aligned");
 
+  auto check_res = [](const void* addr, std::size_t len, std::size_t res, std::size_t com, const char* msg) {
+    const auto r = os::host_range_residency(addr, len);
+    require(r.resident_bytes == res && r.committed_bytes == com, msg);
+  };
+  check_res(nullptr, 0, 0, 0, "null residency is zero");
+  check_res(base, k_bytes, 0, 0, "fresh reserve_host has zero residency");
+
   os::commit_host(base, std::size_t(1) << 20, std::size_t(2) << 20);
   auto* p = static_cast<std::uint8_t*>(base);
   std::memset(p + (std::size_t(1) << 20), 0x3c, std::size_t(2) << 20);
   require(p[std::size_t(1) << 20] == 0x3c && p[(std::size_t(3) << 20) - 1] == 0x3c, "committed range writable");
+#if defined(__linux__) || defined(_WIN32)
+  check_res(p + (std::size_t(1) << 20), std::size_t(2) << 20, std::size_t(2) << 20, std::size_t(2) << 20, "touched range resident");
+  check_res(base, std::size_t(1) << 20, 0, 0, "untouched prefix stays non-resident");
+#endif
 
   os::decommit_host(base, std::size_t(1) << 20, std::size_t(1) << 20);
   require(p[std::size_t(2) << 20] == 0x3c && p[(std::size_t(3) << 20) - 1] == 0x3c,
           "decommit preserves untouched neighbor range");
+#if defined(__linux__) || defined(_WIN32)
+  check_res(p + (std::size_t(1) << 20), std::size_t(1) << 20, 0, 0, "decommit clears residency");
+  check_res(p + (std::size_t(2) << 20), std::size_t(1) << 20, std::size_t(1) << 20, std::size_t(1) << 20, "neighbor remains resident");
+#endif
   os::commit_host(base, std::size_t(1) << 20, std::size_t(1) << 20);
   p[std::size_t(1) << 20] = 0x7e;
   require(p[std::size_t(1) << 20] == 0x7e, "recommitted range writable");
