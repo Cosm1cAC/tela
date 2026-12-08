@@ -5,6 +5,7 @@
 #include "models/h3/pack.h"
 #include "models/h3/stages.h"
 #include "serve.h"
+#include <httplib.h>
 
 #include <algorithm>
 #include <array>
@@ -251,55 +252,62 @@ void test_serve_videos_canvas_mask() {
   fs::create_directories(diff_dir);
   write_stub_ckpt(diff_dir / "h3_stub.safetensors");
 
+  const fs::path in_clip = tmp.dir / "clip.mp4";
+  const fs::path in_mask = tmp.dir / "mask.png";
+  auto write_bin = [](const fs::path& p, std::string_view data) {
+    std::FILE* fp = h3::os::open_file_write(p);
+    require(fp != nullptr, "open_file_write failed");
+    const bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), fp) == data.size();
+    require(ok && std::fclose(fp) == 0, "write_bin failed");
+  };
+  write_bin(in_clip, "mp4");
+  const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0d" "IHDR", 16);
+  write_bin(in_mask, fake_png);
+
   std::mutex mu;
   std::condition_variable cv;
   int completed = 0;
-  cli::RenderJob captured;
+  cli::RenderSpec captured;
   cli::RenderBackend backend;
   backend.default_model = "h3_stub.safetensors";
   backend.models_dir = tmp.dir / "models";
   backend.work_dir = tmp.dir / "work";
-  backend.render = [&](const cli::RenderJob& job, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.allow_local_paths = true;
+  backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn&) -> cli::RenderResult {
     {
       std::lock_guard<std::mutex> lk(mu);
       captured = job;
       ++completed;
     }
     cv.notify_all();
-    cli::write_binary_file(job.out, "mp4");
+    write_bin(job.out, "mp4");
     return {.out = job.out, .frames = 22, .width = 512, .height = 512};
   };
-  cli::ApiRouter router(std::move(backend));
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client http("127.0.0.1", server.port());
 
-  auto wait_for_render = [&](int target) -> cli::RenderJob {
+  auto wait_for_render = [&](int target) -> cli::RenderSpec {
     std::unique_lock<std::mutex> lk(mu);
     require(cv.wait_for(lk, std::chrono::seconds(5), [&] { return completed >= target; }),
             "P0-3: timed out waiting for /v1/videos worker");
     return captured;
   };
 
-  auto post_videos = [&](std::string content_type, std::string body, const char* label) {
-    cli::HttpRequest req;
-    req.method = "POST";
-    req.path = "/v1/videos";
-    req.content_type = std::move(content_type);
-    req.body = std::move(body);
-    req.content_length = req.body.size();
-    req.has_content_length = true;
-    const cli::HttpResponse res = router.dispatch(req);
-    require(res.status == 200 || res.status == 202, label);
+  auto post_videos = [&](const std::string& content_type, const std::string& body, const char* label) {
+    const auto res = http.Post("/v1/videos", body, content_type);
+    require(res && (res->status == 200 || res->status == 202), label);
   };
 
   post_videos("application/json",
-              nlohmann::json{{"prompt", "edit sky"}, {"canvas", "/in/clip.mp4"}, {"mask", "/in/mask.png"}}.dump(),
+              nlohmann::json{{"prompt", "edit sky"}, {"canvas", in_clip.string()}, {"mask", in_mask.string()}}.dump(),
               "POST /v1/videos JSON canvas+mask accepted");
-  const cli::RenderJob got_json = wait_for_render(1);
+  const cli::RenderSpec got_json = wait_for_render(1);
   const model::Options parsed = parse_model_opts(got_json.options);
-  require(parsed.canvas == "/in/clip.mp4" && parsed.mask.path == "/in/mask.png" && parsed.codec_opsd.ref_mask.empty(),
+  require(parsed.canvas == in_clip && parsed.mask.path == in_mask && parsed.codec_opsd.ref_mask.empty(),
           "P0-3: POST /v1/videos JSON parses canvas and routes mask to inpaint mask, never ref_mask");
 
   const std::string b = "telaCanvasBoundary";
-  const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 16);
   post_videos("multipart/form-data; boundary=" + b,
               "--" + b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nedit\r\n" +
                   "--" + b + "\r\nContent-Disposition: form-data; name=\"canvas\"; filename=\"base.png\"\r\nContent-Type: image/png\r\n\r\n" +
@@ -307,16 +315,17 @@ void test_serve_videos_canvas_mask() {
                   "--" + b + "\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"m.png\"\r\nContent-Type: image/png\r\n\r\n" +
                   fake_png + "\r\n--" + b + "--\r\n",
               "POST /v1/videos multipart canvas+mask accepted");
-  const cli::RenderJob got_mp = wait_for_render(2);
+  const cli::RenderSpec got_mp = wait_for_render(2);
   const model::Options parsed_mp = parse_model_opts(got_mp.options);
   require(!parsed_mp.canvas.empty() && !parsed_mp.mask.empty() && parsed_mp.codec_opsd.ref_mask.empty(),
           "P0-3: POST /v1/videos multipart routes canvas+mask to inpaint, never ref_mask");
-  router.shutdown();
+  server.stop();
 
-  const cli::RenderJob rj =
-      cli::parse_render_json(R"({"prompt":"inpaint","out":"/o.mp4","canvas":"/c.mp4"})");
+  cli::RenderSpec rj;
+  cli::parse_spec_json(nlohmann::json::parse(R"({"prompt":"inpaint","out":"/o.mp4","canvas":"/c.mp4"})"), rj,
+                       cli::SpecPolicy::local_fs);
   require(std::find(rj.options.begin(), rj.options.end(), "canvas=/c.mp4") != rj.options.end(),
-          "P0-3: parse_render_json forwards canvas");
+          "P0-3: parse_spec_json forwards canvas");
   std::printf("P0-3 POST /v1/videos canvas+mask routing ok\n");
 }
 
@@ -454,11 +463,10 @@ void test_shots_upfront_cli_guards() {
   std::ofstream(batch) << img.string() << "\n";
 
   const fs::path shots_ok = tmp.dir / "shots_ok.json";
-  std::ofstream(shots_ok) << nlohmann::json::array({
-                                 {{"prompt", "shot 1"}, {"last_frame", "NONE"}},
-                                 {{"prompt", "shot 2"}, {"ref", img.string()}},
-                             })
-                                 .dump();
+  std::ofstream(shots_ok)
+      << nlohmann::json::array({{{"prompt", "shot 1"}, {"last_frame", "NONE"}},
+                                {{"prompt", "shot 2"}, {"ref", img.string()}}})
+             .dump();
 
   const fs::path shots_miss = tmp.dir / "shots_miss.json";
   std::ofstream(shots_miss)

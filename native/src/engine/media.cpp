@@ -13,6 +13,7 @@
 #include <format>
 #include <future>
 #include <queue>
+#include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -692,6 +693,50 @@ void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const V
   std::error_code ec;
   fs::remove(list_file, ec);
   if (rc != 0) fail("ffmpeg concat failed (status " + std::to_string(rc) + ")");
+}
+
+bool convert_openai_rgba_mask(const fs::path& src, const fs::path& dst) {
+  std::ifstream in(src, std::ios::binary);
+  if (!in) return false;
+  std::uint8_t hdr[33]{};
+  in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+  if (in.gcount() < 26) return false;
+  static constexpr std::uint8_t k_sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+  if (std::memcmp(hdr, k_sig, 8) != 0 || std::memcmp(hdr + 12, "IHDR", 4) != 0) return false;
+  const std::uint8_t color_type = hdr[25];
+  if (color_type != 4 && color_type != 6) return false;
+  const std::uint32_t wu = (std::uint32_t(hdr[16]) << 24) | (std::uint32_t(hdr[17]) << 16) |
+                           (std::uint32_t(hdr[18]) << 8) | std::uint32_t(hdr[19]);
+  const std::uint32_t hu = (std::uint32_t(hdr[20]) << 24) | (std::uint32_t(hdr[21]) << 16) |
+                           (std::uint32_t(hdr[22]) << 8) | std::uint32_t(hdr[23]);
+  if (wu == 0 || hu == 0 || wu > 0x7FFFFFFFu || hu > 0x7FFFFFFFu) return false;
+  const int w = static_cast<int>(wu), h = static_cast<int>(hu);
+
+  std::vector<std::uint8_t> rgba;
+  try {
+    rgba = capture(ffmpeg(src, {"-f", "rawvideo", "-pix_fmt", "rgba", "-frames:v", "1"}));
+  } catch (...) {
+    return false;
+  }
+  const std::size_t pixels = std::size_t(w) * std::size_t(h);
+  if (rgba.size() != pixels * 4) return false;
+  bool has_transparency = false;
+  for (std::size_t i = 0; i < pixels; ++i) {
+    if (rgba[i * 4 + 3] < 255u) {
+      has_transparency = true;
+      break;
+    }
+  }
+  if (!has_transparency) return false;
+  std::vector<std::uint8_t> rgb(pixels * 3);
+  for (std::size_t i = 0; i < pixels; ++i) {
+    const std::uint8_t v = static_cast<std::uint8_t>(255u - rgba[i * 4 + 3]);
+    rgb[i * 3 + 0] = v;
+    rgb[i * 3 + 1] = v;
+    rgb[i * 3 + 2] = v;
+  }
+  write_png_fast(rgb.data(), w, h, dst);
+  return true;
 }
 
 }
