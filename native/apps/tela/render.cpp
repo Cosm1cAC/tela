@@ -48,10 +48,62 @@ struct ShotSpec {
   std::optional<float> cfg;
   std::optional<std::vector<std::string>> refmods;
   RefBundle refs;
+  bool has_refs = false;
   std::optional<std::string> first_frame;
   std::optional<std::string> last_frame;
   std::optional<bool> chain;
 };
+
+bool is_off_token(std::string_view s) {
+  const std::string low = ascii_lower(s);
+  return low.empty() || low == "none" || low == "off";
+}
+
+bool is_facefix_requested(std::span<const std::string> options) {
+  bool on = false;
+  for (const std::string& o : options) {
+    const auto [k, v, has_eq] = parse::split_pair(o, true);
+    if (k == "reset") { on = false; continue; }
+    if (k != "facefix") continue;
+    const std::string low = ascii_lower(v);
+    on = !has_eq || low.empty() || low == "on" || low == "1" || low == "true";
+  }
+  return on;
+}
+
+void check_refs_exist(const RefBundle& refs, const std::string& prefix = {}) {
+  for (const GuideRef& g : refs.guides)
+    if (!fs::exists(g.path)) throw std::runtime_error(prefix + "no such guide " + g.path.string());
+  for (const SheetRef& s : refs.sheets)
+    if (!fs::exists(s.path)) throw std::runtime_error(prefix + "no such reference image " + s.path.string());
+  for (const fs::path& a : refs.audios)
+    if (!fs::exists(a)) throw std::runtime_error(prefix + "no such audio " + a.string());
+}
+
+struct ShotFrames {
+  std::string first = "off";
+  std::string last = "off";
+  bool chains_prev = false;
+};
+
+ShotFrames resolve_shot_frames(const ShotSpec& sh, const RenderCli& cli, std::size_t idx, std::size_t total) {
+  ShotFrames out;
+  if (sh.first_frame) {
+    const std::string low = ascii_lower(*sh.first_frame);
+    if (low == "prev" || low == "chain") out.chains_prev = (idx > 0);
+    else if (!is_off_token(low)) out.first = *sh.first_frame;
+  } else if (idx == 0 && !cli.first_frame.empty()) {
+    out.first = cli.first_frame.string();
+  } else if (idx > 0 && sh.chain.value_or(true)) {
+    out.chains_prev = true;
+  }
+  if (sh.last_frame) {
+    if (!is_off_token(*sh.last_frame)) out.last = *sh.last_frame;
+  } else if (idx + 1 == total && !cli.last_frame.empty()) {
+    out.last = cli.last_frame.string();
+  }
+  return out;
+}
 
 RenderCli parse_args(const std::vector<std::string>& args) {
   RenderCli cli;
@@ -188,6 +240,7 @@ std::vector<ShotSpec> load_shots_json(const std::string& spec) {
       sh.refmods = std::move(rms);
     }
     if (obj.contains("ref")) {
+      sh.has_refs = true;
       if (obj["ref"].is_string()) sh.refs.add(obj["ref"].get<std::string>());
       else if (obj["ref"].is_array())
         for (const auto& entry : obj["ref"])
@@ -319,17 +372,13 @@ std::string refmod_stem(std::string_view spec) {
 
 void run_clips(const RenderCli& cli) {
   if (!cli.has_prompt || cli.prompt.empty()) usage("--prompt is missing");
-  for (const GuideRef& g : cli.refs.guides) if (!fs::exists(g.path)) throw std::runtime_error("no such guide " + g.path.string());
+  check_refs_exist(cli.refs);
   for (const fs::path& g : cli.batch_guides) if (!fs::exists(g)) throw std::runtime_error("no such guide " + g.string());
-  for (const SheetRef& s : cli.refs.sheets) if (!fs::exists(s.path)) throw std::runtime_error("no such reference image " + s.path.string());
   if (!cli.first_frame.empty() && !fs::exists(cli.first_frame)) throw std::runtime_error("no such first frame " + cli.first_frame.string());
   if (!cli.last_frame.empty() && !fs::exists(cli.last_frame)) throw std::runtime_error("no such last frame " + cli.last_frame.string());
-  if ((!cli.first_frame.empty() || !cli.last_frame.empty()) &&
-      (!cli.refs.sheets.empty() || !cli.refs.guides.empty() || !cli.batch_guides.empty()))
-    throw std::runtime_error("--first-frame/--last-frame cannot be combined with --ref images or video");
+  if ((!cli.first_frame.empty() || !cli.last_frame.empty()) && !cli.batch_guides.empty())
+    throw std::runtime_error("--first-frame/--last-frame cannot be combined with batch --guides");
   if (!cli.canvas.empty() && !fs::exists(cli.canvas)) throw std::runtime_error("no such canvas " + cli.canvas.string());
-  for (const fs::path& a : cli.refs.audios)
-    if (!fs::exists(a)) throw std::runtime_error("no such audio " + a.string());
   check_audio_ref_mode(cli.refs.audios.size(), cli.options);
   const bool is_batch = !cli.batch_guides.empty();
   const std::size_t run_count = is_batch ? cli.batch_guides.size() : 1;
@@ -447,8 +496,31 @@ void run_clips(const RenderCli& cli) {
 }
 
 void run_shots(const RenderCli& cli) {
+  if (!cli.batch_guides.empty()) throw std::runtime_error("--shots cannot be combined with --guides");
+  if (cli.has_prompt) throw std::runtime_error("--shots cannot be combined with --prompt");
+  check_refs_exist(cli.refs);
+  if (!cli.first_frame.empty() && !fs::exists(cli.first_frame))
+    throw std::runtime_error("no such first frame " + cli.first_frame.string());
+  if (!cli.last_frame.empty() && !fs::exists(cli.last_frame))
+    throw std::runtime_error("no such last frame " + cli.last_frame.string());
+  if (!cli.canvas.empty() && !fs::exists(cli.canvas))
+    throw std::runtime_error("no such canvas " + cli.canvas.string());
   const std::vector<ShotSpec> shots = load_shots_json(cli.shots);
-  for (const ShotSpec& sh : shots) check_audio_ref_mode(sh.refs.audios.size(), cli.options);
+  const bool facefix = is_facefix_requested(cli.options);
+  for (std::size_t i = 0; i < shots.size(); ++i) {
+    const ShotSpec& sh = shots[i];
+    const std::string tag = "--shots: shot " + std::to_string(i + 1) + ": ";
+    const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
+    check_refs_exist(eff_refs, tag);
+    check_audio_ref_mode(eff_refs.audios.size(), cli.options);
+    const ShotFrames sf = resolve_shot_frames(sh, cli, i, shots.size());
+    if (sh.first_frame && sf.first != "off" && !fs::exists(sf.first))
+      throw std::runtime_error(tag + "no such first frame " + sf.first);
+    if (sh.last_frame && sf.last != "off" && !fs::exists(sf.last))
+      throw std::runtime_error(tag + "no such last frame " + sf.last);
+    if (facefix && (sf.chains_prev || sf.first != "off" || sf.last != "off"))
+      throw std::runtime_error(tag + "--facefix cannot be combined with --first-frame, --last-frame, or shot chaining");
+  }
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, false, output_name::overwrite_enabled()};
 
@@ -478,21 +550,10 @@ void run_shots(const RenderCli& cli) {
   for (std::size_t i = 0; i < shots.size(); ++i) {
     const ShotSpec& sh = shots[i];
     std::vector<std::string> delta;
-    const bool has_raw_visual = !sh.refs.sheets.empty() || !sh.refs.guides.empty();
-    std::string ff = "off";
-    if (sh.first_frame) {
-      const std::string low = ascii_lower(*sh.first_frame);
-      if (low == "prev" || low == "chain") ff = prev_last_frame.empty() ? "off" : prev_last_frame.string();
-      else if (low != "none" && low != "off" && !low.empty()) ff = *sh.first_frame;
-    } else if (i == 0 && !cli.first_frame.empty()) {
-      ff = cli.first_frame.string();
-    } else if (i > 0 && !prev_last_frame.empty() && sh.chain.value_or(!has_raw_visual)) {
-      ff = prev_last_frame.string();
-    }
+    const ShotFrames sf = resolve_shot_frames(sh, cli, i, shots.size());
+    const std::string ff = sf.chains_prev ? (prev_last_frame.empty() ? "off" : prev_last_frame.string()) : sf.first;
     delta.push_back("first-frame=" + ff);
-    const std::string lf = sh.last_frame ? (*sh.last_frame == "none" || sh.last_frame->empty() ? "off" : *sh.last_frame)
-                                         : (i + 1 == shots.size() && !cli.last_frame.empty() ? cli.last_frame.string() : "off");
-    delta.push_back("last-frame=" + lf);
+    delta.push_back("last-frame=" + sf.last);
     const std::vector<std::string>& rms = sh.refmods ? *sh.refmods : cli.refmods;
     if (rms.empty()) delta.push_back("refmod=none");
     else for (const std::string& r : rms) delta.push_back("refmod=" + r);
@@ -500,7 +561,8 @@ void run_shots(const RenderCli& cli) {
 
     const int eff_frames = sh.frames > 0 ? sh.frames
                                          : (sh.seconds ? std::max(1, int(std::nearbyint(*sh.seconds * shot_fps))) : cli.frames);
-    const LoadedRefs media = load_refs(sh.refs, eff_frames <= 0 ? 0 : eff_frames + 32);
+    const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
+    const LoadedRefs media = load_refs(eff_refs, eff_frames <= 0 ? 0 : eff_frames + 32);
     const std::uint64_t seed = sh.seed.value_or(cli.seed + i);
     const float cfg = sh.cfg.value_or(cli.cfg);
     const std::string& pneg = sh.prompt_neg.empty() ? cli.prompt_neg : sh.prompt_neg;
