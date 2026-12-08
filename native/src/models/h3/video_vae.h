@@ -67,7 +67,8 @@ class Decoder {
  public:
   static std::unique_ptr<Decoder> load(const std::filesystem::path& checkpoint,
                                        DecodePrecision precision = DecodePrecision::int8, int threads = 0,
-                                       const std::atomic<bool>* cancel = nullptr);
+                                       const std::atomic<bool>* cancel = nullptr,
+                                       const std::filesystem::path& spill_dir = {});
   ~Decoder();
   Decoder(const Decoder&) = delete;
   Decoder& operator=(const Decoder&) = delete;

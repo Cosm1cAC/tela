@@ -24,7 +24,7 @@ using parse::split;
 using parse::split_pair;
 using parse::toggle;
 using parse::trim;
-using parse::vram_budget_bytes;
+using parse::budget_bytes;
 
 void apply_lora(Options& opts, std::string_view key, std::string_view value, bool& has_loras) {
   if (value == "none" || value == "off") {
@@ -185,8 +185,18 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     return true;
   }
   if (norm == "vram-budget") {
-    opts.vram_budget_bytes = vram_budget_bytes(norm, value);
+    opts.vram_budget_bytes = budget_bytes(norm, value);
     opts.has_explicit_vram_budget = true;
+    return true;
+  }
+  if (norm == "ram-budget") {
+    opts.ram_budget_bytes = budget_bytes(norm, value);
+    opts.has_explicit_ram_budget = true;
+    return true;
+  }
+  if (norm == "spill-dir") {
+    set_path(opts.spill_dir, norm, value);
+    opts.has_explicit_spill_dir = true;
     return true;
   }
   if (norm == "gpu-limit") {
@@ -232,11 +242,11 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
 }
 
 bool is_engine_option_key(std::string_view normalized_key) noexcept {
-  static constexpr std::array<std::string_view, 27> k_keys = {
+  static constexpr std::array<std::string_view, 29> k_keys = {
       "reset", "preset", "checkpoint", "models", "text-encoder", "tokenizer", "act-scales", "hessians",
       "capture-hessians", "lora", "format", "hadamard", "device", "encode-cache", "preload-codecs",
-      "one-shot", "oneshot", "vram-budget", "gpu-limit", "preview", "residency", "cfg", "prompt-neg",
-      "quant", "sampler", "steps", "megapixels",
+      "one-shot", "oneshot", "vram-budget", "ram-budget", "spill-dir", "gpu-limit", "preview", "residency",
+      "cfg", "prompt-neg", "quant", "sampler", "steps", "megapixels",
   };
   return std::find(k_keys.begin(), k_keys.end(), normalized_key) != k_keys.end();
 }
@@ -272,6 +282,8 @@ std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir) 
 void apply_env_defaults(Options& opts) {
   if (!opts.has_explicit_models) opts.models = parse::resolve_models_dir();
   if (!opts.has_explicit_vram_budget) opts.vram_budget_bytes = parse::default_vram_budget_bytes();
+  if (!opts.has_explicit_ram_budget) opts.ram_budget_bytes = parse::default_ram_budget_bytes();
+  if (!opts.has_explicit_spill_dir) opts.spill_dir = parse::default_spill_dir();
   if (!opts.has_explicit_gpu_limit) opts.gpu_limit = parse::default_gpu_limit();
   if (!opts.has_explicit_preload_codecs) opts.is_preload_codecs = parse::default_preload_codecs();
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -52,7 +53,7 @@ class MappedFile {
   void advise_dontneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
   std::optional<std::size_t> offset_of(const void* ptr, std::size_t bytes) const noexcept;
   bool is_cached(std::size_t offset_bytes, std::size_t bytes) const noexcept;
-  static bool prefers_file_backed_tail() noexcept;
+  static bool prefers_file_backed_tail(std::size_t need_bytes = 0) noexcept;
   bool prefers_cached_read() const noexcept;
   bool prefers_cached_read_cold() const noexcept;
   std::size_t direct_align_bytes() const noexcept;
@@ -137,12 +138,56 @@ HostMemInfo host_mem_info() noexcept;
 HostRangeResidency host_range_residency(const void* ptr, std::size_t bytes) noexcept;
 std::size_t host_mem_available_bytes() noexcept;
 std::size_t host_mem_total_bytes() noexcept;
+std::size_t host_ram_env_bytes() noexcept;
+std::size_t host_ram_budget_bytes() noexcept;
+void set_host_ram_budget_bytes(std::size_t bytes) noexcept;
+void clear_host_ram_budget_bytes() noexcept;
+bool prefers_nvme_spill(std::size_t need_bytes = 0) noexcept;
+bool prefers_parallel_direct() noexcept;
+
+namespace detail {
+struct CgroupMemCap {
+  std::size_t limit = std::numeric_limits<std::size_t>::max();
+  std::size_t available = std::numeric_limits<std::size_t>::max();
+};
+CgroupMemCap read_cgroup_v2_mem_at(const std::filesystem::path& proc_cgroup_path,
+                                   const std::filesystem::path& cgroup_root) noexcept;
+}
 std::size_t host_pin_limit_bytes() noexcept;
 std::size_t host_pin_headroom_bytes() noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 
 std::FILE* open_file_write(const std::filesystem::path& path) noexcept;
 void sync_file(std::FILE* fp, const std::filesystem::path& path);
+
+class DirectWriter {
+ public:
+  static constexpr std::size_t k_align_bytes = 4096;
+
+  DirectWriter() noexcept = default;
+  DirectWriter(const std::filesystem::path& path, std::size_t preallocate_bytes);
+  ~DirectWriter() noexcept;
+  DirectWriter(const DirectWriter&) = delete;
+  DirectWriter& operator=(const DirectWriter&) = delete;
+  DirectWriter(DirectWriter&& other) noexcept;
+  DirectWriter& operator=(DirectWriter&& other) noexcept;
+
+  void write_at(std::size_t aligned_offset, const void* src, std::size_t bytes);
+  void flush_range(std::size_t aligned_offset, std::size_t aligned_bytes) noexcept;
+  void close() noexcept;
+  bool is_direct() const noexcept { return is_direct_.load(std::memory_order_acquire); }
+
+ private:
+  void pwrite_aligned(std::size_t aligned_offset, const void* aligned_buf, std::size_t aligned_bytes);
+
+  std::filesystem::path path_;
+#ifdef _WIN32
+  void* handle_ = nullptr;
+#else
+  int fd_ = -1;
+#endif
+  std::atomic<bool> is_direct_{false};
+};
 void atomic_replace(const std::filesystem::path& tmp, const std::filesystem::path& final_path, bool accept_existing_on_race = false);
 const char* cuda_driver_library_name() noexcept;
 void* load_library(const char* name) noexcept;

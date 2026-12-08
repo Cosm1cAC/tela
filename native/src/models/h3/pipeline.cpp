@@ -109,7 +109,8 @@ bool same_codecs(const model::Options& a, const model::Options& b) {
   return a.text_encoder == b.text_encoder && a.video_vae == b.video_vae && a.video_vae_decode == b.video_vae_decode &&
          a.image_vae == b.image_vae && a.audio_vae == b.audio_vae && a.tokenizer == b.tokenizer &&
          a.is_vae_encode_int8 == b.is_vae_encode_int8 && a.vae_decode_precision == b.vae_decode_precision &&
-         a.text_precision == b.text_precision && a.vram_budget_bytes == b.vram_budget_bytes;
+         a.text_precision == b.text_precision && a.vram_budget_bytes == b.vram_budget_bytes &&
+         a.ram_budget_bytes == b.ram_budget_bytes && a.spill_dir == b.spill_dir;
 }
 
 plan::Settings effective_attention(const model::Options& options) {
@@ -208,6 +209,7 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
           .hessians_dir = o.hessians,
           .adapter_overlay = overlay,
           .explicit_models_dir = o.has_explicit_models ? o.models : fs::path{},
+          .spill_dir = o.spill_dir,
           .vram_budget = o.vram_budget_bytes,
           .nvfp4_hadamard = o.is_nvfp4_hadamard,
           .on_calibrate = std::move(on_cal)};
@@ -988,6 +990,8 @@ class H3Pipeline final : public engine::Pipeline {
     }
     if (stream) gpu::sync_setup(stream);
     clear_model_state(false);
+    model_.heap.set_spill_dir(options_.spill_dir);
+    model_.branch_heap.set_spill_dir(options_.spill_dir);
     if (!codecs_) start_text_prefault();
     model::load(model_, options_.checkpoint, stack, stream, w4a4_opts);
     if (!loras_with(eff, lora::Apply::branch).empty()) model::attach_branches(model_, stack, stream);
@@ -1638,7 +1642,8 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
                          const std::vector<lora::File>& next_eff) {
   return !is_ready || next.checkpoint != cur.checkpoint || next.device != cur.device ||
          next.dwd_adapter != cur.dwd_adapter || resolve_adapter_overlay(next) != resolve_adapter_overlay(cur) ||
-         next.vram_budget_bytes != cur.vram_budget_bytes || next.act_scales != cur.act_scales ||
+         next.vram_budget_bytes != cur.vram_budget_bytes || next.ram_budget_bytes != cur.ram_budget_bytes ||
+         next.spill_dir != cur.spill_dir || next.act_scales != cur.act_scales ||
          next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
          next_precision.weights != cur_precision.weights ||
          !same_loras(loras_with(next_eff, lora::Apply::fold), loras_with(cur_eff, lora::Apply::fold));

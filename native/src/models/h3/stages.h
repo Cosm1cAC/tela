@@ -237,6 +237,7 @@ struct CodecPaths {
   text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
   std::optional<std::size_t> vram_budget;
   std::optional<bool> is_preload_codecs;
+  std::filesystem::path spill_dir;
 };
 
 enum class Stage : std::uint8_t { video_dec, image_dec, audio_dec };

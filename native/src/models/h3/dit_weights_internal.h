@@ -53,13 +53,16 @@ struct Load {
   std::vector<HostCopy>* block_host_copies = nullptr;
   std::vector<DevCopy>* block_dev_copies = nullptr;
   std::vector<std::pair<std::size_t, std::size_t>>* block_d2h_ranges = nullptr;
+  std::filesystem::path spill_dir;
   std::size_t block_base_offset = 0;
   std::size_t block_stage_bytes = 0;
+  bool block_borrow = false;
+  bool block_spill = false;
 
   void* alloc(std::size_t bytes, std::size_t align = 256, std::shared_ptr<const os::MappedFile> mapping = {},
               std::size_t file_offset = 0) const {
     if (!block_stage && !block_host_direct) return heap.alloc(bytes, align);
-    void* va = heap.alloc_unmapped(bytes, align, std::move(mapping), file_offset);
+    void* va = heap.alloc_unmapped(bytes, align, std::move(mapping), file_offset, block_spill && !block_host_direct);
     const std::size_t intra = reinterpret_cast<std::uintptr_t>(va) - (heap.base_address() + block_base_offset);
     if (intra + bytes > block_stage_bytes)
       throw std::runtime_error("model::load: unmapped block exceeds single-block staging buffer");
@@ -141,6 +144,8 @@ Bf16Materialized materialize_bf16_linear(const Load& l, const lora::Linear& lin,
 std::size_t block_header_bytes();
 void load_block_header(const Load& l, int i, Block& block);
 void download_stage_range(const Load& l, std::byte* host_dst, const std::byte* stage_src, std::size_t bytes);
+void save_stage_range(Model& model, const Load& l, std::size_t heap_off, const std::byte* stage_src,
+                      std::size_t bytes);
 void finish_block(Model& model, Load& l, int i, std::byte* stage_buf);
 std::size_t load_arena_floor_bytes(const Model& model);
 
@@ -176,6 +181,16 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
       (w.non_block_bytes + total_blocks + expected_branch_bytes + std::max(arena_floor, scratch_full) <= effective_budget_bytes)
           ? block_count
           : vram::fit_resident(vram::sat_sub(effective_budget_bytes, w.non_block_bytes + reserve), aligned_bytes);
+  std::size_t non_res_bytes = 0;
+  for (int i = resident; i < block_count; ++i) non_res_bytes += aligned_bytes[i];
+  const bool borrow_non_resident =
+      (resident < block_count) && os::MappedFile::prefers_file_backed_tail(total_logical);
+  const bool spill_non_resident =
+      (resident < block_count) && os::prefers_nvme_spill(total_logical);
+  if (spill_non_resident) {
+    if (!l.spill_dir.empty()) model.heap.set_spill_dir(l.spill_dir);
+    if (!host_direct_non_resident) (void)model.heap.ensure_spill_session(non_res_bytes);
+  }
   on_plan_fn(resident);
   std::byte* stage_buf = nullptr;
   std::vector<HostCopy> host_copies;
@@ -191,6 +206,8 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
       load.block_host_copies = nullptr;
       load.block_dev_copies = nullptr;
       load.block_d2h_ranges = nullptr;
+      load.block_borrow = false;
+      load.block_spill = false;
     }
   };
   for (int i = 0; i < block_count; ++i) {
@@ -203,6 +220,8 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
     if (i >= resident) {
       l.block_base_offset = w.block_offset[i];
       l.block_stage_bytes = stage_bytes;
+      l.block_borrow = borrow_non_resident;
+      l.block_spill = spill_non_resident;
       if (host_direct_non_resident) {
         host_copies.clear();
         l.block_host_direct = true;
@@ -231,7 +250,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
     }
     w.block_span[i].header_bytes = model.heap.used() - w.block_offset[i];
     if (streamed_single_lin) {
-      download_stage_range(l, model.heap.host_mut_at(w.block_offset[i]), stage_buf, w.block_span[i].header_bytes);
+      save_stage_range(model, l, w.block_offset[i], stage_buf, w.block_span[i].header_bytes);
       block = rebase_block_header(block, reinterpret_cast<std::uintptr_t>(stage_buf),
                                   model.heap.base_address() + w.block_offset[i]);
     }
@@ -244,7 +263,7 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
       w.block_span[i].linear_offset[j] = lin_off - w.block_offset[i];
       w.block_span[i].linear_bytes[j] = lin_bytes;
       if (streamed_single_lin) {
-        download_stage_range(l, model.heap.host_mut_at(lin_off), stage_buf, lin_bytes);
+        save_stage_range(model, l, lin_off, stage_buf, lin_bytes);
         *slots[j] = rebase_linear(*slots[j], reinterpret_cast<std::uintptr_t>(stage_buf),
                                   model.heap.base_address() + lin_off);
       }
