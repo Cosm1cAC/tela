@@ -29,6 +29,18 @@ namespace fs = std::filesystem;
 using check::require;
 
 namespace {
+bool has_ffmpeg() {
+  try {
+    os::Process proc({"ffmpeg", "-version"}, false, true);
+    (void)proc.read_all();
+    return proc.finish() == 0;
+  } catch (...) {
+    return false;
+  }
+}
+}
+
+namespace {
 
 struct TempDir {
   fs::path dir;
@@ -452,41 +464,43 @@ void test_openai_images_generations_and_edits() {
           "multipart image[] with filename-before-name parses both uploads");
   for (const std::string& p : last_spec.refs) require(!fs::exists(p), "multipart temp cleaned up");
 
-  const fs::path rgba_mask_path = tmp.dir / "rgba_mask.png";
-  std::vector<std::uint8_t> rgba(4u * 4u * 4u, 0u);
-  for (int y = 0; y < 4; ++y) {
-    for (int x = 0; x < 4; ++x) {
-      const std::size_t idx = (std::size_t(y) * 4u + std::size_t(x)) * 4u;
-      rgba[idx + 0] = 0;
-      rgba[idx + 1] = 0;
-      rgba[idx + 2] = 0;
-      rgba[idx + 3] = (x < 2) ? 0u : 255u;
+  if (has_ffmpeg()) {
+    const fs::path rgba_mask_path = tmp.dir / "rgba_mask.png";
+    std::vector<std::uint8_t> rgba(4u * 4u * 4u, 0u);
+    for (int y = 0; y < 4; ++y) {
+      for (int x = 0; x < 4; ++x) {
+        const std::size_t idx = (std::size_t(y) * 4u + std::size_t(x)) * 4u;
+        rgba[idx + 0] = 0;
+        rgba[idx + 1] = 0;
+        rgba[idx + 2] = 0;
+        rgba[idx + 3] = (x < 2) ? 0u : 255u;
+      }
     }
-  }
-  write_test_rgba_png(rgba.data(), 4, 4, rgba_mask_path);
-  std::ifstream mask_in(rgba_mask_path, std::ios::binary);
-  const std::string mask_bytes((std::istreambuf_iterator<char>(mask_in)), std::istreambuf_iterator<char>());
+    write_test_rgba_png(rgba.data(), 4, 4, rgba_mask_path);
+    std::ifstream mask_in(rgba_mask_path, std::ios::binary);
+    const std::string mask_bytes((std::istreambuf_iterator<char>(mask_in)), std::istreambuf_iterator<char>());
 
-  const std::string mask_b = "----TelaRgbaMask";
-  const std::string mask_body =
-      "--" + mask_b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nedit transparent half\r\n--" +
-      mask_b + "\r\nContent-Disposition: form-data; name=\"image\"; filename=\"canvas.png\"\r\nContent-Type: image/png\r\n\r\n" +
-      fake_png + "\r\n--" + mask_b +
-      "\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"mask.png\"\r\nContent-Type: image/png\r\n\r\n" +
-      mask_bytes + "\r\n--" + mask_b + "--\r\n";
-  const auto r_mask = cli_http.Post("/v1/images/edits", mask_body, "multipart/form-data; boundary=" + mask_b);
-  require(r_mask && r_mask->status == 200, "RGBA alpha mask edit returns 200");
-  require(captured_mask_w == 4 && captured_mask_h == 4 && captured_mask_rgb.size() == 4u * 4u * 3u,
-          "converted RGBA mask has expected dimensions");
-  for (int y = 0; y < 4; ++y) {
-    for (int x = 0; x < 4; ++x) {
-      const std::uint8_t px = captured_mask_rgb[(std::size_t(y) * 4u + std::size_t(x)) * 3u];
-      if (x < 2) require(px == 255u, "transparent alpha==0 pixel converted to white edit (255)");
-      else require(px == 0u, "opaque alpha==255 pixel converted to black keep (0)");
+    const std::string mask_b = "----TelaRgbaMask";
+    const std::string mask_body =
+        "--" + mask_b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nedit transparent half\r\n--" +
+        mask_b + "\r\nContent-Disposition: form-data; name=\"image\"; filename=\"canvas.png\"\r\nContent-Type: image/png\r\n\r\n" +
+        fake_png + "\r\n--" + mask_b +
+        "\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"mask.png\"\r\nContent-Type: image/png\r\n\r\n" +
+        mask_bytes + "\r\n--" + mask_b + "--\r\n";
+    const auto r_mask = cli_http.Post("/v1/images/edits", mask_body, "multipart/form-data; boundary=" + mask_b);
+    require(r_mask && r_mask->status == 200, "RGBA alpha mask edit returns 200");
+    require(captured_mask_w == 4 && captured_mask_h == 4 && captured_mask_rgb.size() == 4u * 4u * 3u,
+            "converted RGBA mask has expected dimensions");
+    for (int y = 0; y < 4; ++y) {
+      for (int x = 0; x < 4; ++x) {
+        const std::uint8_t px = captured_mask_rgb[(std::size_t(y) * 4u + std::size_t(x)) * 3u];
+        if (x < 2) require(px == 255u, "transparent alpha==0 pixel converted to white edit (255)");
+        else require(px == 0u, "opaque alpha==255 pixel converted to black keep (0)");
+      }
     }
+    require(!cli::find_option_value(last_spec.options, "canvas").empty() && last_spec.refs.empty(),
+            "edit_canvas role bound primary image and removed it from refs");
   }
-  require(!cli::find_option_value(last_spec.options, "canvas").empty() && last_spec.refs.empty(),
-          "edit_canvas role bound primary image and removed it from refs");
 
   server.stop();
 }
