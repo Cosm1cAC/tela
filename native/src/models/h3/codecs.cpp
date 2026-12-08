@@ -32,7 +32,6 @@ namespace {
 namespace fs = std::filesystem;
 
 struct ResidencyPolicy {
-  static constexpr std::size_t k_tight_vram = std::size_t(12) << 30;
   static constexpr std::size_t k_overlap_min_vram = std::size_t(18) << 30;
   static constexpr std::size_t k_overlap_min_free = std::size_t(7680) << 20;
   static constexpr std::size_t k_resident_floor = std::size_t(8) << 30;
@@ -287,7 +286,13 @@ struct Codecs::Impl {
   bool can_keep_resident() const {
     const bool preload = is_preload_codecs.load(std::memory_order_acquire);
     const std::size_t budget = vram_budget.load(std::memory_order_acquire);
-    if (!preload || (budget > 0 && budget <= ResidencyPolicy::k_tight_vram)) return false;
+    if (!preload) return false;
+    std::size_t free_bytes = 0, total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+      (void)cudaGetLastError();
+      total_bytes = 0;
+    }
+    if (!allows_resident_codecs(preload, budget, total_bytes)) return false;
     bool any_resident = false;
     {
       std::lock_guard<std::mutex> lock(state_mu);

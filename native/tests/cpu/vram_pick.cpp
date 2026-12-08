@@ -168,6 +168,22 @@ void check_sat_sub_and_budget_from_raw() {
   require(!check::error_of([] { (void)vram::usable_bytes(999, 0, 0, 0); }).empty(), "usable_bytes throws on invalid device");
 }
 
+void check_usable_from_free_wddm_clamp() {
+  const std::size_t cuda_free = 14950 * MiB;
+  const std::size_t nvml_free = 4400 * MiB;
+  require(vram::usable_from_free(cuda_free, nvml_free, true, 0, 0, 0) == vram::budget_from_raw(nvml_free),
+          "WDDM over-report must clamp to physical NVML free bytes");
+  require(vram::usable_from_free(cuda_free, nvml_free, false, 0, 0, 0) == vram::budget_from_raw(cuda_free),
+          "fallback without NVML keeps cudaMemGetInfo free bytes");
+  require(vram::usable_from_free(4000 * MiB, 8000 * MiB, true, 0, 0, 0) == vram::budget_from_raw(4000 * MiB),
+          "min(cuda_free, nvml_free) never inflates above cuda_free");
+  require(vram::usable_from_free(cuda_free, 800 * MiB, true, 3600 * MiB, 0, 0) == vram::budget_from_raw(4400 * MiB),
+          "owned_bytes adds back to clamped physical free");
+  require(vram::usable_from_free(cuda_free, 12 * GiB, true, 0, 8 * GiB, 512 * MiB) ==
+              vram::sat_sub(vram::budget_from_raw(8 * GiB - vram::k_ctx_overhead_bytes), 512 * MiB),
+          "explicit cap_bytes and fixed_bytes still apply after NVML clamp");
+}
+
 }
 
 int main() {
@@ -180,5 +196,6 @@ int main() {
     check_qwen3vl_and_vae_empty_blocks();
     check_boundaries_and_tiebreak();
     check_sat_sub_and_budget_from_raw();
+    check_usable_from_free_wddm_clamp();
   });
 }

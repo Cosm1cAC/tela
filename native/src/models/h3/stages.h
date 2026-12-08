@@ -13,6 +13,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -242,6 +243,19 @@ struct CodecPaths {
 };
 
 enum class Stage : std::uint8_t { video_dec, image_dec, audio_dec };
+
+constexpr std::size_t k_tight_codec_vram_bytes = std::size_t(16) << 30;
+constexpr std::size_t k_codec_preload_vram_bytes = std::size_t(1) << 30;
+
+constexpr bool allows_resident_codecs(bool is_preload_codecs, std::size_t vram_budget_bytes,
+                                      std::size_t device_total_bytes) noexcept {
+  if (!is_preload_codecs) return false;
+  const std::size_t effective_bytes =
+      vram_budget_bytes > 0
+          ? (device_total_bytes > 0 ? std::min(vram_budget_bytes, device_total_bytes) : vram_budget_bytes)
+          : device_total_bytes;
+  return effective_bytes > k_tight_codec_vram_bytes;
+}
 
 class Codecs {
  public:

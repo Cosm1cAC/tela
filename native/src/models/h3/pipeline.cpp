@@ -662,11 +662,13 @@ class H3Pipeline final : public engine::Pipeline {
                                     options_.pack.shift_audio, model_.weights.head.default_final_step_scale));
       }
       if (is_reload || is_recache) cache_ = make_cache(stream);
+      const bool preload = can_preload_codecs();
       if (!is_recodecs && is_preload_changed) {
-        if (codecs_) codecs_->configure(options_.vram_budget_bytes, options_.is_preload_codecs);
-        else if (options_.is_preload_codecs) ensure_codecs();
-      } else if ((first_configure || is_recodecs || (is_reload && !codecs_)) && options_.is_preload_codecs) {
-        ensure_codecs();
+        if (preload) ensure_vram(stream, engine::k_codec_preload_vram_bytes, std::size_t(512) << 20, "preload_codecs");
+        if (codecs_) codecs_->configure(options_.vram_budget_bytes, preload);
+        else if (preload) ensure_codecs(stream);
+      } else if ((first_configure || is_recodecs || (is_reload && !codecs_)) && preload) {
+        ensure_codecs(stream);
       }
       configured_ = true;
       if (first_configure && options_.preview != engine::PreviewMode::on && !fn)
@@ -932,8 +934,20 @@ class H3Pipeline final : public engine::Pipeline {
     return active_prompt_frames_ == 0 && options_.codec_opsd.mode == engine::RefTokensMode::pcrg;
   }
 
-  engine::Codecs& ensure_codecs() {
-    if (!codecs_) codecs_ = std::make_unique<engine::Codecs>(model::make_codec_paths(options_));
+  bool can_preload_codecs() const {
+    return engine::allows_resident_codecs(options_.is_preload_codecs, options_.vram_budget_bytes,
+                                          effective_budget_bytes());
+  }
+
+  engine::Codecs& ensure_codecs(cudaStream_t stream = nullptr) {
+    if (!codecs_) {
+      const bool preload = can_preload_codecs();
+      if (preload && stream)
+        ensure_vram(stream, engine::k_codec_preload_vram_bytes, std::size_t(512) << 20, "preload_codecs");
+      engine::CodecPaths paths = model::make_codec_paths(options_);
+      paths.is_preload_codecs = preload;
+      codecs_ = std::make_unique<engine::Codecs>(paths);
+    }
     return *codecs_;
   }
 
@@ -942,13 +956,14 @@ class H3Pipeline final : public engine::Pipeline {
     engine::Encoders encoders{
         .prepare = [this, cur_st](const h3_inputs& in, const engine::Geometry& g, bool np, bool nsh, bool ng, bool ns,
                                   bool nkf) {
-          engine::Codecs& codecs = ensure_codecs();
+          cudaStream_t st = cur_st();
+          engine::Codecs& codecs = ensure_codecs(st);
           int pf = 0;
           for (const engine::GuideGeometry& gg : g.guides)
             pf += (active_prompt_frames_ > 0) ? std::min(gg.frames, active_prompt_frames_) : gg.frames;
           const std::size_t need = codecs.encode_scratch_bytes(g, np, nsh, ng, ns, nkf);
           const std::size_t floor = np ? ((std::size_t(2200) << 20) + std::size_t(pf / 24) * (std::size_t(40) << 20)) : 0;
-          ensure_vram(cur_st(), std::max(need, floor), std::size_t(512) << 20);
+          ensure_vram(st, std::max(need, floor), std::size_t(512) << 20);
           codecs.start_prep(in, g, ng, ns);
         },
         .should_overlap = [this] { return codecs_ && codecs_->should_overlap_encode(); },

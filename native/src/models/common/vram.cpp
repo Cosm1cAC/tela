@@ -7,12 +7,67 @@
 #include <cuda_runtime.h>
 
 #include <cassert>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace h3::vram {
 namespace {
+
+struct NvmlMemory {
+  std::uint64_t total = 0;
+  std::uint64_t free = 0;
+  std::uint64_t used = 0;
+};
+
+struct NvmlApi {
+  int (*init_v2)() = nullptr;
+  int (*handle_by_pci)(const char*, void**) = nullptr;
+  int (*memory_info)(void*, NvmlMemory*) = nullptr;
+  bool ready = false;
+};
+
+const NvmlApi& nvml_api() noexcept {
+  static const NvmlApi api = [] {
+    NvmlApi out;
+    void* lib = os::load_nvml_library();
+    if (!lib) return out;
+    auto load = [&](auto& fn, const char* sym) noexcept {
+      fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(os::load_symbol(lib, sym));
+      return fn != nullptr;
+    };
+    if (!load(out.init_v2, "nvmlInit_v2") ||
+        !load(out.handle_by_pci, "nvmlDeviceGetHandleByPciBusId_v2") ||
+        !load(out.memory_info, "nvmlDeviceGetMemoryInfo"))
+      return out;
+    out.ready = (out.init_v2() == 0);
+    return out;
+  }();
+  return api;
+}
+
+bool query_nvml_free_bytes(int device, std::size_t& out_free_bytes) noexcept {
+  const NvmlApi& api = nvml_api();
+  if (!api.ready) return false;
+  int dev = device;
+  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  char pci_bus_id[64] = {};
+  if (cudaDeviceGetPCIBusId(pci_bus_id, int(sizeof(pci_bus_id)), dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  void* handle = nullptr;
+  if (api.handle_by_pci(pci_bus_id, &handle) != 0 || !handle) return false;
+  NvmlMemory mem{};
+  if (api.memory_info(handle, &mem) != 0 || mem.total == 0) return false;
+  out_free_bytes = static_cast<std::size_t>(mem.free);
+  return true;
+}
 
 std::pair<int, std::size_t> fit_prefix(std::size_t avail, std::span<const std::size_t> blocks,
                                        std::span<const std::size_t> extra) noexcept {
@@ -37,9 +92,9 @@ std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_by
   gpu::DeviceGuard scope(device);
   std::size_t free_bytes = 0, total_bytes = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-  const std::size_t hw = sat_add(free_bytes, owned_bytes);
-  const std::size_t raw = cap_bytes > 0 ? std::min(hw, sat_sub(cap_bytes, k_ctx_overhead_bytes)) : hw;
-  return sat_sub(budget_from_raw(raw), fixed_bytes);
+  std::size_t nvml_free_bytes = 0;
+  const bool has_nvml_free = query_nvml_free_bytes(device, nvml_free_bytes);
+  return usable_from_free(free_bytes, nvml_free_bytes, has_nvml_free, owned_bytes, cap_bytes, fixed_bytes);
 }
 
 int fit_resident(std::size_t avail_bytes, std::span<const std::size_t> block_bytes,

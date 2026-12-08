@@ -54,6 +54,31 @@ void check_oom_no_smi_fallback() {
   require(msg == "GPU 0 out of memory [cudaSetDevice]", "fallback mismatch: " + msg);
 }
 
+void check_preflight_oom_wddm_unaccounted() {
+  h3::GpuVramSnapshot wddm_busy;
+  wddm_busy.total_mib = 16303;
+  wddm_busy.used_mib = 12800;
+  wddm_busy.free_mib = 3503;
+  wddm_busy.processes = {{9001, 0, "python.exe"}};
+  require(h3::is_preflight_oom(wddm_busy, 4096, 4242),
+          "WDDM N/A per-process VRAM must still fail fast when external usage leaves < 4 GiB free");
+
+  h3::GpuVramSnapshot empty_4gb;
+  empty_4gb.total_mib = 4096;
+  empty_4gb.used_mib = 200;
+  empty_4gb.free_mib = 3896;
+  require(!h3::is_preflight_oom(empty_4gb, 4096, 4242),
+          "idle 4 GiB GPU must not false-positive preflight OOM");
+
+  h3::GpuVramSnapshot self_held;
+  self_held.total_mib = 8192;
+  self_held.used_mib = 5200;
+  self_held.free_mib = 2992;
+  self_held.processes = {{4242, 5000, "tela"}};
+  require(!h3::is_preflight_oom(self_held, 4096, 4242),
+          "VRAM held by this process must not trigger external-process preflight OOM");
+}
+
 }
 
 int main() {
@@ -61,5 +86,6 @@ int main() {
     check_oom_table_with_other_processes();
     check_oom_table_self_only();
     check_oom_no_smi_fallback();
+    check_preflight_oom_wddm_unaccounted();
   });
 }

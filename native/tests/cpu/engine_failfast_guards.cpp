@@ -319,6 +319,20 @@ void test_canvas_audio_matrix() {
           "N=3 audio_refs auto-switches to generate and does not attach canvas audio");
 }
 
+void test_resident_codec_vram_guard() {
+  constexpr std::size_t GiB = std::size_t(1) << 30;
+  require(!engine::allows_resident_codecs(false, 24 * GiB, 24 * GiB), "preload=off always disables residency");
+  require(!engine::allows_resident_codecs(true, 0, 8 * GiB), "auto budget on 8 GiB must block codec preload");
+  require(!engine::allows_resident_codecs(true, 0, 12 * GiB), "auto budget on 12 GiB must block codec preload");
+  require(!engine::allows_resident_codecs(true, 0, 16 * GiB), "auto budget on 16 GiB must block codec preload");
+  require(!engine::allows_resident_codecs(true, 16 * GiB, 24 * GiB), "16 GiB budget on 24 GiB must block codec preload");
+  require(!engine::allows_resident_codecs(true, 24 * GiB, 16 * GiB), "24 GiB budget on 16 GiB must block codec preload");
+  require(!engine::allows_resident_codecs(true, 0, 0), "unknown GPU with auto budget must block codec preload");
+  require(engine::allows_resident_codecs(true, 0, 24 * GiB), "auto budget on 24 GiB allows codec preload");
+  require(engine::allows_resident_codecs(true, 24 * GiB, 24 * GiB), "24 GiB budget on 24 GiB allows codec preload");
+  require(engine::allows_resident_codecs(true, 20 * GiB, 24 * GiB), "20 GiB budget on 24 GiB allows codec preload");
+}
+
 }
 
 int main() {
@@ -333,5 +347,6 @@ int main() {
     test_geometry_and_cli_guards(tmp);
     test_render_compat_matrix();
     test_canvas_audio_matrix();
+    test_resident_codec_vram_guard();
   });
 }

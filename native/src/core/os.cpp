@@ -1844,6 +1844,20 @@ const char* cuda_driver_library_name() noexcept {
 #endif
 }
 
+void* load_nvml_library() noexcept {
+#ifdef _WIN32
+  if (void* lib = load_library("nvml.dll")) return lib;
+  char pf[384] = {};
+  const DWORD pf_len = GetEnvironmentVariableA("ProgramFiles", pf, DWORD(sizeof(pf)));
+  if (pf_len > 0 && pf_len < sizeof(pf)) {
+    char path[512] = {};
+    const int n = std::snprintf(path, sizeof(path), "%s\\NVIDIA Corporation\\NVSMI\\nvml.dll", pf);
+    if (n > 0 && std::size_t(n) < sizeof(path)) return load_library(path);
+  }
+#endif
+  return nullptr;
+}
+
 void* load_library(const char* name) noexcept {
   if (!name || !*name) return nullptr;
 #ifdef _WIN32

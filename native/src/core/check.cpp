@@ -277,16 +277,24 @@ std::string oom_message(int device, std::string_view detail) {
   return format_oom(query_vram(device), detail, os::process_id());
 }
 
+bool is_preflight_oom(const GpuVramSnapshot& snap, std::uint64_t min_free_mib, std::uint64_t self_pid) noexcept {
+  if (snap.total_mib == 0) return false;
+  if (snap.free_mib < k_min_context_mib) return true;
+  std::uint64_t other_mib = 0;
+  std::uint64_t self_mib = 0;
+  for (const GpuProcess& p : snap.processes) {
+    if (self_pid != 0 && p.pid == self_pid) self_mib += p.used_mib;
+    else other_mib += p.used_mib;
+  }
+  const std::uint64_t unaccounted_other_mib = snap.used_mib > self_mib ? snap.used_mib - self_mib : 0;
+  const std::uint64_t external_mib = std::max(other_mib, unaccounted_other_mib);
+  return snap.free_mib < min_free_mib && external_mib >= k_min_other_proc_mib;
+}
+
 void require_free_vram(int device, std::uint64_t min_free_mib) {
   const GpuVramSnapshot snap = query_vram(device);
-  if (snap.total_mib == 0) return;
-  if (snap.free_mib < k_min_context_mib) throw std::runtime_error(format_oom(snap, "preflight", os::process_id()));
   const std::uint64_t self_pid = os::process_id();
-  std::uint64_t other_mib = 0;
-  for (const GpuProcess& p : snap.processes) {
-    if (p.pid != self_pid) other_mib += p.used_mib;
-  }
-  if (snap.free_mib < min_free_mib && other_mib >= k_min_other_proc_mib)
+  if (is_preflight_oom(snap, min_free_mib, self_pid))
     throw std::runtime_error(format_oom(snap, "preflight", self_pid));
 }
 
