@@ -115,12 +115,14 @@ struct State {
   std::atomic<const char*> heap_park_reason{nullptr};
   std::atomic<bool> overlap_encode{false};
   std::atomic<int> gpu_limit{100};
+  std::string vram_plan;
   mutable std::mutex notes_mu;
   std::unordered_map<std::string, std::pair<std::size_t, std::string>> notes;
 
   void reset();
   void record_heap_park(const char* reason);
   void set_ref_cache(RefCacheStats stats);
+  void set_vram_plan(std::string plan);
   void note(const char* tag, const char* reason);
   std::string cuda_graph_summary() const;
   std::string ref_cache_summary() const;

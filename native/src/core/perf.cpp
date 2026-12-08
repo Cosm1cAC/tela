@@ -36,6 +36,7 @@ void State::reset() {
   gpu_limit.store(100, std::memory_order_release);
   std::lock_guard<std::mutex> lk(notes_mu);
   ref_cache = {};
+  vram_plan.clear();
   notes.clear();
 }
 
@@ -50,6 +51,11 @@ void State::record_heap_park(const char* reason) {
 void State::set_ref_cache(RefCacheStats stats) {
   std::lock_guard<std::mutex> lk(notes_mu);
   ref_cache = std::move(stats);
+}
+
+void State::set_vram_plan(std::string plan) {
+  std::lock_guard<std::mutex> lk(notes_mu);
+  vram_plan = std::move(plan);
 }
 
 void State::note(const char* tag, const char* reason) {
@@ -83,14 +89,19 @@ void State::emit(int streamed_blocks, int total_blocks, double enc_ms, double di
   const int limit = gpu_limit.load(std::memory_order_acquire);
   const bool overlap = overlap_encode.load(std::memory_order_acquire);
   const std::string limit_field = limit < 100 ? std::format(" gpu_limit={}%", limit) : std::string{};
+  std::string vram_field;
+  {
+    std::lock_guard<std::mutex> lk(notes_mu);
+    if (!vram_plan.empty()) vram_field = " vram_plan=" + vram_plan;
+  }
   log(std::format(
       "[tela:perf] qkv_chunk={} quant_norm={} attn_gate={} swiglu_quant={} mlp_gate={} cuda_graph={} ref_cache={} "
       "text_evictions={} heap_parks={} streamed_blocks={}/{} overlap_encode={}{} "
-      "enc={:.2f}s dit={:.2f}s vae={:.2f}s total={:.2f}s",
+      "enc={:.2f}s dit={:.2f}s vae={:.2f}s total={:.2f}s{}",
       format_fusion(qkv_chunk), format_fusion(quant_norm), format_fusion(attn_gate),
       format_fusion(swiglu_quant), format_fusion(mlp_gate), cuda_graph_summary(), ref_cache_summary(), text_ev, parks,
       streamed_blocks, total_blocks, overlap ? "ON" : "OFF", limit_field, enc_ms / 1000.0, dit_ms / 1000.0,
-      vae_ms / 1000.0, total_ms / 1000.0), {});
+      vae_ms / 1000.0, total_ms / 1000.0, vram_field), {});
 
   std::string warns;
   auto add_warn = [&](std::string_view item) {

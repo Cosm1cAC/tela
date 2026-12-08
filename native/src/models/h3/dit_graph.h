@@ -12,8 +12,10 @@
 namespace h3::model {
 
 struct WarmShapeKey {
+  int device = 0;
   int rows = 0;
   int qkv_chunk = 0;
+  int head_groups = 1;
   int swiglu_chunk = 0;
   linear::Format weights = linear::Format::int8;
   linear::Path linear = linear::Path::base;
@@ -23,8 +25,10 @@ struct WarmShapeKey {
 };
 
 struct GraphKey {
+  int device = 0;
   int rows = 0;
   int qkv_chunk = 0;
+  int head_groups = 1;
   int swiglu_chunk = 0;
   int timesteps = 0;
   int range_count = 0;

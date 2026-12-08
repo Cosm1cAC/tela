@@ -169,6 +169,29 @@ class Ring {
     int piece_ = -1;
   };
 
+  class DualGuard {
+   public:
+    DualGuard() = default;
+    DualGuard(DualGuard&& o) noexcept
+        : first(std::exchange(o.first, nullptr)), second(std::exchange(o.second, nullptr)),
+          g1_(std::move(o.g1_)), g0_(std::move(o.g0_)) {}
+    DualGuard& operator=(DualGuard&& o) noexcept {
+      if (this != &o) {
+        g0_ = std::move(o.g0_);
+        g1_ = std::move(o.g1_);
+        first = std::exchange(o.first, nullptr);
+        second = std::exchange(o.second, nullptr);
+      }
+      return *this;
+    }
+    void release() { first = second = nullptr; g0_.release(); g1_.release(); }
+    const std::byte *first = nullptr, *second = nullptr;
+   private:
+    friend class Ring;
+    DualGuard(Guard a, Guard b) noexcept : first(a.ptr), second(b.ptr), g1_(std::move(b)), g0_(std::move(a)) {}
+    Guard g1_, g0_;
+  };
+
   Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader = nullptr);
   ~Ring() noexcept;
   Ring(const Ring&) = delete;
@@ -177,6 +200,10 @@ class Ring {
   void prefetch() { issue(); }
   const std::byte* acquire(int piece);
   [[nodiscard]] Guard lease(int piece) { return Guard(this, piece, acquire(piece)); }
+  [[nodiscard]] DualGuard lease_pair(int p0, int p1) {
+    Guard g0 = lease(p0);
+    return DualGuard(std::move(g0), lease(p1));
+  }
   void release(int piece);
   void release_nothrow(int piece) noexcept;
 
