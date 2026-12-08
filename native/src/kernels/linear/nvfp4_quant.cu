@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace h3::linear::nvfp4 {
@@ -464,14 +465,15 @@ __global__ void __launch_bounds__(k_quant_threads)
   }
 }
 
-template <bool kHadamard16>
+template <class OutT, bool kHadamard16, bool kSmoothed>
 __global__ void __launch_bounds__(k_quant_threads)
     dequantize_weight_kernel(const std::uint8_t* __restrict__ codes, const std::uint32_t* __restrict__ packed_sfs,
-                             const float* __restrict__ scale_2, float* __restrict__ out, int cols, int s_stride) {
+                             const float* __restrict__ scale_2, const __nv_bfloat16* __restrict__ smooth_scale,
+                             OutT* __restrict__ out, int cols, int s_stride) {
   const int row = blockIdx.x, blocks_per_row = cols / k_block_elems;
   const float s2 = *scale_2;
   const std::uint8_t* row_codes = codes + std::size_t(row) * (cols >> 1);
-  float* row_out = out + std::size_t(row) * cols;
+  OutT* row_out = out + std::size_t(row) * cols;
 
   for (int b = threadIdx.x; b < blocks_per_row; b += k_quant_threads) {
     const std::uint32_t sf_word = packed_sfs[std::size_t(b >> 2) * s_stride + row];
@@ -488,9 +490,27 @@ __global__ void __launch_bounds__(k_quant_threads)
       v[8 + 2 * j + 1] = decode_e2m1(unpack_e2m1_hi(b1)) * eff;
     }
     if constexpr (kHadamard16) hadamard16(v);
-    auto* dst4 = reinterpret_cast<float4*>(row_out + std::size_t(b) * k_block_elems);
+    if constexpr (kSmoothed) {
+      const int col = b * k_block_elems;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) dst4[i] = make_float4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+      for (int h = 0; h < 2; ++h) {
+        float s[8];
+        unpack_bf16(__ldg(reinterpret_cast<const uint4*>(smooth_scale + col + h * 8)), s);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) v[h * 8 + j] /= s[j];
+      }
+    }
+    if constexpr (std::is_same_v<OutT, float>) {
+      auto* dst4 = reinterpret_cast<float4*>(row_out + std::size_t(b) * k_block_elems);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) dst4[i] = make_float4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+    } else {
+      auto* dst = reinterpret_cast<uint4*>(row_out + std::size_t(b) * k_block_elems);
+      uint4 r0, r1;
+      pack_bf16_8(*reinterpret_cast<const float (*)[8]>(v), r0);
+      pack_bf16_8(*reinterpret_cast<const float (*)[8]>(v + 8), r1);
+      dst[0] = r0, dst[1] = r1;
+    }
   }
 }
 
@@ -1080,16 +1100,27 @@ void calibrate_weight(const float* w, const __nv_bfloat16* x_rms, const Weight& 
   calibrate_weight(w, x_rms, out, stream, nullptr);
 }
 
-void dequantize_weight(const Weight& w, float* out, cudaStream_t stream) {
+template <class OutT>
+void launch_dequantize_weight(const Weight& w, OutT* out, cudaStream_t stream) {
   validate_weight(w, out, "nvfp4 dequantize_weight");
+  const bool smoothed = std::is_same_v<OutT, __nv_bfloat16> && w.smooth_scale != nullptr;
+  if (smoothed && !is_aligned_16(w.smooth_scale))
+    throw std::invalid_argument("nvfp4 dequantize_weight: smooth_scale must be 16-byte aligned");
   const auto* codes = static_cast<const std::uint8_t*>(w.codes);
   const auto* bs_u32 = reinterpret_cast<const std::uint32_t*>(w.block_scale);
   dispatch_bool(w.hadamard == k_block_elems, [&]<bool H16>() {
-    dequantize_weight_kernel<H16><<<w.rows, k_quant_threads, 0, stream>>>(
-        codes, bs_u32, w.scale, out, w.cols, scale_row_stride(w.rows));
+    dispatch_bool(smoothed, [&]<bool Sm>() {
+      if constexpr (!std::is_same_v<OutT, float> || !Sm) {
+        dequantize_weight_kernel<OutT, H16, Sm><<<w.rows, k_quant_threads, 0, stream>>>(
+            codes, bs_u32, w.scale, w.smooth_scale, out, w.cols, scale_row_stride(w.rows));
+      }
+    });
   });
   CUDA_CHECK(cudaGetLastError());
 }
+
+void dequantize_weight(const Weight& w, float* out, cudaStream_t stream) { launch_dequantize_weight(w, out, stream); }
+void dequantize_weight(const Weight& w, __nv_bfloat16* out, cudaStream_t stream) { launch_dequantize_weight(w, out, stream); }
 
 void pack_weight_scales(const std::uint8_t* linear_nk16, std::uint8_t* packed_k64n4, int rows, int cols,
                         cudaStream_t stream) {
