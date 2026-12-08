@@ -72,6 +72,7 @@ void apply_env_defaults(Options& opts);
 std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view value);
 bool apply_option(Options& opts, std::string_view normalized_key, std::string_view value, bool& has_loras);
 void apply_pairs(Options& opts, std::span<const std::string_view> pairs, bool& has_loras);
+void dedupe_auto_preset_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_count);
 Options parse(std::span<const std::string_view> pairs, Options base = {});
 using parse::ValidationError;
 
