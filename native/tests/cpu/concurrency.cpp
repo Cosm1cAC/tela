@@ -45,10 +45,6 @@
 #include <thread>
 #include <vector>
 
-namespace h3::cli {
-std::string usage_text() { return {}; }
-}
-
 namespace {
 
 using namespace h3;
