@@ -91,8 +91,9 @@ void test_cgroup_mem_info() {
   const os::HostMemInfo info = os::host_mem_info();
   require(info.total_bytes > 0, "total_bytes > 0");
   require(info.available_bytes > 0 && info.available_bytes <= info.total_bytes, "0 < available_bytes <= total_bytes");
-  require(info.commit_available_bytes > 0 && info.commit_available_bytes <= info.total_bytes,
-          "0 < commit_available_bytes <= total_bytes");
+  require(info.commit_available_bytes > 0, "commit_available_bytes > 0");
+  require(info.effective_available_bytes() > 0 && info.effective_available_bytes() <= info.total_bytes,
+          "0 < effective_available_bytes <= total_bytes");
 
   const std::string expect_str = os::env_var("TELA_EXPECT_MAX_RAM_BYTES");
   if (!expect_str.empty()) {
