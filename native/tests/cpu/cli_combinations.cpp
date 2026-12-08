@@ -454,9 +454,11 @@ void test_shots_upfront_cli_guards() {
   std::ofstream(batch) << img.string() << "\n";
 
   const fs::path shots_ok = tmp.dir / "shots_ok.json";
-  std::ofstream(shots_ok)
-      << R"([{"prompt":"shot 1","last_frame":"NONE"},{"prompt":"shot 2","ref":")"
-      << img.string() << R"("}])";
+  std::ofstream(shots_ok) << nlohmann::json::array({
+                                 {{"prompt", "shot 1"}, {"last_frame", "NONE"}},
+                                 {{"prompt", "shot 2"}, {"ref", img.string()}},
+                             })
+                                 .dump();
 
   const fs::path shots_miss = tmp.dir / "shots_miss.json";
   std::ofstream(shots_miss)
