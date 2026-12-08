@@ -302,6 +302,8 @@ add_library(h3_h3_pipeline STATIC
   src/models/h3/prompt_format.cpp
   src/models/h3/refmod_build.cpp
   src/models/h3/pipeline.cpp
+  src/models/h3/pipeline/encode.cpp
+  src/models/h3/pipeline/inpaint.cpp
 )
 target_link_libraries(h3_h3_pipeline PUBLIC h3_dit h3_video_vae h3_audio_vae h3_qwen3vl h3_engine_util)
 target_include_directories(h3_h3_pipeline SYSTEM PRIVATE third_party)
