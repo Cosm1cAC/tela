@@ -16,6 +16,8 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP still
 
 > **Supported GPUs:** **NVIDIA RTX 30 / 40 / 50 series only** (`sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` / `sm_121` Blackwell, RTX PRO 6000, and DGX Spark). Older architectures (`sm_75` Turing / RTX 20xx, `sm_80` A100/H100) are not supported.
 
+**We are shipping like crazy, we will introduce bugs, regression and fix them on the clock - we are in beta, till we hit v1.0.0 do not consider it stable but workable - love you guys 💝 **
+
 ### Quick Install
 
 ```bash
