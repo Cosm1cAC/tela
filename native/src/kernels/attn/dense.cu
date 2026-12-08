@@ -23,7 +23,7 @@ using namespace h3::attn::ptx;
 struct PvF16 {
   static constexpr float pv_tau = -11.0f, limit = 32768.f;
   static constexpr int v_bytes = tile * head_dim * 2;
-  static constexpr bool has_tile_v = false;
+  static constexpr bool has_tile_v = false, has_f16_buf = false;
 
   __device__ static uint32_t v_dst(int tid) { return swizzle_xor8(tid >> 4, tid & 15, 256); }
 
@@ -51,8 +51,9 @@ struct PvF16 {
 
 struct PvFp8 {
   static constexpr int v_bytes = tile * head_dim;
-  static constexpr float slack = 0.75f, shift = 7.0f, pv_tau = -11.0f;
-  static constexpr bool has_tile_v = false;
+  static constexpr int f16_flush_tiles = 4;
+  static constexpr float slack = 0.0f, shift = 8.0f, pv_tau = -11.0f;
+  static constexpr bool has_tile_v = false, has_f16_buf = true;
 
   __device__ static uint32_t v_dst(int tid) { return swizzle64(tid >> 2, tid & 3); }
 
@@ -131,7 +132,7 @@ struct PvFp8 {
 struct PvInt8 {
   static constexpr int v_bytes = tile * head_dim;
   static constexpr float shift = 7.99435344f, pv_tau = -12.5f;
-  static constexpr bool has_tile_v = true;
+  static constexpr bool has_tile_v = true, has_f16_buf = false;
 
   __device__ static uint32_t v_dst(int tid) { return PvFp8::v_dst(tid); }
 
@@ -245,10 +246,7 @@ struct Smem {
 };
 
 template <class Pv, int warps, int stages>
-constexpr int min_ctas =
-    (std::is_same_v<Pv, PvFp8> && 2 * (Smem<Pv, stages>::bytes + 1024) <= 100 * 1024 && warps <= 8)
-        ? 2
-        : ((2 * (Smem<Pv, stages>::bytes + 1024) <= 100 * 1024 && 2 * warps <= 8) ? 2 : 1);
+constexpr int min_ctas = 2 * (Smem<Pv, stages>::bytes + 1024) <= 100 * 1024 && 2 * warps <= 8 ? 2 : 1;
 
 struct Params {
   Source src;
@@ -507,9 +505,14 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
 
   if constexpr (k_fp8) {
+    float o[16][4];
     uint32_t o16[16][2];
+    int acc_n = 0;
 #pragma unroll
-    for (int nt = 0; nt < 16; ++nt) o16[nt][0] = o16[nt][1] = 0u;
+    for (int nt = 0; nt < 16; ++nt) {
+      o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
+      o16[nt][0] = o16[nt][1] = 0u;
+    }
     int slot = 0, next = stages - 1;
     (void)slot;
     (void)next;
@@ -536,31 +539,26 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
       const bool active = __any_sync(0xffffffffu, ((live_q & 1u) && top[0] > m[0] + p.pv_tau) ||
                                                   ((live_q & 2u) && top[1] > m[1] + p.pv_tau));
       if (!active) continue;
-      const bool up0 = ((live_q & 1u) != 0u) && top[0] > m[0] + PvFp8::slack;
-      const bool up1 = ((live_q & 2u) != 0u) && top[1] > m[1] + PvFp8::slack;
-      ptx::rescale_o16(up0, up1, top[0], top[1], m, l, o16);
+      const bool up[2] = {((live_q & 1u) != 0u) && top[0] > m[0] + PvFp8::slack,
+                          ((live_q & 2u) != 0u) && top[1] > m[1] + PvFp8::slack};
+      if (__any_sync(0xffffffffu, up[0] || up[1])) {
+        if (acc_n > 0) {
+          flush_f16(o16, o);
+          acc_n = 0;
+        }
+        apply_max_rescale(top, up, m, l, o);
+      }
       PvFp8::softmax_pv(t, qs, m, kt + k_bytes, lane, l, o16);
-    }
-    cp_wait<0>();
-    h3::kernels::pdl_launch_dependents();
-#pragma unroll
-    for (int r = 0; r < 2; ++r) {
-      l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
-      l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2);
-    }
-#pragma unroll
-    for (int rr = 0; rr < 2; ++rr) {
-      const int r = row0 + gid + 8 * rr, e = r < p.rows ? p.order[std::size_t(h) * p.rows + r] : -1;
-      if (e < 0 || e >= p.src.queries) continue;
-      const float inv = 1.f / l[rr];
-      __nv_bfloat16* dst = p.out + std::size_t(e) * (p.out_heads * 128) + h * 128 + 2 * t4;
-#pragma unroll
-      for (int nt = 0; nt < 16; ++nt) {
-        const float2 vs = PvFp8::v_scale2(p.ops, h, nt * 8 + 2 * t4);
-        const float2 ov = __half22float2(*reinterpret_cast<const __half2*>(&o16[nt][rr]));
-        *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) = __floats2bfloat162_rn(ov.x * inv * vs.x, ov.y * inv * vs.y);
+      if (++acc_n == PvFp8::f16_flush_tiles) {
+        flush_f16(o16, o);
+        acc_n = 0;
       }
     }
+    cp_wait<0>();
+    if (acc_n > 0) flush_f16(o16, o);
+    h3::kernels::pdl_launch_dependents();
+    store_dense_output<false, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
+                                     [&](int d) { return PvFp8::v_scale2(p.ops, h, d); });
   } else {
     float o[16][4];
 #pragma unroll
@@ -655,7 +653,7 @@ Shape pick_shape(Path path, const Device& device) {
     case Path::mma_int8_f16:
       return device.smem_per_sm >= Smem<PvF16, 3>::bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
     case Path::mma_fp8:
-      return device.smem_per_sm >= 2 * (Smem<PvFp8, 2>::bytes + 1024) ? Shape{8, 2} : Shape{8, 3};
+      return device.smem_per_sm >= Smem<PvFp8, 3>::bytes + 1024 ? Shape{8, 3} : Shape{4, 3};
     case Path::mma_int8:
       return device.smem_per_sm >= Smem<PvInt8, 3>::bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
     case Path::mma_fp4:
@@ -673,8 +671,12 @@ void dispatch(const Params& p, Shape shape, cudaStream_t stream) {
     case 43: return launch<Pv, 4, 3>(p, stream);
     case 82: return launch<Pv, 8, 2>(p, stream);
     case 83: return launch<Pv, 8, 3>(p, stream);
-    case 122: return launch<Pv, 12, 2>(p, stream);
-    case 123: return launch<Pv, 12, 3>(p, stream);
+    case 122:
+      if constexpr (!Pv::has_f16_buf) return launch<Pv, 12, 2>(p, stream);
+      return launch<Pv, 8, 3>(p, stream);
+    case 123:
+      if constexpr (!Pv::has_f16_buf) return launch<Pv, 12, 3>(p, stream);
+      return launch<Pv, 8, 3>(p, stream);
   }
   throw std::runtime_error("dense attention: no kernel for " + std::to_string(shape.warps) + " warps x " +
                            std::to_string(shape.stages) + " stages");

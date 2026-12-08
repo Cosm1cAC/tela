@@ -18,6 +18,7 @@ constexpr int warps = tile / 16, threads = warps * 32;
 constexpr int out_tiles = head_dim / 8;
 constexpr int pv_chunks = tile / 32;
 constexpr int tile_bytes = tile * head_dim;
+constexpr int fp8_flush_tiles = 4;
 
 namespace ptx = h3::attn::ptx;
 using ptx::k_i2f_bias;
@@ -149,7 +150,8 @@ __device__ __forceinline__ void tile_qk_summary_scores(uint32_t sk_base, const u
 template <bool is_guarded, bool double_buf = true>
 __device__ __forceinline__ void tile_softmax_pv_fp8(const float (&p)[k_score_tiles][4], float (&bmax)[2],
                                                     bool (&has)[2], uint32_t sv_base, int lane, float pv_tau,
-                                                    float (&m_r)[2], float (&l_r)[2], uint32_t (&o16)[out_tiles][2]) {
+                                                    float (&m_r)[2], float (&l_r)[2], float (&o_acc)[out_tiles][4],
+                                                    uint32_t (&o16)[out_tiles][2], int& acc_n) {
 #pragma unroll
   for (int off = 1; off <= 2; off <<= 1) {
     bmax[0] = fmaxf(bmax[0], __shfl_xor_sync(0xffffffffu, bmax[0], off));
@@ -163,12 +165,28 @@ __device__ __forceinline__ void tile_softmax_pv_fp8(const float (&p)[k_score_til
   const bool need1 = (!is_guarded || has[1]) && (bmax[1] > m_r[1] + pv_tau);
   if (!__any_sync(0xffffffffu, need0 || need1)) return;
 
-  const bool up0 = (!is_guarded || has[0]) && (bmax[0] > m_r[0] + 0.75f);
-  const bool up1 = (!is_guarded || has[1]) && (bmax[1] > m_r[1] + 0.75f);
-  ptx::rescale_o16(up0, up1, bmax[0], bmax[1], m_r, l_r, o16);
+  const bool up0 = (!is_guarded || has[0]) && (bmax[0] > m_r[0]);
+  const bool up1 = (!is_guarded || has[1]) && (bmax[1] > m_r[1]);
+  if (__any_sync(0xffffffffu, up0 || up1)) {
+    if (acc_n > 0) {
+      ptx::flush_f16(o16, o_acc);
+      acc_n = 0;
+    }
+    const float a0 = up0 ? ptx::ex2(m_r[0] - bmax[0]) : 1.f;
+    const float a1 = up1 ? ptx::ex2(m_r[1] - bmax[1]) : 1.f;
+    m_r[0] = up0 ? bmax[0] : m_r[0];
+    m_r[1] = up1 ? bmax[1] : m_r[1];
+    l_r[0] *= a0;
+    l_r[1] *= a1;
+#pragma unroll
+    for (int nt = 0; nt < out_tiles; ++nt) {
+      o_acc[nt][0] *= a0, o_acc[nt][1] *= a0;
+      o_acc[nt][2] *= a1, o_acc[nt][3] *= a1;
+    }
+  }
 
-  const float ref0 = (is_guarded && !has[0]) ? -3.0e38f : (7.0f - m_r[0]);
-  const float ref1 = (is_guarded && !has[1]) ? -3.0e38f : (7.0f - m_r[1]);
+  const float ref0 = (is_guarded && !has[0]) ? -3.0e38f : (8.0f - m_r[0]);
+  const float ref1 = (is_guarded && !has[1]) ? -3.0e38f : (8.0f - m_r[1]);
   uint32_t pa0[4], pa1[4];
   {
     const float e00 = ptx::ex2(p[0][0] + ref0), e01 = ptx::ex2(p[0][1] + ref0);
@@ -251,6 +269,10 @@ __device__ __forceinline__ void tile_softmax_pv_fp8(const float (&p)[k_score_til
       ptx::ldsm2(b, v_hi + uint32_t(nt * 8 * tile));
       ptx::mma_e4m3_f16(o16[nt], pa1, b[0], b[1]);
     }
+  }
+  if (++acc_n == fp8_flush_tiles) {
+    ptx::flush_f16(o16, o_acc);
+    acc_n = 0;
   }
 }
 
@@ -375,72 +397,17 @@ __device__ __forceinline__ void store_epilogue(const ExactParams& pm, int h, int
   }
 }
 
-__device__ __forceinline__ void store_epilogue_o16(const ExactParams& pm, int h, int q_row0, int lane,
-                                                   float (&l_r)[2], const uint32_t (&o16)[out_tiles][2]) {
-#pragma unroll
-  for (int off = 1; off <= 2; off <<= 1) {
-    l_r[0] += __shfl_xor_sync(0xffffffffu, l_r[0], off);
-    l_r[1] += __shfl_xor_sync(0xffffffffu, l_r[1], off);
-  }
-  const int qd = lane & 3;
-  constexpr float v_rescale = 127.0f / k_fp8_v_max;
-  const float inv0 = v_rescale / fmaxf(l_r[0], 1e-30f), inv1 = v_rescale / fmaxf(l_r[1], 1e-30f);
-  const int r0_e = q_row0 < pm.rows ? map_row(q_row0, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
-  const int r1_e =
-      q_row0 + 8 < pm.rows ? map_row(q_row0 + 8, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
-  __nv_bfloat16* orow0 = r0_e < pm.queries ? pm.out + (std::size_t(r0_e) * pm.out_heads + h) * head_dim : nullptr;
-  __nv_bfloat16* orow1 = r1_e < pm.queries ? pm.out + (std::size_t(r1_e) * pm.out_heads + h) * head_dim : nullptr;
-  const float* vs_h = pm.v_scale + h * head_dim;
-#pragma unroll
-  for (int nt = 0; nt < out_tiles; ++nt) {
-    const int c = nt * 8 + qd * 2;
-    const float2 vs = *reinterpret_cast<const float2*>(vs_h + c);
-    if (orow0) {
-      const float2 ov = __half22float2(*reinterpret_cast<const __half2*>(&o16[nt][0]));
-      *reinterpret_cast<__nv_bfloat162*>(orow0 + c) = __floats2bfloat162_rn(ov.x * inv0 * vs.x, ov.y * inv0 * vs.y);
-    }
-    if (orow1) {
-      const float2 ov = __half22float2(*reinterpret_cast<const __half2*>(&o16[nt][1]));
-      *reinterpret_cast<__nv_bfloat162*>(orow1 + c) = __floats2bfloat162_rn(ov.x * inv1 * vs.x, ov.y * inv1 * vs.y);
-    }
-  }
-}
-
-__device__ __forceinline__ void store_split_part_o16(const ExactParams& pm, int sp, int h, int local_row0, int lane,
-                                                     const float (&m_r)[2], float (&l_r)[2],
-                                                     const uint32_t (&o16)[out_tiles][2]) {
-#pragma unroll
-  for (int off = 1; off <= 2; off <<= 1) {
-    l_r[0] += __shfl_xor_sync(0xffffffffu, l_r[0], off);
-    l_r[1] += __shfl_xor_sync(0xffffffffu, l_r[1], off);
-  }
-  const int qd = lane & 3;
-  const std::size_t sh_base = (std::size_t(sp) * pm.heads + h) * pm.dense_rows;
-  const float inv0 = l_r[0] > 0.f ? (1.f / l_r[0]) : 0.f;
-  const float inv1 = l_r[1] > 0.f ? (1.f / l_r[1]) : 0.f;
-  if (qd == 0) {
-    if (local_row0 < pm.dense_rows) pm.split_ml[sh_base + local_row0] = make_float2(m_r[0], l_r[0]);
-    if (local_row0 + 8 < pm.dense_rows) pm.split_ml[sh_base + local_row0 + 8] = make_float2(m_r[1], l_r[1]);
-  }
-  __half* dst0 = local_row0 < pm.dense_rows ? (pm.split_o + (sh_base + local_row0) * head_dim) : nullptr;
-  __half* dst1 = local_row0 + 8 < pm.dense_rows ? (pm.split_o + (sh_base + local_row0 + 8) * head_dim) : nullptr;
-#pragma unroll
-  for (int nt = 0; nt < out_tiles; ++nt) {
-    const int c = nt * 8 + qd * 2;
-    if (dst0) {
-      const float2 ov = __half22float2(*reinterpret_cast<const __half2*>(&o16[nt][0]));
-      *reinterpret_cast<__half2*>(dst0 + c) = __floats2half2_rn(ov.x * inv0, ov.y * inv0);
-    }
-    if (dst1) {
-      const float2 ov = __half22float2(*reinterpret_cast<const __half2*>(&o16[nt][1]));
-      *reinterpret_cast<__half2*>(dst1 + c) = __floats2half2_rn(ov.x * inv1, ov.y * inv1);
-    }
-  }
-}
-
+template <bool reduce_l = false>
 __device__ __forceinline__ void store_split_part_f32(const ExactParams& pm, int sp, int h, int local_row0, int lane,
-                                                     const float (&c_r)[2], const float (&l_r)[2],
+                                                     const float (&c_r)[2], float (&l_r)[2],
                                                      const float (&o_acc)[out_tiles][4]) {
+  if constexpr (reduce_l) {
+#pragma unroll
+    for (int off = 1; off <= 2; off <<= 1) {
+      l_r[0] += __shfl_xor_sync(0xffffffffu, l_r[0], off);
+      l_r[1] += __shfl_xor_sync(0xffffffffu, l_r[1], off);
+    }
+  }
   const int qd = lane & 3;
   const std::size_t sh_base = (std::size_t(sp) * pm.heads + h) * pm.dense_rows;
   const float inv0 = l_r[0] > 0.f ? (1.f / l_r[0]) : 0.f;
@@ -533,9 +500,14 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
   float qsc[2];
   load_q_frags(pm, h, block_row0 + (tid >> 5) * 16 + (lane >> 2), lane, qa, qsc);
 
+  float o_acc[out_tiles][4];
   uint32_t o16[out_tiles][2];
+  int acc_n = 0;
 #pragma unroll
-  for (int nt = 0; nt < out_tiles; ++nt) o16[nt][0] = o16[nt][1] = 0u;
+  for (int nt = 0; nt < out_tiles; ++nt) {
+    o_acc[nt][0] = o_acc[nt][1] = o_acc[nt][2] = o_acc[nt][3] = 0.f;
+    o16[nt][0] = o16[nt][1] = 0u;
+  }
   float m_r[2] = {k_neg, k_neg}, l_r[2] = {0.f, 0.f};
 
   if constexpr (k_half_ring) {
@@ -580,7 +552,7 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
       if (nxt_kb >= kb_begin) copy_v(nxt_kb, sk);
       commit_copies();
 
-      tile_softmax_pv_fp8<false>(p, bmax, has, base + sv * tile_bytes, lane, pm.pv_tau, m_r, l_r, o16);
+      tile_softmax_pv_fp8<false>(p, bmax, has, base + sv * tile_bytes, lane, pm.pv_tau, m_r, l_r, o_acc, o16, acc_n);
       const int old_sk = sk, old_sv = sv, old_sf = sf;
       sk = old_sf, sv = old_sk, sf = old_sv;
     }
@@ -618,21 +590,22 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
       float bmax[2] = {k_neg, k_neg};
       bool has[2] = {true, true};
       tile_qk_scores<false>(sbase, qa, ss, qsc, lane, p, bmax);
-      tile_softmax_pv_fp8<false>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r, l_r, o16);
+      tile_softmax_pv_fp8<false>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r, l_r, o_acc, o16, acc_n);
       cur ^= 1;
     }
     wait_copies<0>();
   }
 
+  if (acc_n > 0) ptx::flush_f16(o16, o_acc);
   h3::kernels::pdl_launch_dependents();
   // Fresh %ctaid.x/%tid.x reads prevent ptxas spilling prologue row0 across the KV loop on sm_120 (0 spills).
   int t_ep, bx_ep;
   asm volatile("mov.u32 %0, %%tid.x; mov.u32 %1, %%ctaid.x;" : "=r"(t_ep), "=r"(bx_ep));
   const int local_row0 = bx_ep * (d_warps * 16) + (t_ep >> 5) * 16 + ((t_ep & 31) >> 2);
   if constexpr (IsSplit)
-    store_split_part_o16(pm, int(blockIdx.z), h, local_row0, t_ep & 31, m_r, l_r, o16);
+    store_split_part_f32<true>(pm, int(blockIdx.z), h, local_row0, t_ep & 31, m_r, l_r, o_acc);
   else
-    store_epilogue_o16(pm, h, pm.sink_first * tile + local_row0, t_ep & 31, l_r, o16);
+    store_epilogue<true>(pm, h, pm.sink_first * tile + local_row0, t_ep & 31, l_r, o_acc);
 }
 
 template <int d_warps, bool IsSplit>
@@ -717,7 +690,7 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_int8_kernel(const
     store_epilogue<false>(pm, h, q_row0, lane, l_r, o_acc);
 }
 
-__global__ void __launch_bounds__(threads, 3) exact_sparse_fp8_kernel(const ExactParams pm) {
+__global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const ExactParams pm) {
   const int tid = int(threadIdx.x), lane = tid & 31;
   const int q_block = int(blockIdx.x), h = int(blockIdx.y);
   h3::kernels::pdl_wait();
@@ -739,9 +712,14 @@ __global__ void __launch_bounds__(threads, 3) exact_sparse_fp8_kernel(const Exac
   float qsc[2];
   load_q_frags(pm, h, q_block * tile + (tid >> 5) * 16 + (lane >> 2), lane, qa, qsc);
 
+  float o_acc[out_tiles][4];
   uint32_t o16[out_tiles][2];
+  int acc_n = 0;
 #pragma unroll
-  for (int nt = 0; nt < out_tiles; ++nt) o16[nt][0] = o16[nt][1] = 0u;
+  for (int nt = 0; nt < out_tiles; ++nt) {
+    o_acc[nt][0] = o_acc[nt][1] = o_acc[nt][2] = o_acc[nt][3] = 0.f;
+    o16[nt][0] = o16[nt][1] = 0u;
+  }
   float m_r[2] = {k_neg, k_neg}, l_r[2] = {0.f, 0.f};
 
   const uint32_t k_off = ptx::swizzle_xor8(tid >> 3, tid & 7, k_row);
@@ -786,7 +764,7 @@ __global__ void __launch_bounds__(threads, 3) exact_sparse_fp8_kernel(const Exac
       float bmax[2] = {k_neg, k_neg};
       bool has[2] = {true, true};
       tile_qk_scores<true>(sbase, qa, pm.k_scale + (std::size_t(h) * pm.tiles + cur_t) * tile, qsc, lane, p, bmax);
-      tile_softmax_pv_fp8<false>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r, l_r, o16);
+      tile_softmax_pv_fp8<false>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r, l_r, o_acc, o16, acc_n);
       cur_t = nxt_t;
     }
     wait_copies<0>();
@@ -824,19 +802,20 @@ __global__ void __launch_bounds__(threads, 3) exact_sparse_fp8_kernel(const Exac
       bool has[2] = {false, false};
       tile_qk_summary_scores<true>(sbase, qa, pm.summary_scale + std::size_t(hb) * pm.padded + sum_base, qsc, lane,
                                    sum_base, pm.tiles, bits0, bits1, p, bmax, has);
-      tile_softmax_pv_fp8<true, false>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r, l_r, o16);
+      tile_softmax_pv_fp8<true, false>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r, l_r, o_acc, o16, acc_n);
       group = n_group;
       cur ^= 1;
     }
     wait_copies<0>();
   }
+  if (acc_n > 0) ptx::flush_f16(o16, o_acc);
   h3::kernels::pdl_launch_dependents();
   {
     // Fresh %ctaid.x/%tid.x reads prevent ptxas spilling prologue q_block*tile across both loops on sm_120 (0 spills).
     int t_ep, qb_ep;
     asm volatile("mov.u32 %0, %%tid.x; mov.u32 %1, %%ctaid.x;" : "=r"(t_ep), "=r"(qb_ep));
-    store_epilogue_o16(pm, int(blockIdx.y), qb_ep * tile + (t_ep >> 5) * 16 + ((t_ep & 31) >> 2),
-                       t_ep & 31, l_r, o16);
+    store_epilogue<true>(pm, int(blockIdx.y), qb_ep * tile + (t_ep >> 5) * 16 + ((t_ep & 31) >> 2),
+                         t_ep & 31, l_r, o_acc);
   }
 }
 
@@ -998,25 +977,25 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
       constexpr int smem4 = 3 * tile_bytes;
       const int ctas8 = div_up(dense_rows, 128) * dims.heads;
       const int ctas4 = div_up(dense_rows, 64) * dims.heads;
-      const int sp8 = ptx::wave_split(ctas8, dims.tiles, sms, 2, max_splits, 64);
+      const int sp8 = ptx::wave_split(ctas8, dims.tiles, sms, 1, max_splits, 64);
       auto wave_eff = [&](int ctas, int mb) {
         const int cap = sms * mb;
         return float(ctas) / float(div_up(ctas, cap) * cap);
       };
-      if (sp8 > 1 && wave_eff(ctas8, 2) < 0.85f) {
+      if (sp8 > 1 && wave_eff(ctas8, 1) < 0.85f) {
         bind_split(sp8);
-        exact_dense_fp8_kernel<8, 2, true>
+        exact_dense_fp8_kernel<8, 1, true>
             <<<dim3(div_up(dense_rows, 128), dims.heads, sp8), 256, smem8, stream>>>(dpm);
         CUDA_CHECK(cudaGetLastError());
         split_kv_reduce_kernel<true><<<dim3(div_up(dense_rows, 4), dims.heads), 128, 0, stream>>>(dpm);
       } else {
-        const float eff8 = wave_eff(ctas8, 2);
-        const float eff4 = wave_eff(ctas4, 3);
+        const float eff8 = wave_eff(ctas8, 1);
+        const float eff4 = wave_eff(ctas4, 2);
         if (eff8 < 0.90f && eff4 > eff8 + 0.08f) {
-          ptx::configure_smem<exact_dense_fp8_kernel<4, 3, false>, true>(smem4);
-          exact_dense_fp8_kernel<4, 3, false><<<dim3(div_up(dense_rows, 64), dims.heads), 128, smem4, stream>>>(dpm);
+          ptx::configure_smem<exact_dense_fp8_kernel<4, 2, false>, true>(smem4);
+          exact_dense_fp8_kernel<4, 2, false><<<dim3(div_up(dense_rows, 64), dims.heads), 128, smem4, stream>>>(dpm);
         } else {
-          exact_dense_fp8_kernel<8, 2, false><<<dim3(div_up(dense_rows, 128), dims.heads), 256, smem8, stream>>>(dpm);
+          exact_dense_fp8_kernel<8, 1, false><<<dim3(div_up(dense_rows, 128), dims.heads), 256, smem8, stream>>>(dpm);
         }
       }
     } else {

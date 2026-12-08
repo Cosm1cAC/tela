@@ -79,6 +79,25 @@ Qkv make_long_seq_qkv(int heads, int rows) {
   return qkv;
 }
 
+Qkv make_coherent_v_qkv(int heads, int rows) {
+  Qkv qkv{std::vector<__nv_bfloat16>(std::size_t(heads) * rows * attn::head_dim),
+          std::vector<__nv_bfloat16>(std::size_t(heads) * rows * attn::head_dim),
+          std::vector<__nv_bfloat16>(std::size_t(heads) * rows * attn::head_dim)};
+  test_gpu::Rng rng{0x16500001ull};
+  for (int h = 0; h < heads; ++h) {
+    for (int r = 0; r < rows; ++r) {
+      const std::size_t base = (std::size_t(h) * rows + r) * attn::head_dim;
+      for (int d = 0; d < attn::head_dim; ++d) {
+        const float sign = (d & 1) ? -1.0f : 1.0f;
+        qkv.q[base + d] = __float2bfloat16(0.20f * float(rng.gaussian()));
+        qkv.k[base + d] = __float2bfloat16(0.20f * float(rng.gaussian()));
+        qkv.v[base + d] = __float2bfloat16(sign * 0.60f + 0.15f * float(rng.gaussian()));
+      }
+    }
+  }
+  return qkv;
+}
+
 std::vector<double> oracle_heads(int heads, int rows, const Qkv& qkv, std::span<const int> q_rows) {
   const double scale = 1.0 / std::sqrt(double(attn::head_dim));
   const std::size_t head_elems = std::size_t(rows) * attn::head_dim;
@@ -222,6 +241,24 @@ int main() {
       check_bar("dense_fp8_long_seq", rows,
                 compare_oracle(oracle, run_dense(attn::Path::mma_fp8, facts, heads, rows, qkv), heads, q_rows),
                 k_fp8_rel, k_fp8_max, failed);
+    }
+
+    {
+      constexpr int heads = 2, rows = 22400, video_tokens = 22144;
+      const Qkv qkv = make_coherent_v_qkv(heads, rows);
+      std::vector<int> q_rows(16);
+      for (int i = 0; i < 16; ++i) q_rows[i] = (i * rows) / 16;
+      const auto oracle = oracle_heads(heads, rows, qkv, q_rows);
+      check_bar("dense_fp8_coherent_v_22400", rows,
+                compare_oracle(oracle, run_dense(attn::Path::mma_fp8, facts, heads, rows, qkv), heads, q_rows),
+                5.0e-3, 1.5e-2, failed);
+      std::vector<int> suffix_rows(16);
+      for (int i = 0; i < 16; ++i) suffix_rows[i] = video_tokens + i * 16;
+      const auto suffix_oracle = oracle_heads(heads, rows, qkv, suffix_rows);
+      check_bar("spark_fp8_coherent_v_22400", rows,
+                compare_oracle(suffix_oracle, run_spark(attn::Path::mma_fp8, heads, rows, video_tokens, 0.9f, qkv),
+                               heads, suffix_rows),
+                5.0e-3, 1.5e-2, failed);
     }
 
     require(failed == 0, std::to_string(failed) + " failing quad-overflow attention case(s)");
