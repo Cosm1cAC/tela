@@ -1,14 +1,14 @@
 ---
 name: tela
-version: 0.5.7
-description: Run bare-metal MiniMax-H3 and Viggle Remake video, audio, and 16.82 MP image generation with sfumato-ai/tela (Ref2VA, Multi-Ref, Multi-Speaker <Audio 1..N>, RefMod, --shots storyboards, localized inpainting/--facefix, FL2VA T2V+Speech, MiniMax-H3-Image, FastH3 Omni 32-bin PDD, pi-H3 DWD, 9 flow-matching samplers, long-video context windows + :w<spec> scoping, partial --pins, 6-24 GB VRAM streaming, LoRAs, tela quantize for INT4/W4A8 and Blackwell NVFP4, and OpenAI-compatible tela serve + ComfyUI nodes). Use when checking tela readiness, fetching weights, picking precision, composing CLI renders, building RefMods, or driving tela serve over HTTP.
+version: 0.5.8
+description: Run bare-metal MiniMax-H3 and Viggle Remake video, audio, and 16.82 MP image generation with sfumato-ai/tela (Ref2VA, Multi-Ref, Multi-Speaker <Audio 1..N>, RefMod, --shots storyboards, localized inpainting/--facefix, FL2VA T2V+Speech, MiniMax-H3-Image, FastH3 Omni 32-bin PDD, pi-H3 DWD, 9 flow-matching samplers, long-video context windows + :w<spec> scoping, partial --pins, 3-24 GB VRAM streaming, LoRAs, tela quantize for INT4/W4A8 and Blackwell NVFP4, and OpenAI-compatible tela serve + ComfyUI nodes). Use when checking tela readiness, fetching weights, picking precision, composing CLI renders, building RefMods, or driving tela serve over HTTP.
 ---
 
 # `tela` — Bare-Metal MiniMax-H3 Inference Skill
 
 Zero-Python C++20/CUDA engine ([`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)) for **MiniMax-H3** (`Ref2VA`, `FL2VA`, `MiniMax-H3-Image`, `FastH3 Omni`, `pi-H3`) and **Viggle Remake**.
 
-- **Supported GPUs (ONLY):** NVIDIA RTX 30 / 40 / 50 series — Ampere (`sm_86`), Ada (`sm_89`), and Blackwell (`sm_120` RTX 5090 / RTX PRO 6000, `sm_121` DGX Spark). Linux & Windows, `6–96 GB` VRAM, CUDA 12.8+ driver, `ffmpeg`, `ffprobe`.
+- **Supported GPUs (ONLY):** NVIDIA RTX 30 / 40 / 50 series — Ampere (`sm_86`), Ada (`sm_89`), and Blackwell (`sm_120` RTX 5090 / RTX PRO 6000, `sm_121` DGX Spark). Linux & Windows, `3–96 GB` VRAM, CUDA 12.8+ driver, `ffmpeg`, `ffprobe`.
 
 ## 1. Setup, Multi-Root Models & Auto-Selection
 
