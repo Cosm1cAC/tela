@@ -194,6 +194,33 @@ void copy_nt_sse2(std::byte* d, const std::byte* s, std::size_t n) noexcept {
 }
 #endif
 
+std::optional<std::size_t> read_cgroup_u64(const fs::path& path) noexcept {
+  try {
+    std::ifstream in(path);
+    std::string tok;
+    if (!(in >> tok) || tok == "max") return std::nullopt;
+    char* end = nullptr;
+    const unsigned long long val = std::strtoull(tok.c_str(), &end, 10);
+    if (end == tok.c_str() || *end != 0) return std::nullopt;
+    return static_cast<std::size_t>(val);
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+std::size_t read_cgroup_stat_field(const fs::path& path, const char* field) noexcept {
+  try {
+    std::ifstream in(path);
+    std::string key;
+    unsigned long long val = 0;
+    while (in >> key >> val) {
+      if (key == field) return static_cast<std::size_t>(val);
+    }
+  } catch (...) {
+  }
+  return 0;
+}
+
 #ifndef _WIN32
 std::size_t round_up_page(std::size_t bytes) noexcept {
   const std::size_t pg = page_size_bytes();
@@ -223,33 +250,6 @@ LinuxMemInfo read_proc_meminfo() noexcept {
   } catch (...) {
   }
   return info;
-}
-
-std::optional<std::size_t> read_cgroup_u64(const fs::path& path) noexcept {
-  try {
-    std::ifstream in(path);
-    std::string tok;
-    if (!(in >> tok) || tok == "max") return std::nullopt;
-    char* end = nullptr;
-    const unsigned long long val = std::strtoull(tok.c_str(), &end, 10);
-    if (end == tok.c_str() || *end != 0) return std::nullopt;
-    return static_cast<std::size_t>(val);
-  } catch (...) {
-    return std::nullopt;
-  }
-}
-
-std::size_t read_cgroup_stat_field(const fs::path& path, const char* field) noexcept {
-  try {
-    std::ifstream in(path);
-    std::string key;
-    unsigned long long val = 0;
-    while (in >> key >> val) {
-      if (key == field) return static_cast<std::size_t>(val);
-    }
-  } catch (...) {
-  }
-  return 0;
 }
 
 #if defined(__linux__) && defined(MADV_HUGEPAGE)

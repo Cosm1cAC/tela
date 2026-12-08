@@ -1,6 +1,6 @@
 ---
 name: tela
-version: 0.5.9
+version: 0.5.10
 description: Run bare-metal MiniMax-H3 and Viggle Remake video, audio, and 16.82 MP image generation with sfumato-ai/tela (Ref2VA, Multi-Ref, Multi-Speaker <Audio 1..N>, RefMod, --shots storyboards, localized inpainting/--facefix, FL2VA T2V+Speech, MiniMax-H3-Image, FastH3 Omni 32-bin PDD, pi-H3 DWD, 9 flow-matching samplers, long-video context windows + :w<spec> scoping, partial --pins, 3-24 GB VRAM streaming, LoRAs, tela quantize for INT4/W4A8 and Blackwell NVFP4, and OpenAI-compatible tela serve + ComfyUI nodes). Use when checking tela readiness, fetching weights, picking precision, composing CLI renders, building RefMods, or driving tela serve over HTTP.
 ---
 
