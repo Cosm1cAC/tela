@@ -1,6 +1,6 @@
 ---
 name: tela
-version: 0.5.17
+version: 0.5.18
 description: Run bare-metal multi-model video, audio, and high-resolution image generation with sfumato-ai/tela. Pick a model under models/ and tasks/<model>/, or an engine-wide playbook in tasks/ (low-vram-ram, serve, quantize).
 ---
 
