@@ -142,6 +142,39 @@ std::optional<engine::ProbedModel> probe_in_roots(std::string_view model, std::s
   return std::nullopt;
 }
 
+bool is_valid_utf8(std::string_view s) noexcept {
+  const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
+  for (std::size_t i = 0, n = s.size(); i < n;) {
+    const std::uint8_t b0 = p[i];
+    if (b0 < 0x80u) { ++i; continue; }
+    const std::size_t len = (b0 >= 0xC2u && b0 <= 0xDFu) ? 2 : (b0 >= 0xE0u && b0 <= 0xEFu) ? 3
+                                                             : (b0 >= 0xF0u && b0 <= 0xF4u) ? 4 : 0;
+    if (len == 0 || i + len > n) return false;
+    for (std::size_t k = 1; k < len; ++k) if ((p[i + k] & 0xC0u) != 0x80u) return false;
+    if ((b0 == 0xE0u && p[i + 1] < 0xA0u) || (b0 == 0xEDu && p[i + 1] >= 0xA0u) ||
+        (b0 == 0xF0u && p[i + 1] < 0x90u) || (b0 == 0xF4u && p[i + 1] >= 0x90u))
+      return false;
+    i += len;
+  }
+  return true;
+}
+
+void normalize_prompt_file_bytes(std::string& text, const fs::path& file) {
+  if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);
+  else if (text.starts_with("\xFF\xFE") || text.starts_with("\xFE\xFF"))
+    throw std::runtime_error("prompt file is UTF-16; save as UTF-8: " + file.string());
+  if (!is_valid_utf8(text) || text.find('\0') != std::string::npos)
+    throw std::runtime_error("prompt file is not valid UTF-8; save as UTF-8: " + file.string());
+  for (std::size_t r = 0, w = 0;;) {
+    if (r == text.size()) { text.resize(w); break; }
+    if (text[r] == '\r') { if (r + 1 < text.size() && text[r + 1] == '\n') ++r; text[w++] = '\n'; }
+    else text[w++] = text[r];
+    ++r;
+  }
+  const auto end = text.find_last_not_of(" \t\r\n");
+  text.resize(end == std::string::npos ? 0 : end + 1);
+}
+
 }
 
 namespace base64 {
@@ -363,15 +396,14 @@ std::string resolve_prompt_text(const std::string& value) {
     const auto got = static_cast<std::size_t>(in.gcount());
     if (got > k_max_prompt_bytes) throw std::runtime_error("prompt file exceeds 1 MiB limit: " + file.string());
     text.resize(got);
-    const auto end = text.find_last_not_of(" \t\r\n");
-    if (end == std::string::npos) text.clear();
-    else text.erase(end + 1);
+    normalize_prompt_file_bytes(text, file);
     return text;
   };
   if (!value.empty() && value.front() == '@') {
     if (value.size() == 1) throw std::runtime_error("--prompt '@' is missing a file path");
     return read_file(fs::path(value.substr(1)));
   }
+  if (value.find('\n') != std::string::npos || value.find('\r') != std::string::npos) return value;
   std::error_code ec;
   return fs::is_regular_file(fs::path(value), ec) ? read_file(fs::path(value)) : value;
 }
