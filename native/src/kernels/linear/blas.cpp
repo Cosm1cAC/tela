@@ -321,7 +321,13 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
 void dense_gemm(const DenseGemm& g, cudaStream_t stream) {
   if (!try_dense_gemm(g, stream))
     throw std::runtime_error("dense_gemm: cuBLASLt has no algorithm for " + std::to_string(g.m) + " x " +
-                             std::to_string(g.n) + " x " + std::to_string(g.k));
+                             std::to_string(g.n) + " x " + std::to_string(g.k) + " (ab " +
+                             std::to_string(int(g.ab_type)) + ", cd " + std::to_string(int(g.cd_type)) +
+                             ", compute " + std::to_string(int(g.compute)) + ", ld " + std::to_string(g.ldw) +
+                             "/" + std::to_string(g.ldx) + "/" + std::to_string(g.ldy) + ", trans " +
+                             std::to_string(int(g.trans_w)) + std::to_string(int(g.trans_x)) + ", batches " +
+                             std::to_string(g.batches) + ", align " + std::to_string(g.min_align) + ", bias " +
+                             std::to_string(g.bias != nullptr) + ", beta " + std::to_string(g.beta) + ")");
 }
 
 void sgemm_rm(bool trans_a, bool trans_b, int m, int n, int k, float alpha, const float* a, int lda, const float* b,
