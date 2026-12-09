@@ -147,12 +147,13 @@ nn::Linear make_linear(const linear::Weight& w, linear::Format format, linear::P
 
 nn::Mlp make_mlp(const linear::Weight& fc1, const linear::Weight& fc2, linear::Format format, linear::Path path,
                  std::span<const lora::Factors> fc1_branch, std::span<const lora::Factors> fc2_branch,
-                 int fused_chunk_rows) noexcept {
+                 int fused_chunk_rows, bool swiglu_quant) noexcept {
   return {.fc1 = make_linear(fc1, format, path, fc1_branch),
           .fc2 = make_linear(fc2, format, path, fc2_branch),
           .act = nn::Activation::swiglu,
           .chunk_rows = mlp_rows,
-          .fused_chunk_rows = fused_chunk_rows};
+          .fused_chunk_rows = fused_chunk_rows,
+          .swiglu_quant = swiglu_quant};
 }
 
 linear::Weight sized_weight(const linear::Weight& w, int rows, int cols) noexcept {
@@ -588,6 +589,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
   out.swiglu_chunk = fused_quant ? std::min(rows, model.profile.facts.l2 >= (32ull << 20) ? 6144 : 8192)
                                  : std::min(mlp_rows, rows);
   if (out.qkv_chunk > 0) out.swiglu_chunk = std::min(out.swiglu_chunk, out.qkv_chunk);
+  out.swiglu_quant = attention.swiglu_quant;
 
   const int g_heads = heads / out.head_groups;
   const bool unaliased = out.head_groups > 1;
@@ -638,7 +640,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
         make_linear(sized_weight(rb.out, hidden, k_inner), linear::Format::bf16, lin_path, rb.branch[1])
             .forward(ref_oc, attn_text, h_text);
       });
-      scoped(ref_mc, [&] { make_mlp(fc1, fc2, linear::Format::bf16, lin_path, rb.branch[2], rb.branch[3], 0).forward(ref_mc, ada, h_text, h_text); });
+      scoped(ref_mc, [&] { make_mlp(fc1, fc2, linear::Format::bf16, lin_path, rb.branch[2], rb.branch[3], 0, out.swiglu_quant).forward(ref_mc, ada, h_text, h_text); });
       if (model.refiner_pinned != nullptr) {
         scoped(ref_mc, [&] {
           const int n = std::min(mlp_rows, text);
@@ -688,7 +690,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
       else out_lin.forward(oc, attn_full, h_full);
     });
     const nn::Mlp mlp = make_mlp(sized_weight(blk.fc1, 2 * ffn, hidden), sized_weight(blk.fc2, hidden, ffn), format,
-                                 lin_path, blk.branch[2], blk.branch[3], out.swiglu_chunk);
+                                 lin_path, blk.branch[2], blk.branch[3], out.swiglu_chunk, out.swiglu_quant);
     auto measure_mlp = [&](const nn::MlpHooks& hooks) {
       scoped(mc, [&] {
         if (fuse_gate) mlp.add_to(mc, ada, gate, hooks);
@@ -1056,7 +1058,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       bind_slot(3, block.fc2, block_in.fc2, g23.second, 0);
     }
     const nn::Mlp mlp = make_mlp(block.fc1, block.fc2, precision.weights, precision.linear, block.branch[2],
-                                 block.branch[3], b.swiglu_chunk);
+                                 block.branch[3], b.swiglu_chunk, b.swiglu_quant);
     const nn::MlpHooks mlp_hooks{.tap_fc1_slot = 2,
                                  .post_fc1_pre_act = (ref_active && ref_blk.fc1.out_rows > 0) ? &post_ref_fc1 : nullptr,
                                  .post_fc2 = (ref_active && ref_blk.fc2.out_rows > 0) ? &post_ref_fc2 : nullptr,
@@ -1178,7 +1180,7 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
     if (!offloaded || avail_lin >= fc1_b + fc2_b) {
       auto s = mc.scope();
       make_mlp(stage_w(block.fc1, d_lin), stage_w(block.fc2, d_lin + fc1_b), format, path, block.branch[2],
-               block.branch[3], 0)
+               block.branch[3], 0, b.swiglu_quant)
           .forward(mc, n2, x, y_t);
     } else {
       for (int begin = 0; begin < rows; begin += mlp_rows) {

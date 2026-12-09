@@ -650,6 +650,11 @@ int main() {
                 parse({"qkv-chunk=4096"}).attention.qkv_chunk == 4096,
             "qkv-chunk parses through engine options");
     expect_rejected("qkv-chunk=100", "qkv-chunk");
+    require(base.attention.swiglu_quant && !parse({"swiglu-quant=off"}).attention.swiglu_quant &&
+                !parse({"swiglu_quant=off"}).attention.swiglu_quant &&
+                parse({"swiglu-quant=off", "swiglu-quant=on"}).attention.swiglu_quant,
+            "swiglu-quant parses through engine options and defaults to on");
+    expect_rejected("swiglu-quant=auto", "swiglu-quant");
     expect_rejected("step-cache=on", "step-cache");
     {
       using engine::WindowBlend;

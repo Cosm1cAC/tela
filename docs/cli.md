@@ -752,6 +752,7 @@ curl -s -X POST http://127.0.0.1:8765/free
 | `--step-cache <mode>` | `off` | Opt-in step caching: `off`, `reuse`, `tea`, or `taylor`; use `--step-cache-thresh 0.30` for 25-step Euler |
 | `--vram-budget <tier>` | `auto` | Hard VRAM cap: `auto`, or `<amount>mb`/`<amount>mib` (MiB) or `<amount>gb`/`<amount>gib` (GiB) such as `6gb`, `8gb`, `12gb`, `16gb`, `7230mb`, up to `1024 GiB` |
 | `--gpu-limit <10..100[%]\|off\|auto>` | `100` (or `$TELA_GPU_LIMIT`) | Closed-loop GPU duty-cycle pacing for quieter or thermally constrained workstations |
+| `--swiglu-quant <on\|off>` | `on` | Fused SwiGLU + activation-quantize kernel in the quantized DiT MLP. `off` writes the SwiGLU activation in BF16 and quantizes it in a separate pass, for fine skin and grain texture; `[tela:perf]` reports `swiglu_quant=OFF(user)`. This changes INT8 numerics; without LoRA branches the INT4/W4A8 fused kernels are already bit-exact with the split path, so `off` there can only cost speed. |
 | `--qkv-chunk <mode>` | `auto` | Chunked QKV single-pass producer: `auto` uses `4096` above `32,768` tokens and `off` on short clips, or pass `off` or an explicit multiple of 64 |
 | `--window-frames <N>` | `0` | Temporal context window length such as `141`; `0` runs single-pass whenever VRAM allows |
 | `--window-overlap <N>` | `0` | Context window overlap frames such as `39` |

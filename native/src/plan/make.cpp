@@ -480,6 +480,8 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
       if (n < 64 || (n % 64) != 0) fail(key, value, "must be auto, off, or a positive multiple of 64");
       settings.qkv_chunk = n;
     }
+  } else if (k == "swiglu-quant") {
+    settings.swiglu_quant = parse_on_off(key, value);
   } else if (k == "reuse-schedule") {
     if (value != "adaptive" && value != "flat") fail(key, value, "adaptive or flat");
     const bool adaptive = (value == "adaptive");

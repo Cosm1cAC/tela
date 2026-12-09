@@ -50,6 +50,7 @@ struct Settings {
   float tea_threshold = 0.22f;
   float taylor_alpha = -0.15f;
   int qkv_chunk = -1;
+  bool swiglu_quant = true;
   CudaGraph cuda_graph = CudaGraph::off;
   RefCache ref_cache = RefCache::off;
   std::uint64_t ref_cache_mask = 0;

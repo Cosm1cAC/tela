@@ -49,6 +49,7 @@ struct DitScratchBytes {
   std::size_t attn_ws = 0;
   std::size_t refiner_work = 0;
   int swiglu_chunk = mlp_rows;
+  bool swiglu_quant = true;
   int qkv_chunk = 0;
   int head_groups = 1;
   bool needs_full_y = false;

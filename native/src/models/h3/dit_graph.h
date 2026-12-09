@@ -17,6 +17,7 @@ struct WarmShapeKey {
   int qkv_chunk = 0;
   int head_groups = 1;
   int swiglu_chunk = 0;
+  bool swiglu_quant = true;
   linear::Format weights = linear::Format::int8;
   linear::Path linear = linear::Path::base;
   attn::Path dense = attn::Path::mma_int8;
@@ -30,6 +31,7 @@ struct GraphKey {
   int qkv_chunk = 0;
   int head_groups = 1;
   int swiglu_chunk = 0;
+  bool swiglu_quant = true;
   int timesteps = 0;
   int range_count = 0;
   int cfg_branch = 0;

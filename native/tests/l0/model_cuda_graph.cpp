@@ -501,6 +501,51 @@ void verify_precision_parity(const gpu::Facts& facts, const char* label, linear:
               ref_cfg2_sha.substr(0, 12).c_str());
 }
 
+void verify_swiglu_quant_toggle(const gpu::Facts& facts, cudaStream_t stream) {
+  SyntheticDit dit;
+  dit.build(facts, linear::Format::int8, linear::Path::base, stream);
+  const std::vector<float> sigmas = {1.0f, 0.75f, 0.50f, 0.25f, 0.0f};
+  const Request req = make_request(16, 1, 8, 8, 8, sigmas);
+
+  plan::Settings on_eager, off_eager;
+  on_eager.cuda_graph = off_eager.cuda_graph = plan::CudaGraph::off;
+  plan::set(off_eager, "swiglu-quant", "off", block_count);
+  plan::Settings on_graph = on_eager, off_graph = off_eager;
+  on_graph.cuda_graph = off_graph.cuda_graph = plan::CudaGraph::on;
+
+  perf::state().reset();
+  prepare(dit.model, req, on_eager, 0, stream);
+  const Result on_ref = render(dit.model, req, on_eager, stream);
+  check::require(perf::state().swiglu_quant.seen && !perf::state().swiglu_quant.off,
+                 "swiglu-quant=on must run the fused SwiGLU-quant kernel on INT8");
+  perf::state().reset();
+  prepare(dit.model, req, off_eager, 0, stream);
+  const Result off_ref = render(dit.model, req, off_eager, stream);
+  const perf::Fusion& sq = perf::state().swiglu_quant;
+  const char* sq_reason = sq.reason.load();
+  check::require(sq.off && !sq.warn_off && sq_reason != nullptr && std::string(sq_reason) == "user",
+                 "swiglu-quant=off must report swiglu_quant=OFF(user) without a fallback warning");
+  check::require(result_sha256(on_ref) != result_sha256(off_ref),
+                 "swiglu-quant=off must change INT8 numerics, otherwise the graph-key check below proves nothing");
+
+  perf::state().reset();
+  prepare(dit.model, req, on_graph, 0, stream);
+  const Result on_got = render(dit.model, req, on_graph, stream);
+  check::require(result_sha256(on_got) == result_sha256(on_ref), "swiglu-quant=on graph diverged from eager");
+  for (int pass = 0; pass < 2; ++pass) {
+    perf::state().reset();
+    prepare(dit.model, req, off_graph, 0, stream);
+    const Result off_got = render(dit.model, req, off_graph, stream);
+    check::require(max_abs_diff(off_got.video, off_ref.video) == 0.0 && max_abs_diff(off_got.audio, off_ref.audio) == 0.0 &&
+                       result_sha256(off_got) == result_sha256(off_ref),
+                   "swiglu-quant=off graph pass " + std::to_string(pass) + " replayed a swiglu-quant=on graph");
+    check::require(pass == 1 || perf::state().cuda_graph.captures >= 1,
+                   "swiglu-quant=off must capture its own graph, got " + perf::state().cuda_graph_summary());
+  }
+  std::printf("swiglu-quant toggle  on_sha=%s  off_sha=%s  graph==eager  ok\n",
+              result_sha256(on_ref).substr(0, 12).c_str(), result_sha256(off_ref).substr(0, 12).c_str());
+}
+
 void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
   SyntheticDit dit;
   dit.build(facts, linear::Format::int8, linear::Path::base, stream);
@@ -730,6 +775,7 @@ int main() {
     verify_precision_parity(facts, "int8", linear::Format::int8, linear::Path::base, stream.handle);
     verify_precision_parity(facts, "bf16", linear::Format::bf16, linear::Path::base, stream.handle);
     verify_qkv_chunk_and_gates(facts, stream.handle);
+    verify_swiglu_quant_toggle(facts, stream.handle);
     verify_horizon_basis_graph_and_hotswap(facts, stream.handle);
     if (gpu::supported(linear::Format::int4, linear::Path::w4a8, facts))
       verify_precision_parity(facts, "w4a8", linear::Format::int4, linear::Path::w4a8, stream.handle);

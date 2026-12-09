@@ -185,6 +185,7 @@ struct Buffers {
   std::size_t mlp_scratch_bytes = 0;
   std::size_t attn_ws_bytes = 0;
   int swiglu_chunk = mlp_rows;
+  bool swiglu_quant = true;
   int qkv_chunk = 0;
   int head_groups = 1;
   RingMode ring_mode = RingMode::none;

@@ -28,6 +28,7 @@ struct Mlp {
   Activation act = Activation::swiglu;
   int chunk_rows = 4096;
   int fused_chunk_rows = 0;
+  bool swiglu_quant = true;
 
   Tensor<__nv_bfloat16> operator()(Ctx& c, Tensor<const __nv_bfloat16> x,
                                    const MlpHooks& hooks = {}) const {

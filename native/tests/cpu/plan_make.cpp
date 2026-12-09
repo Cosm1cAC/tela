@@ -511,6 +511,15 @@ int main() {
       expect_rejected("qkv-chunk", "32");
       expect_rejected("qkv-chunk", "100");
       expect_rejected("qkv-chunk", "bogus");
+      plan::Settings sq;
+      check::require(sq.swiglu_quant, "swiglu-quant defaults to on");
+      check::require(plan::set(sq, "swiglu-quant", "off", k_blocks) && !sq.swiglu_quant && !(sq == plan::Settings{}) &&
+                         plan::set(sq, "swiglu-quant", "on", k_blocks) && sq.swiglu_quant &&
+                         plan::set(sq, "swiglu-quant", "0", k_blocks) && !sq.swiglu_quant &&
+                         plan::set(sq, "swiglu-quant", "", k_blocks) && sq.swiglu_quant,
+                     "swiglu-quant parses on/off/0/bare and participates in Settings equality");
+      expect_rejected("swiglu-quant", "auto");
+      expect_rejected("swiglu-quant", "bogus");
       expect_rejected("reuse-schedule", "random");
 
       plan::Settings cg;

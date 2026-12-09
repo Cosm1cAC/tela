@@ -444,6 +444,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"step-cache-thresh", K::number, H::allow},
       {"step-cache-alpha", K::number, H::allow},
       {"qkv-chunk", K::text, H::deny},
+      {"swiglu-quant", K::flag, H::allow},
       {"reuse-schedule", K::text, H::allow},
       {"reuse", K::flag, H::allow},
       {"reuse-blocks", K::integer, H::allow},

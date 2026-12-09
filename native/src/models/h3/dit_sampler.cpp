@@ -704,6 +704,7 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   b.range_count = s.range_count;
   b.step_ranges_cap = s.step_ranges_cap;
   b.swiglu_chunk = sc.swiglu_chunk;
+  b.swiglu_quant = sc.swiglu_quant;
   b.qkv_chunk = sc.qkv_chunk;
   b.head_groups = sc.head_groups;
   b.ring_mode = mode.ring_mode;

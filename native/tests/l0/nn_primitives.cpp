@@ -2,6 +2,7 @@
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/perf.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "kernels/linear/linear.h"
@@ -357,12 +358,13 @@ void test_linear_mlp_hooks_and_formats(Rng& rng, cudaStream_t stream) {
 
   auto check_format = [&](linear::Format fmt, linear::Path path, const linear::Weight& w_lin,
                           const linear::Weight& w_fc1, const linear::Weight& w_fc2, int fused_chunk,
-                          const std::vector<double>& ref_w1, const std::vector<double>& ref_fc1,
-                          const std::vector<double>& ref_fc2, double rel_bar, const char* label) {
+                          bool swiglu_quant, const std::vector<double>& ref_w1, const std::vector<double>& ref_fc1,
+                          const std::vector<double>& ref_fc2, double rel_bar, const std::string& label) {
     nn::Linear lin{.w = w_lin, .format = fmt, .path = path, .chunk_rows = 24};
     nn::Mlp mlp{.fc1 = {.w = w_fc1, .format = fmt, .path = path, .chunk_rows = 24},
                 .fc2 = {.w = w_fc2, .format = fmt, .path = path, .chunk_rows = 24},
-                .act = nn::Activation::swiglu, .chunk_rows = 24, .fused_chunk_rows = fused_chunk};
+                .act = nn::Activation::swiglu, .chunk_rows = 24, .fused_chunk_rows = fused_chunk,
+                .swiglu_quant = swiglu_quant};
 
     auto run_block = [&](nn::Ctx& ctx, __nv_bfloat16* h_ptr) {
       auto s = ctx.scope();
@@ -376,20 +378,41 @@ void test_linear_mlp_hooks_and_formats(Rng& rng, cudaStream_t stream) {
     nn::Ctx mc = nn::Ctx::measure();
     run_block(mc, nullptr);
     const std::size_t ws_bytes = mc.total_bytes();
-    require(ws_bytes > 0, std::string(label) + ": measure bytes must be positive");
+    require(ws_bytes > 0, label + ": measure bytes must be positive");
 
     Arena arena;
     arena.resize(ws_bytes);
     DeviceBuf<__nv_bfloat16> d_h(h_host);
+    perf::state().reset();
     nn::Ctx c = nn::Ctx::over(arena.at(0), ws_bytes, stream, {}, true);
     run_block(c, d_h.ptr);
     const auto out_h = d_h.download(stream);
-    require(c.total_bytes() == ws_bytes, std::string(label) + ": Ctx::over peak != Ctx::measure peak");
+    require(c.total_bytes() == ws_bytes, label + ": Ctx::over peak != Ctx::measure peak");
+    const perf::Fusion& sq = perf::state().swiglu_quant;
+    const char* sq_reason = sq.reason.load();
+    const bool sq_user_off = sq.off.load() && sq_reason != nullptr && std::string(sq_reason) == "user";
+    if (linear::is_quantized(fmt))
+      require(sq.seen.load() && (swiglu_quant ? !sq.off.load() : sq_user_off && !sq.warn_off.load()),
+              label + ": swiglu_quant perf must report " + (swiglu_quant ? "ON" : "OFF(user) without a warning"));
     const auto ref = block_ref_f64(h_host, R, H, F, wn_host, eps, tbl_host, ranges_host, ref_w1, ref_fc1, ref_fc2);
     const auto p = compare_parity(out_h.data(), ref.data(), ref.size(), true);
     require(p.rel_l2 <= rel_bar && p.rms_ratio >= 0.95 && p.rms_ratio <= 1.05,
-            std::string(label) + ": FP64 oracle mismatch rel_l2=" + std::to_string(p.rel_l2) +
+            label + ": FP64 oracle mismatch rel_l2=" + std::to_string(p.rel_l2) +
                 " rms_ratio=" + std::to_string(p.rms_ratio));
+    return out_h;
+  };
+  auto check_swiglu_quant_toggle = [&](linear::Format fmt, linear::Path path, const linear::Weight& w_lin,
+                                       const linear::Weight& w_fc1, const linear::Weight& w_fc2,
+                                       const std::vector<double>& ref_w1, const std::vector<double>& ref_fc1,
+                                       const std::vector<double>& ref_fc2, double rel_bar, bool fused_bit_exact,
+                                       const std::string& label) {
+    const auto fused = check_format(fmt, path, w_lin, w_fc1, w_fc2, 32, true, ref_w1, ref_fc1, ref_fc2, rel_bar, label);
+    const auto split = check_format(fmt, path, w_lin, w_fc1, w_fc2, 32, false, ref_w1, ref_fc1, ref_fc2, rel_bar,
+                                    label + " swiglu-quant=off");
+    const bool same = std::memcmp(fused.data(), split.data(), fused.size() * sizeof(__nv_bfloat16)) == 0;
+    require(same == fused_bit_exact, label + (fused_bit_exact
+                                                  ? ": fused SwiGLU-quant must stay bit-exact with the split BF16 path"
+                                                  : ": swiglu-quant=off must leave the fused FP32 quantize path"));
   };
 
   {
@@ -403,7 +426,7 @@ void test_linear_mlp_hooks_and_formats(Rng& rng, cudaStream_t stream) {
     const auto w1_64 = test_gpu::to_f64(h_b1.data(), h_b1.size());
     const auto wf1_64 = test_gpu::to_f64(h_bfc1.data(), h_bfc1.size());
     const auto wf2_64 = test_gpu::to_f64(h_bfc2.data(), h_bfc2.size());
-    check_format(linear::Format::bf16, linear::Path::base, w1, wf1, wf2, 0, w1_64, wf1_64, wf2_64, 1.5e-2, "BF16");
+    check_format(linear::Format::bf16, linear::Path::base, w1, wf1, wf2, 0, true, w1_64, wf1_64, wf2_64, 1.5e-2, "BF16");
 
     Arena a;
     a.resize(2 << 20);
@@ -448,8 +471,8 @@ void test_linear_mlp_hooks_and_formats(Rng& rng, cudaStream_t stream) {
     const Int8DeviceWeight wf2(f_wf2, H, F);
     const std::vector<double> w1_64(f_w1.begin(), f_w1.end()), wf1_64(f_wf1.begin(), f_wf1.end()),
         wf2_64(f_wf2.begin(), f_wf2.end());
-    check_format(linear::Format::int8, linear::Path::base, w1.view, wf1.view, wf2.view, 32, w1_64, wf1_64, wf2_64,
-                 3.5e-2, "INT8");
+    check_swiglu_quant_toggle(linear::Format::int8, linear::Path::base, w1.view, wf1.view, wf2.view, w1_64, wf1_64,
+                              wf2_64, 3.5e-2, false, "INT8");
 
     Arena a;
     a.resize(4 << 20);
@@ -516,15 +539,15 @@ void test_linear_mlp_hooks_and_formats(Rng& rng, cudaStream_t stream) {
     const auto r_w1 = int4_effective_weight_f64(hw1);
     const auto r_fc1 = int4_effective_weight_f64(hwfc1);
     const auto r_fc2 = int4_effective_weight_f64(hwfc2);
-    check_format(linear::Format::int4, linear::Path::base, ow1.view, owfc1.view, owfc2.view, 32, r_w1, r_fc1, r_fc2,
-                 2.0e-1, "W4A4-g256-r32");
-    check_format(linear::Format::int4, linear::Path::w4a8, ow1.view, owfc1.view, owfc2.view, 32, r_w1, r_fc1, r_fc2,
-                 5.0e-2, "W4A8-g256-r32");
+    check_swiglu_quant_toggle(linear::Format::int4, linear::Path::base, ow1.view, owfc1.view, owfc2.view, r_w1, r_fc1,
+                              r_fc2, 2.0e-1, true, "W4A4-g256-r32");
+    check_swiglu_quant_toggle(linear::Format::int4, linear::Path::w4a8, ow1.view, owfc1.view, owfc2.view, r_w1, r_fc1,
+                              r_fc2, 5.0e-2, true, "W4A8-g256-r32");
 
     const auto hw_r0 = make_int4_weight(rng, H, H, 0, 256);
     Int4DeviceWeight ow_r0(hw_r0);
     ow_r0.view.lora_down = nullptr;
-    check_format(linear::Format::int4, linear::Path::base, ow_r0.view, owfc1.view, owfc2.view, 32,
+    check_format(linear::Format::int4, linear::Path::base, ow_r0.view, owfc1.view, owfc2.view, 32, true,
                  int4_effective_weight_f64(hw_r0), r_fc1, r_fc2, 2.0e-1, "W4A4-r0");
   }
 }
