@@ -34,7 +34,7 @@ Installs the portable `sm_86`/`sm_89`/`sm_120` release fatbin and runs `tela doc
 
 > [!IMPORTANT]
 > **Commercial & Enterprise Licensing (`BUSL-1.1`):** Free for personal, academic, evaluation, and commercial use under **$1M** in revenue/funding. Using `tela` in production at **>= $1M**, offering a **hosted inference API**, or need **custom CUDA / Blackwell kernels**?
-> **[Book a 15-min licensing call](https://calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license)** · **[enterprise@scrapegraphai.com](mailto:enterprise@scrapegraphai.com)** · [Full license terms](#license)
+> **[Book a 15-min licensing call](https://calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license)** · **[enterprise@scrapegraphai.com](mailto:enterprise@scrapegraphai.com)** · [Commercial License](COMMERCIAL_LICENSE.md) · [BUSL-1.1](LICENSE)
 
 ---
 
