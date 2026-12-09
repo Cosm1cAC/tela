@@ -2,6 +2,9 @@
 #include "kernels/attn/phases.h"
 #include "kernels/attn/rows.cuh"
 #include "kernels/common/pdl.cuh"
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+#include "kernels/sm70/sm70_kernels.h"
+#endif
 
 #include "core/check.h"
 #include "core/math.h"
@@ -447,6 +450,7 @@ __device__ __forceinline__ bool load_q_stage(const Params& p, unsigned char* sme
   return __syncthreads_or(any_query);
 }
 
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
 template <class Pv, int warps, int stages>
 __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) attend_dense(const Params p) {
   using S = Smem<Pv, stages>;
@@ -631,6 +635,7 @@ void launch(const Params& p, cudaStream_t stream) {
   attend_dense<Pv, warps, stages><<<grid, warps * 32, bytes, stream>>>(p);
   CUDA_CHECK(cudaGetLastError());
 }
+#endif
 
 }
 
@@ -662,6 +667,7 @@ Shape pick_shape(Path path, const Device& device) {
   return Shape{8, 3};
 }
 
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
 template <class Pv>
 void dispatch(const Params& p, Shape shape, cudaStream_t stream) {
   switch (shape.warps * 10 + shape.stages) {
@@ -681,9 +687,17 @@ void dispatch(const Params& p, Shape shape, cudaStream_t stream) {
   throw std::runtime_error("dense attention: no kernel for " + std::to_string(shape.warps) + " warps x " +
                            std::to_string(shape.stages) + " stages");
 }
+#endif
 
 void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
                Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads, int kv_rows) {
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+  if (h3::kernels::device_cc() < 80 && (path == Path::mma_int8 || path == Path::mma_int8_f16)) {
+    h3::sm70::attn::run_dense(path, src, order, rows, heads, ops, out, stream, out_heads, kv_rows);
+    return;
+  }
+#endif
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
   const int eff_out_heads = out_heads > 0 ? out_heads : heads;
   const int eff_kv = kv_rows > 0 ? kv_rows : rows;
   auto make_params = [&](float pv_tau) {
@@ -698,6 +712,11 @@ void run_dense(Path path, const Source& src, const std::int32_t* order, int rows
       return run_dense_fp4_120a(src, order, rows, heads, ops, shape, k_default_fp4_pv_mode, out, stream, eff_out_heads,
                                 eff_kv);
   }
+#else
+  (void)src; (void)order; (void)rows; (void)heads; (void)ops; (void)shape; (void)out; (void)stream; (void)out_heads; (void)kv_rows;
+  throw std::runtime_error("dense attention: requested path (" + std::to_string(int(path)) +
+                           ") requires an sm_80+ build");
+#endif
 }
 
 }

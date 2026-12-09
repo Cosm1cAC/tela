@@ -7,13 +7,18 @@
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/find_mod.cuh"
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+#include "kernels/sm70/sm70_kernels.h"
+#endif
 
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
 #include <cutlass/cutlass.h>
 #include <cutlass/gemm/device/gemm_universal_adapter.h>
 #include <cutlass/gemm/kernel/default_gemm_universal_with_visitor.h>
 #include <cutlass/gemm/threadblock/default_mma.h>
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
 #include <cutlass/epilogue/threadblock/fusion/visitors.hpp>
+#endif
 
 #include <stdexcept>
 #include <string>
@@ -903,6 +908,9 @@ void launch_quantize_norm(int n_groups, const NormArgs& a, bool has_residual, __
   }
 }
 
+constexpr int k_max_persistent_ctas = 256;
+
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
 template <class ThreadMap>
 struct VisitorGateGather {
   struct Arguments {
@@ -1545,6 +1553,7 @@ void run_gemm(const typename Adapter::Arguments& args, cudaStream_t stream, cons
     throw std::runtime_error(std::string(what) + ": " + cutlassGetStatusString(run));
   CUDA_CHECK(cudaGetLastError());
 }
+#endif
 
 }
 
@@ -1587,6 +1596,7 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
   return out.view();
 }
 
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
 template <int SwizzleN>
 void launch_multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   using G = Gemm<SwizzleN>;
@@ -1619,8 +1629,16 @@ void launch_direct_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, const
   if (small_l2 && m >= 8192) run.template operator()<4>();
   else run.template operator()<8>();
 }
+#endif
 
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+  if (kernels::device_cc() < 80) {
+    h3::sm70::linear_int8::multiply(x, w, y, stream);
+    return;
+  }
+#endif
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (x.rows == 0) return;
   const bool small_l2 = device_l2_bytes() < (32ull << 20);
@@ -1632,9 +1650,19 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
   // GPUs with < 32 MiB L2 use Swizzle<4> for tall M >= 8192 to avoid L2 thrash; bit-identical to Swizzle<8>.
   if (small_l2 && x.rows >= 8192) launch_multiply<4>(x, w, y, stream);
   else launch_multiply<8>(x, w, y, stream);
+#else
+  throw std::runtime_error("int8 multiply: binary built without sm_80+ kernels");
+#endif
 }
 
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream) {
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+  if (kernels::device_cc() < 80) {
+    h3::sm70::linear_int8::multiply_gate(x, w, gate, stream);
+    return;
+  }
+#endif
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply_gate: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (w.rows % 8 != 0 || gate.stride % 8 != 0) throw std::invalid_argument("int8 multiply_gate: width and table stride must be multiples of 8");
   for (const void* p : {static_cast<const void*>(gate.h), static_cast<const void*>(gate.table)})
@@ -1659,9 +1687,19 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
   const GemmGate::Adapter::Arguments args(cutlass::gemm::GemmUniversalMode::kGemm, {m, n, k}, 1, epilogue, x.codes, w.codes,
                                           nullptr, nullptr, int64_t(m) * k, int64_t(n) * k, 0, 0, k, k, 0, 0);
   run_gemm<GemmGate::Adapter>(args, stream, "int8 multiply_gate");
+#else
+  throw std::runtime_error("int8 multiply_gate: binary built without sm_80+ kernels");
+#endif
 }
 
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+  if (kernels::device_cc() < 80) {
+    h3::sm70::linear_int8::multiply_swiglu(x, w, y, stream);
+    return;
+  }
+#endif
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply_swiglu: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (w.rows % 256 != 0) throw std::invalid_argument("int8 multiply_swiglu: weight rows must be a multiple of 256");
   if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: weight cols must be a multiple of 16");
@@ -1677,17 +1715,26 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   dual_swiglu_kernel<<<grid, 256, smem_bytes, stream>>>(m, h, k, static_cast<const std::int8_t*>(x.codes), x.scale,
                                                         static_cast<const std::int8_t*>(w.codes), w.scale, w.bias, y, log_tile);
   CUDA_CHECK(cudaGetLastError());
+#else
+  throw std::runtime_error("int8 multiply_swiglu: binary built without sm_80+ kernels");
+#endif
 }
 
 std::size_t swiglu_quant_scratch_bytes(int rows, int h) {
   if (rows <= 0 || h <= 0) return 0;
   return round_up(std::size_t(rows) * sizeof(unsigned), std::size_t(256)) +
          round_up(std::size_t(rows) * std::size_t(h / 256) * sizeof(float), std::size_t(256)) +
-         std::size_t(DualSwiGLUQuant::max_persistent_ctas) * 128 * 128 * sizeof(__nv_bfloat16);
+         std::size_t(k_max_persistent_ctas) * 128 * 128 * sizeof(__nv_bfloat16);
 }
 
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_mem, void* scratch_f32,
                                cudaStream_t stream, __nv_bfloat16* act_out) {
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+  if (kernels::device_cc() < 80) {
+    return h3::sm70::linear_int8::multiply_swiglu_quantize(x, w, fc2_codes_mem, scratch_f32, stream, act_out);
+  }
+#endif
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply_swiglu_quantize: x.cols != w.cols");
   if (w.rows % 512 != 0) throw std::invalid_argument("int8 multiply_swiglu_quantize: weight rows must be a multiple of 512");
   if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu_quantize: weight cols must be a multiple of 16");
@@ -1723,6 +1770,9 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
   finalize_swiglu_quant_kernel<<<m, 256, 0, stream>>>(m, h, out.codes, out.scale, row_peak_u32, group_peak);
   CUDA_CHECK(cudaGetLastError());
   return out.view();
+#else
+  throw std::runtime_error("int8 multiply_swiglu_quantize: binary built without sm_80+ kernels");
+#endif
 }
 
 void quantize_weight(const float* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream) {

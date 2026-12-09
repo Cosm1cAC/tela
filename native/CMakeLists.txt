@@ -48,6 +48,8 @@ endif()
 add_library(httplib::httplib ALIAS tela_httplib)
 
 set(H3_HAS_SM120A_ENABLED OFF)
+set(H3_HAS_SM70_ENABLED OFF)
+set(H3_HAS_SM80_PLUS_ENABLED OFF)
 set(_h3_120a_archs)
 set(_h3_archs)
 foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
@@ -55,7 +57,7 @@ foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
     list(APPEND _h3_archs ${_arch})
     continue()
   endif()
-  foreach(_cc 120 121)
+  foreach(_cc 70 86 89 120 121)
     try_compile(_compiled SOURCE_FROM_CONTENT sm_${_cc}.cu
                 "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == ${_cc}0\n#error h3: sm_${_cc} is built\n#endif\nint main() { return 0; }\n"
                 NO_CACHE LOG_DESCRIPTION "Does ${_arch} build sm_${_cc}?"
@@ -66,13 +68,21 @@ foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
   endforeach()
 endforeach()
 foreach(_arch IN LISTS _h3_archs)
-  if(_arch MATCHES "^(12[01])(a|f)?$")
+  if(_arch MATCHES "^(12[01])(a|f)?(-real|-virtual)?$")
     list(APPEND _h3_120a_archs ${CMAKE_MATCH_1})
+    set(H3_HAS_SM80_PLUS_ENABLED ON)
+  elseif(_arch MATCHES "^70(-real|-virtual)?$")
+    set(H3_HAS_SM70_ENABLED ON)
+  elseif(_arch MATCHES "^([89][0-9]|1[0-9][0-9])")
+    set(H3_HAS_SM80_PLUS_ENABLED ON)
   endif()
 endforeach()
 list(REMOVE_DUPLICATES _h3_120a_archs)
 if(_h3_120a_archs AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
   set(H3_HAS_SM120A_ENABLED ON)
+endif()
+if(H3_HAS_SM70_ENABLED)
+  add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:-Wno-deprecated-gpu-targets>")
 endif()
 
 function(h3_apply_warnings target)
@@ -139,12 +149,25 @@ endif()
 
 file(GLOB_RECURSE _h3_kernel_sources CONFIGURE_DEPENDS src/kernels/*.cpp src/kernels/*.cu)
 list(FILTER _h3_kernel_sources EXCLUDE REGEX "(^|/)w4a4_c\\.cu$")
+if(NOT H3_HAS_SM70_ENABLED)
+  list(FILTER _h3_kernel_sources EXCLUDE REGEX "(^|/)sm70/")
+endif()
 set(_h3_kernel_120a_sources ${_h3_kernel_sources})
 list(FILTER _h3_kernel_sources EXCLUDE REGEX "_120a\\.cu$")
 list(FILTER _h3_kernel_120a_sources INCLUDE REGEX "_120a\\.cu$")
 add_library(h3_kernels STATIC ${_h3_kernel_sources})
 target_link_libraries(h3_kernels PUBLIC h3_core CUDA::cublasLt)
 target_include_directories(h3_kernels SYSTEM PRIVATE third_party/cutlass/include)
+if(H3_HAS_SM70_ENABLED)
+  target_compile_definitions(h3_kernels PUBLIC H3_HAVE_SM70_ARCH=1)
+else()
+  target_compile_definitions(h3_kernels PUBLIC H3_HAVE_SM70_ARCH=0)
+endif()
+if(H3_HAS_SM80_PLUS_ENABLED)
+  target_compile_definitions(h3_kernels PUBLIC H3_HAVE_SM80_ARCH=1)
+else()
+  target_compile_definitions(h3_kernels PUBLIC H3_HAVE_SM80_ARCH=0)
+endif()
 h3_apply_warnings(h3_kernels)
 if(_h3_kernel_120a_sources AND H3_HAS_SM120A_ENABLED)
   add_library(h3_kernels_120a OBJECT ${_h3_kernel_120a_sources})
@@ -370,16 +393,34 @@ if(UNIX AND NOT APPLE)
   set_target_properties(h3 PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
 endif()
 
+set(_h3_w4a4_extra_sources)
+if(H3_HAS_SM70_ENABLED)
+  list(APPEND _h3_w4a4_extra_sources
+    src/kernels/sm70/sm70_linear_w4a8.cu
+    src/kernels/sm70/sm70_gemm_bf16.cu
+  )
+endif()
 add_library(tela_w4a4 SHARED
   src/core/check.cpp
   ${_h3_os_sources}
   src/kernels/linear/int4_quant.cu
   src/kernels/linear/int4_gemm.cu
   src/kernels/linear/w4a8_gemm.cu
+  ${_h3_w4a4_extra_sources}
   src/kernels/linear/blas.cpp
   src/kernels/linear/w4a4_c.cu
 )
 target_compile_definitions(tela_w4a4 PRIVATE TELA_W4A4_BUILDING_SHARED)
+if(H3_HAS_SM70_ENABLED)
+  target_compile_definitions(tela_w4a4 PRIVATE H3_HAVE_SM70_ARCH=1)
+else()
+  target_compile_definitions(tela_w4a4 PRIVATE H3_HAVE_SM70_ARCH=0)
+endif()
+if(H3_HAS_SM80_PLUS_ENABLED)
+  target_compile_definitions(tela_w4a4 PRIVATE H3_HAVE_SM80_ARCH=1)
+else()
+  target_compile_definitions(tela_w4a4 PRIVATE H3_HAVE_SM80_ARCH=0)
+endif()
 target_include_directories(tela_w4a4
   PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
   PRIVATE src ${CUDAToolkit_INCLUDE_DIRS}
@@ -597,6 +638,7 @@ if(H3_TESTS)
   h3_add_test(l0 kernels_attn_reblock_large tests/l0/kernels_attn_reblock_large.cpp h3_kernels)
   h3_add_test(l1 kernels_attn_spark tests/l0/kernels_attn_spark.cpp h3_kernels)
   h3_add_test(l1 kernels_conv_convolve tests/l0/kernels_conv_convolve.cpp h3_kernels)
+  h3_add_test(l0 kernels_conv_synthetic tests/l0/kernels_conv_synthetic.cpp h3_kernels)
   h3_add_test(l0 kernels_conv_prepare tests/l0/kernels_conv_prepare.cpp h3_kernels)
   h3_add_test(l0 kernels_embed tests/l0/kernels_embed.cpp h3_kernels h3_dit)
   h3_add_test(l0 kernels_flash tests/l0/kernels_flash.cpp h3_kernels)

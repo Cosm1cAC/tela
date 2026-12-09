@@ -1,6 +1,9 @@
 #include "kernels/linear/blas.h"
 
 #include "core/check.h"
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+#include "kernels/sm70/sm70_kernels.h"
+#endif
 
 #include <cuda_fp16.h>
 
@@ -244,10 +247,18 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
 
   int device = 0;
   CUDA_CHECK(cudaGetDevice(&device));
+  const int sm = device_sm(device);
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+  if (sm < 80 && (g.ab_type == CUDA_R_16BF || g.cd_type == CUDA_R_16BF)) {
+    return h3::sm70::bf16_gemm::try_run(g, stream);
+  }
+#endif
+  const cublasComputeType_t eff_compute =
+      (sm < 80 && g.compute == CUBLAS_COMPUTE_32F_FAST_TF32) ? CUBLAS_COMPUTE_32F : g.compute;
   const cublasLtHandle_t lt = lt_handle(device);
   const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
   const AlgoKey key{device, g.m, g.n, g.k, g.batches, ldw, ldx, ldy, g.stride_w, g.stride_x, g.stride_y, int(g.ab_type),
-                    int(g.cd_type), int(g.compute), g.min_align, ws_bytes, g.trans_w, g.trans_x, g.bias != nullptr,
+                    int(g.cd_type), int(eff_compute), g.min_align, ws_bytes, g.trans_w, g.trans_x, g.bias != nullptr,
                     g.beta != 0.f};
 
   thread_local std::unordered_map<AlgoKey, std::unique_ptr<CachedEntry>, AlgoKeyHash> algo_cache;
@@ -257,9 +268,8 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
   } else {
     auto created = std::make_unique<CachedEntry>();
     Descs& d = created->d;
-    const int sm = device_sm(device);
-    const cudaDataType scale_type = (g.compute == CUBLAS_COMPUTE_16F) ? CUDA_R_16F : CUDA_R_32F;
-    check_lt(cublasLtMatmulDescCreate(&d.op, g.compute, scale_type), "cublasLtMatmulDescCreate");
+    const cudaDataType scale_type = (eff_compute == CUBLAS_COMPUTE_16F) ? CUDA_R_16F : CUDA_R_32F;
+    check_lt(cublasLtMatmulDescCreate(&d.op, eff_compute, scale_type), "cublasLtMatmulDescCreate");
     const cublasOperation_t op_w = g.trans_w ? CUBLAS_OP_T : CUBLAS_OP_N;
     const cublasOperation_t op_x = g.trans_x ? CUBLAS_OP_T : CUBLAS_OP_N;
     check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_w, sizeof(op_w)), "TRANSA");

@@ -1,9 +1,13 @@
 #include "kernels/linear/int4_common.cuh"
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+#include "kernels/sm70/sm70_kernels.h"
+#endif
 
 #include <stdexcept>
 #include <string>
 
 namespace h3::linear::w4a8 {
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
 namespace {
 
 using namespace detail;
@@ -163,17 +167,51 @@ void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, c
 }
 
 }
+#endif
 
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+  if (h3::kernels::device_cc() < 80) {
+    h3::sm70::linear_w4a8::multiply(x, w, y, stream);
+    return;
+  }
+#endif
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
   launch_gemm<EpilogueKind::Plain>(x, w, y, Gate{}, stream);
+#else
+  (void)x; (void)w; (void)y; (void)stream;
+  throw std::runtime_error("w4a8 gemm: sm_80+ path requires an sm_80+ build");
+#endif
 }
 
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream) {
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+  if (h3::kernels::device_cc() < 80) {
+    h3::sm70::linear_w4a8::multiply_gate(x, w, gate, stream);
+    return;
+  }
+#endif
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
   launch_gemm<EpilogueKind::Gate>(x, w, nullptr, gate, stream);
+#else
+  (void)x; (void)w; (void)gate; (void)stream;
+  throw std::runtime_error("w4a8 gemm: sm_80+ path requires an sm_80+ build");
+#endif
 }
 
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+  if (h3::kernels::device_cc() < 80) {
+    h3::sm70::linear_w4a8::multiply_swiglu(x, w, y, stream);
+    return;
+  }
+#endif
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
   launch_gemm<EpilogueKind::DualSwiGLU>(x, w, y, Gate{}, stream);
+#else
+  (void)x; (void)w; (void)y; (void)stream;
+  throw std::runtime_error("w4a8 gemm: sm_80+ path requires an sm_80+ build");
+#endif
 }
 
 }

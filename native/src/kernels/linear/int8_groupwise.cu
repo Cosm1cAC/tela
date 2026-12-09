@@ -129,10 +129,15 @@ quantize_groups_kernel(const __nv_bfloat16* __restrict__ x, int rows, int cols, 
 
 __device__ __forceinline__ void mma_m16n8k32_s8_zero(std::int32_t (&d)[4], const std::uint32_t (&a)[4],
                                                      std::uint32_t b0, std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {0,0,0,0};"
                : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  d[0] = d[1] = d[2] = d[3] = 0;
+  h3::kernels::mma_m16n8k32_s8(d, a, b0, b1);
+#endif
 }
 
 // XOR chunk with (row >> 1) & 3 gives 0-way bank conflicts across 8-row ldmatrix loads for 64B rows.

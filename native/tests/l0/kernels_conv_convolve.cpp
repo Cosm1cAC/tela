@@ -393,7 +393,11 @@ int main() {
   return test_gpu::run("kernels_conv_convolve", [] {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+    if (prop.major < 7) throw check::Skip{"needs compute capability 7.0"};
+#else
     if (prop.major < 8) throw check::Skip{"needs compute capability 8.0"};
+#endif
     const std::filesystem::path path = find_checkpoint();
     if (!std::filesystem::exists(path)) throw check::Skip{"no video VAE at " + path.string()};
     const Safetensors file(path);

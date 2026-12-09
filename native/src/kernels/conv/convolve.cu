@@ -2,12 +2,17 @@
 #include "core/math.h"
 #include "kernels/common/launch.cuh"
 #include "kernels/conv/conv.h"
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+#include "kernels/sm70/sm70_kernels.h"
+#endif
 
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
 #include <cutlass/conv/conv3d_problem_size.h>
 #include <cutlass/conv/kernel/default_conv3d_fprop.h>
 #include <cutlass/cutlass.h>
 #include <cutlass/epilogue/thread/linear_combination.h>
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -19,6 +24,7 @@ namespace h3::conv {
 
 namespace {
 
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
 template <Format format, bool Fp16Acc = false>
 struct Operands;
 
@@ -373,6 +379,7 @@ void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, cons
   if (wide && format == Format::fp16 && c >= 256) return run.template operator()<64, 256, 32, 64, 3>();
   run.template operator()<128, 256, 64, 64, 3>();
 }
+#endif
 
 template <Format format>
 __global__ void prepare_weight_kernel(const __half* w, const __half* bias, int c, int t_all, int t_begin, Weight out) {
@@ -532,12 +539,23 @@ void finalize_moments(const float* moments, int frames, int groups, int count_pe
 void convolve(Path path, Format format, const Input& x, const Weight& w, int stride_t, int stride_hw,
               const __half* residual, __half* y, cudaStream_t stream, float* out_moments, int out_groups) {
   H3_CHECK(path == Path::base || path == Path::fast, "convolve: unsupported path " + std::to_string(int(path)));
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+  if (kernels::device_cc() < 80) {
+    h3::sm70::conv3d::convolve(path, format, x, w, stride_t, stride_hw, residual, y, stream, out_moments, out_groups);
+    return;
+  }
+#endif
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
   if (is_int8_format(format))
     dispatch<Format::int8, false>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
   else if (path == Path::fast)
     dispatch<Format::fp16, true>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
   else
     dispatch<Format::fp16, false>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
+#else
+  throw std::runtime_error("convolve: binary was built without sm_80+ kernels for compute capability " +
+                           std::to_string(kernels::device_cc()));
+#endif
 }
 
 }

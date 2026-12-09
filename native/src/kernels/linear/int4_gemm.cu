@@ -1,10 +1,14 @@
 #include "kernels/linear/blas.h"
 #include "kernels/linear/int4_common.cuh"
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+#include "kernels/sm70/sm70_kernels.h"
+#endif
 
 #include <stdexcept>
 #include <string>
 
 namespace h3::linear::int4 {
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
 namespace {
 
 using namespace detail;
@@ -698,6 +702,7 @@ void dispatch_gemm_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate 
 }
 
 }
+#endif
 
 namespace detail {
 
@@ -713,6 +718,15 @@ void run_lora_down(const __nv_bfloat16* x_bf16, const Weight& w, int rows, __nv_
 
 template <EpilogueKind Epilogue>
 void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+  if (h3::kernels::device_cc() < 80) {
+    if constexpr (Epilogue == EpilogueKind::Plain) h3::sm70::linear_int4::multiply(x, w, y, stream);
+    else if constexpr (Epilogue == EpilogueKind::Gate) h3::sm70::linear_int4::multiply_gate(x, w, gate, stream);
+    else h3::sm70::linear_int4::multiply_swiglu(x, w, y, stream);
+    return;
+  }
+#endif
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
   if (x.rows == 0 || w.rows == 0) {
     H3_CHECK(x.cols == w.cols, "int4 gemm: activations have " + std::to_string(x.cols) + " cols, weight has " +
                                    std::to_string(w.cols));
@@ -728,6 +742,10 @@ void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, c
     if (w.bias != nullptr) { run_bias.template operator()<true>(); return; }
   }
   run_bias.template operator()<false>();
+#else
+  (void)x; (void)w; (void)y; (void)gate; (void)stream;
+  throw std::runtime_error("int4 gemm: sm_80+ path requires an sm_80+ build");
+#endif
 }
 
 template void launch_gemm<EpilogueKind::Plain>(const Coded&, const Weight&, __nv_bfloat16*, Gate, cudaStream_t);

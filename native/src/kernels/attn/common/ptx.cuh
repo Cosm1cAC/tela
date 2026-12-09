@@ -64,33 +64,92 @@ __device__ __forceinline__ void mma_s8(int (&d)[4], const std::uint32_t (&a)[4],
 
 __device__ __forceinline__ void mma_s8_sat(std::int32_t (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
                                            std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm("mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
       : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  h3::kernels::mma_m16n8k32_s8(d, a, b0, b1);
+#endif
 }
 
-__device__ __forceinline__ void mma_u8s8(int (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__
+#else
+static __device__ __noinline__
+#endif
+void mma_u8s8(int (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
       : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  const int lane = threadIdx.x & 31;
+  const int gid = lane >> 2;
+  const int t4 = lane & 3;
+  const int col0 = (t4 * 2) * 4;
+  const int col1 = (t4 * 2 + 1) * 4;
+  auto dp4a_us = [](std::uint32_t ua, std::uint32_t sb, int acc) -> int {
+    int r;
+    asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(ua), "r"(sb), "r"(acc));
+    return r;
+  };
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const int la = gid * 4 + q;
+    const int lb0 = col0 + q;
+    const int lb1 = col1 + q;
+    const std::uint32_t a0 = __shfl_sync(0xffffffffu, a[0], la);
+    const std::uint32_t a1 = __shfl_sync(0xffffffffu, a[1], la);
+    const std::uint32_t a2 = __shfl_sync(0xffffffffu, a[2], la);
+    const std::uint32_t a3 = __shfl_sync(0xffffffffu, a[3], la);
+    const std::uint32_t b0_c0 = __shfl_sync(0xffffffffu, b0, lb0);
+    const std::uint32_t b1_c0 = __shfl_sync(0xffffffffu, b1, lb0);
+    const std::uint32_t b0_c1 = __shfl_sync(0xffffffffu, b0, lb1);
+    const std::uint32_t b1_c1 = __shfl_sync(0xffffffffu, b1, lb1);
+    d[0] = dp4a_us(a2, b1_c0, dp4a_us(a0, b0_c0, d[0]));
+    d[1] = dp4a_us(a2, b1_c1, dp4a_us(a0, b0_c1, d[1]));
+    d[2] = dp4a_us(a3, b1_c0, dp4a_us(a1, b0_c0, d[2]));
+    d[3] = dp4a_us(a3, b1_c1, dp4a_us(a1, b0_c1, d[3]));
+  }
+#endif
 }
 
 __device__ __forceinline__ void mma_u8s8_sat(std::int32_t (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
                                              std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm("mma.sync.aligned.m16n8k32.row.col.satfinite.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
       : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  mma_u8s8(d, a, b0, b1);
+#endif
 }
 
 __device__ __forceinline__ void mma_f16(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
   h3::kernels::mma_m16n8k16_f16(d, a, b0, b1);
 }
 
-__device__ __forceinline__ void mma_f16_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0,
-                                            std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__
+#else
+static __device__ __noinline__
+#endif
+void mma_f16_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
       : "+r"(d[0]), "+r"(d[1])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
+  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+  float df[4] = {f0.x, f0.y, f1.x, f1.y};
+  h3::kernels::mma_m16n8k16_f16(df, a, b0, b1);
+  const __half2 h0 = __floats2half2_rn(df[0], df[1]);
+  const __half2 h1 = __floats2half2_rn(df[2], df[3]);
+  d[0] = *reinterpret_cast<const std::uint32_t*>(&h0);
+  d[1] = *reinterpret_cast<const std::uint32_t*>(&h1);
+#endif
 }
 
 __device__ __forceinline__ void mma_bf16(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
@@ -119,6 +178,7 @@ __device__ __forceinline__ float ex2(float x) {
 }
 
 __device__ __forceinline__ std::uint32_t pack_u8(float a, float b, float c, float d) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
   std::uint32_t qa, qb, qc, qd, hi, packed;
   asm("cvt.rni.s32.f32 %0, %1;" : "=r"(qa) : "f"(a));
   asm("cvt.rni.s32.f32 %0, %1;" : "=r"(qb) : "f"(b));
@@ -127,6 +187,13 @@ __device__ __forceinline__ std::uint32_t pack_u8(float a, float b, float c, floa
   asm("cvt.pack.sat.u8.s32.b32 %0, %1, %2, 0;" : "=r"(hi) : "r"(qd), "r"(qc));
   asm("cvt.pack.sat.u8.s32.b32 %0, %1, %2, %3;" : "=r"(packed) : "r"(qb), "r"(qa), "r"(hi));
   return packed;
+#else
+  const std::uint32_t ua = static_cast<std::uint32_t>(min(max(__float2int_rn(a), 0), 255));
+  const std::uint32_t ub = static_cast<std::uint32_t>(min(max(__float2int_rn(b), 0), 255));
+  const std::uint32_t uc = static_cast<std::uint32_t>(min(max(__float2int_rn(c), 0), 255));
+  const std::uint32_t ud = static_cast<std::uint32_t>(min(max(__float2int_rn(d), 0), 255));
+  return ua | (ub << 8) | (uc << 16) | (ud << 24);
+#endif
 }
 
 __device__ __forceinline__ std::uint32_t pack_f16(float lo, float hi) {

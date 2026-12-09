@@ -1,5 +1,8 @@
 #include "kernels/attn/common/ptx.cuh"
 #include "kernels/flash/flash.h"
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+#include "kernels/sm70/sm70_kernels.h"
+#endif
 
 #include "core/check.h"
 #include "core/math.h"
@@ -661,6 +664,15 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
   }
   if (a.prepare_only) return;
+
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+  if constexpr (D == 64 || D == 128) {
+    if (h3::kernels::device_cc() < 80 && a.prefix == nullptr) {
+      h3::sm70::attn::attend_flash(a, stream);
+      return;
+    }
+  }
+#endif
 
   // D<=72 uses 8 warps (Br=128) when 2 CTAs fit in SMEM; D=128 uses 4 warps (Br=64) so 2 CTAs fit in 100 KB SMEM at 0 spills.
   if constexpr (D == 128) {

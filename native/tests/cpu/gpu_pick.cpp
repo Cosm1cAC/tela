@@ -80,6 +80,9 @@ int main() {
       const char* int4_precision;
     };
     const std::vector<Row> rows = {
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+        {"v100", facts(70, 80, 6, 16), gpu::Support::tested, "int8.base.mma_int8.mma_int8", "int4.w4a8.mma_int8.mma_int8"},
+#endif
         {"3090", rtx3090, gpu::Support::tested, "int8.base.mma_int8.mma_int8", "int4.w4a8.mma_int8.mma_int8"},
         {"4090", rtx4090, gpu::Support::tested, "int8.base.mma_fp8.mma_fp8", "int4.w4a8.mma_fp8.mma_fp8"},
         {"5090", rtx5090, gpu::Support::tested, "int8.base.mma_fp8.mma_fp8", "int4.w4a8.mma_fp8.mma_fp8"},

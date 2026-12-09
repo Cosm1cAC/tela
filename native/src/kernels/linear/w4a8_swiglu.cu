@@ -1,6 +1,10 @@
 #include "kernels/linear/int4_common.cuh"
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+#include "kernels/sm70/sm70_kernels.h"
+#endif
 
 namespace h3::linear::w4a8 {
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
 namespace {
 
 using namespace detail;
@@ -63,10 +67,18 @@ __global__ void __launch_bounds__(kThreads, 1) swiglu_quant256_r32_kernel(SwiGLU
 }
 
 }
+#endif
 
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
                                void* scratch_f32, cudaStream_t stream,
                                const SwiGLUBranch* branches, int branch_count, __nv_bfloat16* act_out) {
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+  if (h3::kernels::device_cc() < 80) {
+    return h3::sm70::linear_w4a8::multiply_swiglu_quantize(x, fc1, fc2, fc2_codes_mem, scratch_f32, stream, branches,
+                                                           branch_count, act_out);
+  }
+#endif
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
   auto plan = plan_swiglu_quant<std::int8_t, false>(x, fc1, fc2, fc2_codes_mem, scratch_f32, branches, branch_count,
                                                     act_out, "w4a8 multiply_swiglu_quantize");
   const int rows = plan.args.M;
@@ -87,6 +99,10 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
     launch_reduce_lora_t_r32(plan.args.fc2_lora_t_f32, plan.lora_t, rows, plan.g_tiles, stream);
   }
   return plan.coded;
+#else
+  (void)x; (void)fc1; (void)fc2; (void)fc2_codes_mem; (void)scratch_f32; (void)stream; (void)branches; (void)branch_count; (void)act_out;
+  throw std::runtime_error("w4a8 multiply_swiglu_quantize: sm_80+ path requires an sm_80+ build");
+#endif
 }
 
 }

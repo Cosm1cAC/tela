@@ -1,10 +1,16 @@
 #include "kernels/linear/int4_common.cuh"
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+#include "kernels/sm70/sm70_kernels.h"
+#endif
 
 namespace h3::linear::int4 {
 namespace {
 
 using namespace detail;
 
+constexpr int kRank32 = 32;
+
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
 struct StageBuf128 {
   alignas(128) std::uint8_t A[kBM * (kBK / 2)];
   alignas(128) std::uint8_t B[kBN * (kBK / 2)];
@@ -278,7 +284,6 @@ __global__ void __launch_bounds__(kThreads, 2)
 
 constexpr int kBM_SQ256 = 128;
 constexpr int kThreadsSQ256 = 256;
-constexpr int kRank32 = 32;
 
 struct MainSmemSQ256 {
   alignas(128) std::uint8_t A[2][kBM_SQ256 * 128];
@@ -474,6 +479,7 @@ __global__ void __launch_bounds__(kThreadsSQ256, 1)
                                             a.fc2_codes, a.fc2_s_x, a.fc2_lora_t_f32, a.act_out, a.M, a.N_half,
                                             a.fc2_s_stride, bm, bn_grp, tg);
 }
+#endif
 
 __global__ void reduce_lora_t_r32_kernel(const float* __restrict__ partials, __nv_bfloat16* __restrict__ dst,
                                          int rows, int g_tiles) {
@@ -527,6 +533,13 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& fc2, void* fc2_codes_mem,
                                void* scratch_f32, cudaStream_t stream,
                                const SwiGLUBranch* branches, int branch_count, __nv_bfloat16* act_out) {
+#if defined(H3_HAVE_SM70_ARCH) && H3_HAVE_SM70_ARCH
+  if (h3::kernels::device_cc() < 80) {
+    return h3::sm70::linear_int4::multiply_swiglu_quantize(x, fc1, fc2, fc2_codes_mem, scratch_f32, stream, branches,
+                                                           branch_count, act_out);
+  }
+#endif
+#if !defined(H3_HAVE_SM80_ARCH) || H3_HAVE_SM80_ARCH
   auto plan = plan_swiglu_quant<std::uint8_t, true>(x, fc1, fc2, fc2_codes_mem, scratch_f32, branches, branch_count,
                                                     act_out, "int4 multiply_swiglu_quantize");
   const int rows = plan.args.M;
@@ -561,6 +574,10 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
     }
   }
   return plan.coded;
+#else
+  (void)x; (void)fc1; (void)fc2; (void)fc2_codes_mem; (void)scratch_f32; (void)stream; (void)branches; (void)branch_count; (void)act_out;
+  throw std::runtime_error("int4 multiply_swiglu_quantize: sm_80+ path requires an sm_80+ build");
+#endif
 }
 
 }
