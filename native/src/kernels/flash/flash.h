@@ -43,7 +43,11 @@ struct Args {
   int segment_count = 1;
   const __nv_bfloat16* prefix = nullptr;
   int prefix_rows = 0;
+  int prefix_stride = 0;  // rows per head in the prefix buffer; 0 means exactly `prefix_rows`
+  const float* key_bias = nullptr;  // one ln(w) per key, prefix rows then segment; null for none
+  int bias_row0 = 0, bias_row1 = 0;
   __nv_bfloat16* kv_out = nullptr;
+  bool prepare_only = false;
 
   __nv_bfloat16* out = nullptr;
 
@@ -78,9 +82,16 @@ struct Args {
     segment_count = count;
     return *this;
   }
-  Args& prefix_kv(const __nv_bfloat16* p, int r) noexcept {
+  Args& prefix_kv(const __nv_bfloat16* p, int r, int stride = 0) noexcept {
     prefix = p;
     prefix_rows = r;
+    prefix_stride = stride;
+    return *this;
+  }
+  Args& logit_bias(const float* rows, int r0, int r1) noexcept {
+    key_bias = rows;
+    bias_row0 = r0;
+    bias_row1 = r1;
     return *this;
   }
   Args& write_kv(__nv_bfloat16* dst) noexcept {
