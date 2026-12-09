@@ -41,12 +41,15 @@ struct CropPlan {
   bool active = false;
 };
 
+enum class Reduce { peak, mean };
+
 struct MaskGrid {
   int latent_channels = 16;
   int spatial_stride = 16;
   int spatial_multiple = 16;
   int temporal_stride = 1;
   std::span<const int> frame_starts;
+  Reduce reduce = Reduce::peak;
 };
 
 bool is_image_path(const std::filesystem::path& path);

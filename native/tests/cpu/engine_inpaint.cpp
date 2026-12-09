@@ -98,6 +98,35 @@ void test_mask_ops_and_latent_reduction() {
   }
 }
 
+void test_mean_reduction_keeps_a_feathered_edge() {
+  constexpr int h = 32, w = 32, stride = 8;
+  std::vector<float> pixels(std::size_t(h) * w, 0.f);
+  for (int y = 0; y < 4; ++y)
+    for (int x = 0; x < 4; ++x) pixels[std::size_t(y) * w + x] = 1.f;
+  for (int y = 0; y < stride; ++y)
+    for (int x = stride; x < 2 * stride; ++x) pixels[std::size_t(y) * w + x] = 1.f;
+
+  const inpaint::MaskGrid peak{.latent_channels = 1, .spatial_stride = stride, .spatial_multiple = stride};
+  inpaint::MaskGrid mean = peak;
+  mean.reduce = inpaint::Reduce::mean;
+  const std::vector<float> by_peak = inpaint::reduce_mask_to_latent(pixels, 1, h, w, peak);
+  const std::vector<float> by_mean = inpaint::reduce_mask_to_latent(pixels, 1, h, w, mean);
+
+  check::require(by_peak.size() == by_mean.size() && by_peak.size() == std::size_t(h / stride) * (w / stride),
+                 "both reductions land on the same latent grid");
+  check::require(std::abs(by_peak[0] - 1.f) < 1e-6f, "peak reads a quarter-covered cell as fully repainted");
+  check::require(std::abs(by_mean[0] - 0.25f) < 1e-6f, "mean reads it as a quarter");
+  check::require(std::abs(by_peak[1] - 1.f) < 1e-6f && std::abs(by_mean[1] - 1.f) < 1e-6f,
+                 "a fully covered cell reads the same either way");
+  check::require(by_peak[2] == 0.f && by_mean[2] == 0.f, "an untouched cell stays untouched either way");
+
+  const std::vector<float> by_default =
+      inpaint::reduce_mask_to_latent(pixels, 1, h, w, inpaint::MaskGrid{.latent_channels = 1,
+                                                                       .spatial_stride = stride,
+                                                                       .spatial_multiple = stride});
+  check::require(by_default == by_peak, "peak is still what a caller gets without asking");
+}
+
 void test_denoise_sigmas() {
   const std::vector<float> knots = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
   const std::vector<float> full = inpaint::denoise_sigmas(knots, 1.f, model::shift_video);
@@ -323,6 +352,7 @@ int main() {
   return check::run("engine_inpaint", [] {
     test_mask_spec_and_options();
     test_mask_ops_and_latent_reduction();
+    test_mean_reduction_keeps_a_feathered_edge();
     test_denoise_sigmas();
     test_facefix_crop_and_compositing();
     test_pack_and_modulation_invariants();

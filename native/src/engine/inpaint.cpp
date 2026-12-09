@@ -280,14 +280,20 @@ std::vector<float> reduce_mask_to_latent(std::span<const float> pixel_mask, int 
     const int f1 = (tau + 1 < t_lat) ? starts[std::size_t(tau + 1)] : frames;
     for (int ly = 0; ly < h_lat; ++ly) {
       for (int lx = 0; lx < w_lat; ++lx) {
-        float peak = 0.f;
+        float peak = 0.f, total = 0.f;
+        std::size_t seen = 0;
         for (int f = f0; f < f1; ++f) {
           const float* frame = pixel_mask.data() + std::size_t(f) * h * w;
           for (int dy = 0; dy < grid.spatial_stride; ++dy) {
             const float* row = frame + std::size_t(ly * grid.spatial_stride + dy) * w + lx * grid.spatial_stride;
-            for (int dx = 0; dx < grid.spatial_stride; ++dx) peak = std::max(peak, row[dx]);
+            for (int dx = 0; dx < grid.spatial_stride; ++dx) {
+              peak = std::max(peak, row[dx]);
+              total += row[dx];
+              ++seen;
+            }
           }
         }
+        if (grid.reduce == Reduce::mean) peak = seen > 0 ? total / float(seen) : 0.f;
         reduced[(std::size_t(tau) * h_lat + ly) * w_lat + lx] = std::clamp(peak, 0.f, 1.f);
       }
     }
