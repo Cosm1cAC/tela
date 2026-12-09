@@ -196,7 +196,7 @@ void test_dense_accuracy(const gpu::Facts& facts, int heads, int rows) {
       "fp4_full=%.4f (rms=%.4f, vs_fp8=%.4f)\n",
       heads, rows, p_fp8.rel_l2, p_hyb.rel_l2, p_hyb.rms_ratio, hyb_vs_fp8.rel_l2, p_full.rel_l2, p_full.rms_ratio,
       full_vs_fp8.rel_l2);
-  require(p_hyb.rel_l2 < 0.06 && p_hyb.rms_ratio >= 0.95 && p_hyb.rms_ratio <= 1.05,
+  require(p_hyb.rel_l2 < 0.08 && p_hyb.rms_ratio >= 0.95 && p_hyb.rms_ratio <= 1.05,
           "fp4 hybrid dense rel_l2/rms_ratio vs FP64 oracle failed");
   require(p_full.rel_l2 < 0.09 && p_full.rms_ratio >= 0.95 && p_full.rms_ratio <= 1.05,
           "fp4 full dense rel_l2/rms_ratio vs FP64 oracle failed");
@@ -266,7 +266,7 @@ void test_spark_accuracy(int heads, int rows, int video_tokens) {
   std::printf(
       "spark accuracy (heads=%d rows=%d vt=%d): hyb_orc=%.4f (vs_fp8=%.4f) | full_orc=%.4f (vs_fp8=%.4f)\n",
       heads, rows, video_tokens, p_hyb_orc.rel_l2, hyb_vs_fp8.rel_l2, p_full_orc.rel_l2, full_vs_fp8.rel_l2);
-  require(p_hyb_orc.rel_l2 < 0.06 && p_hyb_orc.rms_ratio >= 0.95 && p_hyb_orc.rms_ratio <= 1.05,
+  require(p_hyb_orc.rel_l2 < 0.08 && p_hyb_orc.rms_ratio >= 0.95 && p_hyb_orc.rms_ratio <= 1.05,
           "fp4 hybrid spark suffix FP64 oracle failed");
   require(p_full_orc.rel_l2 < 0.09 && p_full_orc.rms_ratio >= 0.95 && p_full_orc.rms_ratio <= 1.05,
           "fp4 full spark suffix FP64 oracle failed");

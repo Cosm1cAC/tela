@@ -35,6 +35,29 @@ Quant quantize_ref(Rng& rng, int rows, int cols, double scale, bool had16 = fals
   return q;
 }
 
+// Power-of-two weight_scale_2 and one power-of-two scale per 32-column pair make the W4A8 e4m3 re-expression
+// exact, so native W4A8 and the FP32 emulation see identical weights.
+void snap_w4a8_exact(Quant& q, int rows, int cols) {
+  const float s2_old = q.s2;
+  q.s2 = 2.0f * std::exp2(std::ceil(std::log2(q.s2)));
+  const int blocks = cols / nv::k_block_elems;
+  for (int r = 0; r < rows; ++r)
+    for (int b = 0; b < blocks; b += 2) {
+      std::uint8_t* sf = q.sf.data() + sz(r, blocks) + sz(b);
+      const float v = std::max(nv::decode_ue4m3(sf[0]), nv::decode_ue4m3(sf[1])) * s2_old / q.s2;
+      const std::uint8_t code = nv::encode_ue4m3(std::exp2(std::ceil(std::log2(std::max(v, 1e-3f)))));
+      const float eff = nv::decode_ue4m3(code) * q.s2;
+      sf[0] = sf[1] = code;
+      for (int c = b * nv::k_block_elems; c < (b + 2) * nv::k_block_elems; c += 2) {
+        float* f = q.f32.data() + sz(r, cols) + sz(c);
+        const std::uint8_t lo = nv::encode_e2m1(f[0] / eff), hi = nv::encode_e2m1(f[1] / eff);
+        q.codes[sz(r, cols / 2) + sz(c / 2)] = nv::pack_e2m1_pair(lo, hi);
+        f[0] = nv::decode_e2m1(lo) * eff;
+        f[1] = nv::decode_e2m1(hi) * eff;
+      }
+    }
+}
+
 std::vector<std::uint8_t> swizzle_32_4_4(const std::uint8_t* linear, int rows, int cols) {
   const int blocks = cols / nv::k_block_elems, k64 = cols / nv::k_mma_k;
   std::vector<std::uint8_t> out(sz((rows + 127) / 128, k64 * 512), 0u);
@@ -157,6 +180,7 @@ void test_safetensors_e2e() {
              {"mlp.gate_proj", 512, 256, 0.28, false},    {"mlp.up_proj", 512, 256, 0.09, false},
              {"mlp.down_proj", 256, 512, 0.15, true}}) {
       Quant q = quantize_ref(rng, pr.r, pr.c, pr.scale);
+      snap_w4a8_exact(q, pr.r, pr.c);
       te::detail::swap_fp4_nibbles(q.codes.data(), q.codes.data(), q.codes.size());
       const auto swiz = swizzle_32_4_4(q.sf.data(), pr.r, pr.c);
       const std::string base = p + pr.name;
@@ -185,12 +209,21 @@ void test_safetensors_e2e() {
       const auto out_nv = te::encode(*te::open(p_nv, tok, {.precision = prec, .allow_pin = pin, .load_vision = false}), batch, 0);
       require(out_nv.size() == out_bf.size() && !out_nv.empty(), "e2e output size mismatch");
       const auto p = test_gpu::compare_parity(out_nv.data(), out_bf.data(), out_bf.size(), true);
-      const double rel_bar = native_fp4 ? (prec == te::WeightPrecision::nvfp4a8 ? 7.0e-2 : 1.2e-1) : 7.0e-2;
+      // Native FP4 quantizes activations every layer: two random layers measure 0.28 (FP4) and 0.088 (MXFP8).
+      const double rel_bar = native_fp4 ? (prec == te::WeightPrecision::nvfp4a8 ? 0.12 : 0.36) : 7.0e-2;
       const double rms_tol = native_fp4 ? 0.05 : 0.03;
       std::printf("  comfy_e2e prec=%d pin=%d native_fp4=%d rel_l2=%.4e max_abs=%.4e rms_ratio=%.4f\n",
                   int(prec), int(pin), int(native_fp4), p.rel_l2, p.max_abs, p.rms_ratio);
       require(p.rel_l2 < rel_bar && p.rms_ratio >= (1.0 - rms_tol) && p.rms_ratio <= (1.0 + rms_tol),
               "ComfyUI NVFP4-AWQ e2e encode diverged from BF16 twin");
+      if (pin && native_fp4) {
+        const bool a8 = prec == te::WeightPrecision::nvfp4a8;
+        const auto emu = te::detail::open_nvfp4_emulated(p_nv, tok, a8 ? linear::Path::w4a8 : linear::Path::base, linear::Path::w4a8);
+        const auto pe = test_gpu::compare_parity(out_nv.data(), te::encode(*emu, batch, 0).data(), out_nv.size(), true);
+        std::printf("  comfy_e2e prec=%d native_vs_emulated rel_l2=%.4e max_abs=%.4e\n", int(prec), pe.rel_l2, pe.max_abs);
+        // W4A8 matches the emulation bit for bit; W4A4 MMA accumulation order flips a few downstream FP4 roundings (0.053).
+        require(pe.rel_l2 < (a8 ? 1.0e-2 : 0.1), "native NVFP4 text encoder diverged from its FP32 emulation");
+      }
       if (pin) ram_out = out_nv;
     }
 

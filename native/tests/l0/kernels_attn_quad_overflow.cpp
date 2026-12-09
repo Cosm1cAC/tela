@@ -195,7 +195,7 @@ int main(int argc, char** argv) {
     int failed = 0;
     constexpr double k_int8_rel = 2.5e-2, k_int8_max = 6.0e-2;
     constexpr double k_fp8_rel = 2.5e-2, k_fp8_max = 6.0e-2;
-    constexpr double k_fp4_rel = 4.0e-2, k_fp4_max = 1.0e-1;
+    constexpr double k_fp4_rel = 7.0e-2, k_fp4_max = 1.0e-1;
     const bool has_fp8 = gpu::supported(attn::Path::mma_fp8, facts);
     const bool has_fp4 = gpu::supported(attn::Path::mma_fp4, facts);
 

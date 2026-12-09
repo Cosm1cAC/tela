@@ -7,6 +7,7 @@
 #include "kernels/attn/attn.h"
 #include "kernels/attn/chunked.h"
 #include "kernels/linear/linear.h"
+#include "kernels/linear/nvfp4_format.h"
 #include "kernels/linear/nvfp4_internal.h"
 #include "lora/lora.h"
 #include "nn/linear.h"
@@ -76,11 +77,12 @@ struct LinearFixture {
       linear::int4::prepare_weight(ws_tmp.ptr, ld_tmp.ptr, sm_tmp.ptr, w, stream);
       w.bias = bias.ptr;
     } else if (fmt == linear::Format::nvfp4) {
-      storage = DeviceBuf<std::byte>(linear::nvfp4::weight_bytes(out_rows, in_cols, false, 16));
-      w = linear::nvfp4::place_weight(storage.ptr, out_rows, in_cols, 0, false, 16);
+      constexpr int rank = linear::nvfp4::k_default_rank;
+      storage = DeviceBuf<std::byte>(linear::nvfp4::weight_bytes(out_rows, in_cols, false, rank));
+      w = linear::nvfp4::place_weight(storage.ptr, out_rows, in_cols, 0, false, rank);
       linear::nvfp4::quantize_weight(d_wf.ptr, w, stream, true);
-      const auto lu = test_gpu::rand_bf16(rng, sz(out_rows, 16), 0.1);
-      const auto ld = test_gpu::rand_bf16(rng, sz(16, in_cols), 0.1);
+      const auto lu = test_gpu::rand_bf16(rng, sz(out_rows, rank), 0.1);
+      const auto ld = test_gpu::rand_bf16(rng, sz(rank, in_cols), 0.1);
       test_gpu::upload_vec(const_cast<__nv_bfloat16*>(w.lora_up), lu);
       test_gpu::upload_vec(const_cast<__nv_bfloat16*>(w.lora_down), ld);
       w.bias = bias.ptr;

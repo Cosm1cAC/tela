@@ -56,9 +56,9 @@ foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
     continue()
   endif()
   foreach(_cc 120 121)
-    try_compile(_compiled NO_CACHE SOURCE_FROM_CONTENT sm_${_cc}.cu
+    try_compile(_compiled SOURCE_FROM_CONTENT sm_${_cc}.cu
                 "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == ${_cc}0\n#error h3: sm_${_cc} is built\n#endif\nint main() { return 0; }\n"
-                LOG_DESCRIPTION "Does ${_arch} build sm_${_cc}?"
+                NO_CACHE LOG_DESCRIPTION "Does ${_arch} build sm_${_cc}?"
                 CMAKE_FLAGS -DCMAKE_CUDA_ARCHITECTURES=${_arch} OUTPUT_VARIABLE _diagnostic)
     if(_diagnostic MATCHES "h3: sm_${_cc} is built")
       list(APPEND _h3_archs ${_cc})

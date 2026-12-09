@@ -586,7 +586,8 @@ void test_comfy_awq_native_gemm() {
   for (const linear::Path path : {linear::Path::base, linear::Path::w4a8}) {
     const auto y_got = run_linear(path, linear::Input::plain, x_bf16, w, m, k);
     const auto p = test_gpu::compare_parity(y_got.data(), y_fp64.data(), y_fp64.size());
-    const double bar = (path == linear::Path::w4a8) ? 0.03 : 0.08;
+    // Activation quantization alone puts these inputs at 0.086 (FP4) and 0.033 (MXFP8) rel_l2 in host emulation.
+    const double bar = (path == linear::Path::w4a8) ? 0.04 : 0.10;
     std::printf("  [comfy-awq %-7s] m=%-3d n=%-3d k=%-3d rel_l2=%.4f rms_ratio=%.4f\n", path_tag(path), m, n, k, p.rel_l2,
                 p.rms_ratio);
     require(p.rel_l2 < bar && p.rms_ratio >= 0.95 && p.rms_ratio <= 1.05,
