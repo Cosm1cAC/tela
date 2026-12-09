@@ -79,13 +79,15 @@ std::string banner(const Banner& b) {
            : (a.reuse_blocks > 0 ? std::format("{}reuse blocks 0-{}", sep, a.reuse_blocks - 1) : ""));
   const std::string memory =
       std::format("{} of {} in use{}arena {}", gb(b.peak_bytes), gb(b.vram_bytes), sep, gb(b.arena_bytes));
+  const std::string license = std::format("BUSL-1.1 (free < $1M){}enterprise@scrapegraphai.com", sep);
 
-  const std::array<std::pair<std::string_view, std::string>, 5> fields = {{
+  const std::array<std::pair<std::string_view, std::string>, 6> fields = {{
       {"gpu", gpu},
       {"weights", weights},
       {"LoRAs", loras},
       {"attention", attention},
       {"memory", memory},
+      {"license", license},
   }};
 
   constexpr std::string_view k_blank = "               ";
@@ -106,8 +108,9 @@ std::string banner(const Banner& b) {
     const std::string g = gutter(int(i + 1));
     const auto& [label, value] = fields[i];
     if (b.is_colour) {
+      const std::string_view val_colour = label == "license" ? palette::smoke400 : palette::bone100;
       text += std::format("{}{}{:<{}}{}  {}{}{}", g, palette::smoke500, label, k_label_width, palette::reset,
-                          palette::bone100, value, palette::reset);
+                          val_colour, value, palette::reset);
     } else {
       text += std::format("{}{:<{}}  {}", g, label, k_label_width, value);
     }

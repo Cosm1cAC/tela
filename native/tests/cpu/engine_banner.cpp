@@ -68,7 +68,8 @@ void check_fixed_text() {
       "  . : = +###   weights    Singularity v1.3 INT8 | 20.9 GB resident\n"
       "   : = +####   LoRAs      pika_h3_flex 1.0 fold | realism slider 1.5 fold\n"
       "  . : = +###   attention  Spark fidelity | top-k 20 % | 2 dense steps\n"
-      "               memory     23.6 GB of 25.8 GB in use | arena 2.3 GB";
+      "               memory     23.6 GB of 25.8 GB in use | arena 2.3 GB\n"
+      "               license    BUSL-1.1 (free < $1M) | enterprise@scrapegraphai.com";
   const std::string got = banner(short_banner());
   require(got == expected, "plain ASCII banner text differs, got:\n" + got);
   for (unsigned char c : got) {
@@ -91,13 +92,13 @@ void check_fixed_text() {
 
 void check_alignment() {
   const auto a = lines_of(banner(short_banner())), b = lines_of(banner(long_banner()));
-  require(a.size() == 6 && b.size() == 6, "six rows");
-  for (std::size_t i = 0; i < 6; ++i) {
+  require(a.size() == 7 && b.size() == 7, "seven rows");
+  for (std::size_t i = 0; i < 7; ++i) {
     require(a[i].substr(0, text_column) == b[i].substr(0, text_column), "the mark column moves with the values, row " + std::to_string(i));
     require(a[i].size() > text_column + 1 && a[i][text_column] != ' ', "the text starts at the same column, row " + std::to_string(i));
   }
   for (const auto& rows : {a, b})
-    for (std::size_t i = 1; i < 6; ++i)
+    for (std::size_t i = 1; i < 7; ++i)
       require(rows[i].compare(text_column + 9, 2, "  ") == 0 && rows[i][text_column + 11] != ' ',
               "the labelled values start at the same column, row " + std::to_string(i));
   require(b[1].ends_with("(sm_90, 137.4 GB) untested: built, expected to work | int8.base.mma_int8_f16.mma_fp8"),
@@ -129,12 +130,13 @@ void check_colour_monochrome_doctrine() {
   }
   const std::string stripped = strip_ansi(text);
   const auto rows = lines_of(stripped);
-  require(rows.size() == 6, "coloured banner has 6 rows");
+  require(rows.size() == 7, "coloured banner has 7 rows");
   require(rows[0].starts_with("  \xc2\xb7 \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   sfumato \xc2\xb7 tela v" H3_VERSION "  ready in 7.9 s"),
           "row 0 Bayer square lockup mismatch: " + rows[0]);
   require(rows[1].starts_with("   \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   gpu"),
           "row 1 Bayer odd phase mismatch: " + rows[1]);
   require(rows[5].starts_with("               memory"), "row 5 blank gutter alignment: " + rows[5]);
+  require(rows[6].starts_with("               license    BUSL-1.1 (free < $1M)"), "row 6 license alignment: " + rows[6]);
 
 #ifndef _WIN32
   int pipe_fds[2];
