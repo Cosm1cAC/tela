@@ -1,4 +1,5 @@
 #include "models/h3/dwd_head.h"
+#include "models/h3/dit_weights_internal.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -27,9 +28,6 @@ namespace h3::model {
 namespace {
 
 using namespace dwd;
-
-constexpr std::string_view k_convrot_quant =
-    R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256})";
 
 struct ShiftSchedule {
   int shift_s = 0;
@@ -154,7 +152,8 @@ bool is_int8_linear(const Safetensors& st, const std::string& prefix) {
   if (!st.has(prefix + ".comfy_quant")) return false;
   if (st.at(prefix + ".weight").dtype != Dtype::i8) return false;
   const TensorView& cq = st.at(prefix + ".comfy_quant");
-  if (std::string_view(reinterpret_cast<const char*>(cq.data), cq.bytes) != k_convrot_quant)
+  const std::string_view cq_text(reinterpret_cast<const char*>(cq.data), cq.bytes);
+  if (detail::parse_comfy_quant_int8(cq_text) != detail::Int8QuantKind::convrot_256)
     throw std::runtime_error("dwd_head: " + prefix + ".comfy_quant is not ConvRot-256 int8_tensorwise");
   return true;
 }

@@ -12,6 +12,7 @@
 #include "core/safetensors.h"
 
 #include <cuda_fp16.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -35,6 +36,25 @@ using linear::Format;
 constexpr std::string_view k_quant_text = R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256})";
 constexpr std::int64_t k_adaln_rows = 6 * modalities * hidden;
 
+void dequantize_plain_int8_to_bf16(const Safetensors& file, const std::string& weight_name, int rows, int cols,
+                                   __nv_bfloat16* dst) {
+  const std::string stem = weight_name.substr(0, weight_name.size() - std::string_view(".weight").size());
+  const std::int64_t shape[2] = {rows, cols};
+  const TensorView& codes = ::h3::expect_tensor(file, weight_name, Dtype::i8, shape);
+  const TensorView& sc = ::h3::expect_tensor(file, stem + ".weight_scale", Dtype::f32, {rows, 1});
+  const auto* q = reinterpret_cast<const std::int8_t*>(codes.data);
+  const std::byte* sb = sc.data;
+  for (int r = 0; r < rows; ++r) {
+    float scale = 0.f;
+    std::memcpy(&scale, sb + std::size_t(r) * sizeof(float), sizeof(float));
+    const std::int8_t* row_q = q + std::size_t(r) * std::size_t(cols);
+    __nv_bfloat16* row_dst = dst + std::size_t(r) * std::size_t(cols);
+    for (int c = 0; c < cols; ++c) {
+      row_dst[c] = __float2bfloat16_rn(static_cast<float>(row_q[c]) * scale);
+    }
+  }
+}
+
 void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stored, linear::Weight& dst) {
   const std::string rel = strip_diffusion_prefix(linear.key);
   const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
@@ -54,7 +74,11 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
   if (stored == Format::bf16 && codes.dtype != Dtype::bf16) {
     const std::size_t count = std::size_t(linear.rows) * linear.cols;
     std::vector<__nv_bfloat16> converted(count);
-    read_into(*res.file, res.name, converted.data(), count);
+    if (codes.dtype == Dtype::i8) {
+      dequantize_plain_int8_to_bf16(*res.file, res.name, linear.rows, linear.cols, converted.data());
+    } else {
+      read_into(*res.file, res.name, converted.data(), count);
+    }
     if (res.swap_row_halves) swap_row_halves(converted.data(), linear.rows, std::size_t(linear.cols));
     upload(l, dst.codes, converted.data(), count * sizeof(__nv_bfloat16));
   } else if (!res.swap_row_halves && dst.scale && !l.block_host_direct && !l.block_dev_copies && l.uploader) {
@@ -117,7 +141,24 @@ const __nv_bfloat16* load_bf16_weight(const Load& l, const lora::Linear& linear)
     fold_l.block_dev_copies = nullptr;
     return static_cast<const __nv_bfloat16*>(load_linear(fold_l, linear, Format::bf16).codes);
   }
-  return upload<__nv_bfloat16>(l, strip_diffusion_prefix(linear.key) + ".weight", {linear.rows, linear.cols});
+  const std::string rel = strip_diffusion_prefix(linear.key) + ".weight";
+  const ResolvedTensor res = resolve_tensor(l, rel, false);
+  if (res.file->at(res.name).dtype == Dtype::i8) {
+    const Format stored = check_linear(l, linear);
+    if (stored != Format::bf16) {
+      throw std::runtime_error(res.path->string() + ": " + res.name +
+                               " is ConvRot INT8 and cannot be loaded via direct BF16 weight path");
+    }
+    const ResolvedTensor counted = resolve_tensor(l, rel, true);
+    const std::size_t count = std::size_t(linear.rows) * std::size_t(linear.cols);
+    std::vector<__nv_bfloat16> converted(count);
+    dequantize_plain_int8_to_bf16(*counted.file, counted.name, linear.rows, linear.cols, converted.data());
+    if (counted.swap_row_halves) swap_row_halves(converted.data(), linear.rows, std::size_t(linear.cols));
+    void* to = l.alloc(count * sizeof(__nv_bfloat16));
+    upload(l, to, converted.data(), count * sizeof(__nv_bfloat16));
+    return static_cast<const __nv_bfloat16*>(to);
+  }
+  return upload<__nv_bfloat16>(l, rel, {linear.rows, linear.cols});
 }
 
 const float* upload_bias_with_fold(const Load& l, const std::string& rel_name, std::int64_t count,
@@ -317,6 +358,28 @@ linear::Weight wrap_weight(void* memory, Format format, int rows, int cols) {
   return {.codes = bytes, .scale = scales ? reinterpret_cast<float*>(bytes + codes) : nullptr, .rows = rows, .cols = cols};
 }
 
+Int8QuantKind parse_comfy_quant_int8(std::string_view text) noexcept {
+  if (text == k_quant_text) return Int8QuantKind::convrot_256;
+  const auto j = nlohmann::json::parse(text.begin(), text.end(), nullptr, false);
+  if (!j.is_object()) return Int8QuantKind::invalid;
+  const auto fmt_it = j.find("format");
+  if (fmt_it == j.end() || !fmt_it->is_string() || fmt_it->get_ref<const std::string&>() != "int8_tensorwise")
+    return Int8QuantKind::invalid;
+  if (const auto pr_it = j.find("per_row"); pr_it != j.end()) {
+    if (!pr_it->is_boolean() || !pr_it->get<bool>()) return Int8QuantKind::invalid;
+  }
+  if (const auto cr_it = j.find("convrot"); cr_it != j.end()) {
+    if (!cr_it->is_boolean()) return Int8QuantKind::invalid;
+    if (cr_it->get<bool>()) {
+      const auto gs_it = j.find("convrot_groupsize");
+      if (gs_it == j.end() || !gs_it->is_number_integer() || gs_it->get<std::int64_t>() != 256)
+        return Int8QuantKind::invalid;
+      return Int8QuantKind::convrot_256;
+    }
+  }
+  return Int8QuantKind::plain_per_row;
+}
+
 Format check_linear(const Load& l, const lora::Linear& linear) {
   const std::string rel = strip_diffusion_prefix(linear.key);
   const ResolvedTensor res = resolve_tensor(l, rel + ".weight", false);
@@ -330,9 +393,19 @@ Format check_linear(const Load& l, const lora::Linear& linear) {
   ::h3::expect_tensor(*res.file, res.name, Dtype::i8, shape);
   ::h3::expect_tensor(*res.file, stem + ".weight_scale", Dtype::f32, {linear.rows, 1});
   const TensorView& quant = res.file->at(stem + ".comfy_quant");
-  if (std::string_view(reinterpret_cast<const char*>(quant.data), quant.bytes) != k_quant_text)
-    throw std::runtime_error(res.path->string() + ": " + stem + ".comfy_quant is not " + std::string(k_quant_text));
-  return Format::int8;
+  const std::string_view quant_text(reinterpret_cast<const char*>(quant.data), quant.bytes);
+  const Int8QuantKind kind = parse_comfy_quant_int8(quant_text);
+  if (kind == Int8QuantKind::convrot_256) {
+    if ((linear.cols % 256) != 0) {
+      throw std::runtime_error(res.path->string() + ": " + stem +
+                               ".comfy_quant specifies convrot_groupsize=256 but cols=" + std::to_string(linear.cols) +
+                               " is not divisible by 256");
+    }
+    return Format::int8;
+  }
+  if (kind == Int8QuantKind::plain_per_row) return Format::bf16;
+  throw std::runtime_error(res.path->string() + ": " + stem + ".comfy_quant is not supported INT8 format (got " +
+                           std::string(quant_text) + ")");
 }
 
 void check_counts(const Load& l) {
@@ -374,7 +447,11 @@ Bf16Materialized materialize_bf16_linear(const Load& l, const lora::Linear& lin,
       host_tmp.resize(count);
       dst = host_tmp.data();
     }
-    read_into(*res.file, res.name, dst, count);
+    if (v.dtype == Dtype::i8) {
+      dequantize_plain_int8_to_bf16(*res.file, res.name, lin.rows, lin.cols, dst);
+    } else {
+      read_into(*res.file, res.name, dst, count);
+    }
     if (res.swap_row_halves) swap_row_halves(dst, lin.rows, std::size_t(lin.cols));
     return {Bf16Source::host_buf, {}, nullptr, bytes};
   }

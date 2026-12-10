@@ -2,7 +2,9 @@
 #include "core/safetensors.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "models/h3/dit.h"
+#include "models/h3/dit_weights_internal.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -130,6 +132,102 @@ int main() {
       });
       require(err.find("byte count mismatch") != std::string::npos, "expected byte count mismatch error, got: " + err);
       require(!fs::exists(p), "failed finish() must not publish truncated file");
+    }
+
+    {
+      using model::detail::Int8QuantKind;
+      using model::detail::parse_comfy_quant_int8;
+      require(parse_comfy_quant_int8(R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256})") ==
+                  Int8QuantKind::convrot_256,
+              "canonical convrot_256 comfy_quant must parse");
+      require(parse_comfy_quant_int8(
+                  R"({"format": "int8_tensorwise", "orig_dtype": "torch.bfloat16", "convrot": true, "convrot_groupsize": 256, "per_row": true})") ==
+                  Int8QuantKind::convrot_256,
+              "community extended convrot_256 comfy_quant must parse");
+      require(parse_comfy_quant_int8(
+                  R"({"format": "int8_tensorwise", "orig_dtype": "torch.bfloat16", "per_row": true})") ==
+                  Int8QuantKind::plain_per_row,
+              "plain per-row int8 comfy_quant must parse as plain_per_row");
+      require(parse_comfy_quant_int8(
+                  R"({"format": "int8_tensorwise", "convrot": false, "per_row": true})") ==
+                  Int8QuantKind::plain_per_row,
+              "convrot:false int8 comfy_quant must parse as plain_per_row");
+      require(parse_comfy_quant_int8(
+                  R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 128})") ==
+                  Int8QuantKind::invalid,
+              "non-256 convrot_groupsize must be rejected");
+      require(parse_comfy_quant_int8(R"({"format": "asym_w4a8_int8", "group_size": 16})") == Int8QuantKind::invalid,
+              "non-int8_tensorwise format must be rejected");
+      require(parse_comfy_quant_int8(R"({"format": "int8_tensorwise", "per_row": false})") == Int8QuantKind::invalid,
+              "per_row:false must be rejected");
+      require(parse_comfy_quant_int8("not json") == Int8QuantKind::invalid, "malformed JSON must be rejected");
+
+      const fs::path p = tmp.dir / "community_convrot.safetensors";
+      const std::string cq_rot =
+          R"({"format": "int8_tensorwise", "orig_dtype": "torch.bfloat16", "convrot": true, "convrot_groupsize": 256, "per_row": true})";
+      const std::string cq_plain =
+          R"({"format": "int8_tensorwise", "orig_dtype": "torch.bfloat16", "per_row": true})";
+      const std::string cq_bad = R"({"format": "asym_w4a8_int8"})";
+      std::vector<std::int8_t> w_rot(2 * 256, 5);
+      std::vector<float> s_rot = {0.25f, 0.5f};
+      std::vector<std::int8_t> w_ad = {10, -20, 30, -40, 0, 50, -60, 70, -1, 2, -3, 4, -5, 6, -7, 8};
+      std::vector<float> s_ad = {0.1f, 0.5f};
+      std::vector<float> adaln_tbl(8, 1.f);
+      const std::vector<std::pair<std::string, TensorView>> entries = {
+          {"adaln_t_table", {Dtype::f32, {8}, reinterpret_cast<const std::byte*>(adaln_tbl.data()), 32}},
+          {"blocks.0.attn.qkv_proj.weight",
+           {Dtype::i8, {2, 256}, reinterpret_cast<const std::byte*>(w_rot.data()), w_rot.size()}},
+          {"blocks.0.attn.qkv_proj.weight_scale",
+           {Dtype::f32, {2, 1}, reinterpret_cast<const std::byte*>(s_rot.data()), s_rot.size() * sizeof(float)}},
+          {"blocks.0.attn.qkv_proj.comfy_quant",
+           {Dtype::u8, {std::int64_t(cq_rot.size())}, reinterpret_cast<const std::byte*>(cq_rot.data()), cq_rot.size()}},
+          {"blocks.0.adaln_proj.linear.weight",
+           {Dtype::i8, {2, 8}, reinterpret_cast<const std::byte*>(w_ad.data()), w_ad.size()}},
+          {"blocks.0.adaln_proj.linear.weight_scale",
+           {Dtype::f32, {2, 1}, reinterpret_cast<const std::byte*>(s_ad.data()), s_ad.size() * sizeof(float)}},
+          {"blocks.0.adaln_proj.linear.comfy_quant",
+           {Dtype::u8, {std::int64_t(cq_plain.size())}, reinterpret_cast<const std::byte*>(cq_plain.data()),
+            cq_plain.size()}},
+          {"blocks.0.mlp.fc1.weight",
+           {Dtype::i8, {2, 256}, reinterpret_cast<const std::byte*>(w_rot.data()), w_rot.size()}},
+          {"blocks.0.mlp.fc1.weight_scale",
+           {Dtype::f32, {2, 1}, reinterpret_cast<const std::byte*>(s_rot.data()), s_rot.size() * sizeof(float)}},
+          {"blocks.0.mlp.fc1.comfy_quant",
+           {Dtype::u8, {std::int64_t(cq_bad.size())}, reinterpret_cast<const std::byte*>(cq_bad.data()), cq_bad.size()}},
+      };
+      write_safetensors(p, entries);
+      const Safetensors st(p);
+      lora::Stack empty_stack;
+      Heap dummy_heap;
+      std::optional<Safetensors> no_overlay;
+      const model::detail::Load l = model::detail::make_load(p, st, empty_stack, dummy_heap, nullptr, {}, no_overlay);
+
+      const lora::Linear qkv_lin{"diffusion_model.blocks.0.attn.qkv_proj", 2, 256, 0, lora::BranchKind::kernel, false};
+      require(model::detail::check_linear(l, qkv_lin) == linear::Format::int8,
+              "community extended convrot_256 layer must resolve as Format::int8");
+
+      const lora::Linear adaln_lin{"diffusion_model.blocks.0.adaln_proj.linear", 2, 8, 0, lora::BranchKind::shadow_fold,
+                                   true};
+      require(model::detail::check_linear(l, adaln_lin) == linear::Format::bf16,
+              "plain per-row int8 adaln layer must resolve as Format::bf16");
+
+      std::vector<__nv_bfloat16> host_tmp;
+      const model::detail::Bf16Materialized mat =
+          model::detail::materialize_bf16_linear(l, adaln_lin, nullptr, nullptr, host_tmp);
+      require(mat.kind == model::detail::Bf16Source::host_buf && host_tmp.size() == 16,
+              "plain per-row int8 adaln must materialize into host BF16 buffer");
+      for (int r = 0; r < 2; ++r) {
+        for (int c = 0; c < 8; ++c) {
+          const float expected = __bfloat162float(__float2bfloat16_rn(float(w_ad[std::size_t(r) * 8 + c]) * s_ad[r]));
+          const float actual = __bfloat162float(host_tmp[std::size_t(r) * 8 + c]);
+          require(std::fabs(actual - expected) < 1e-6f, "plain per-row int8 BF16 dequant value mismatch");
+        }
+      }
+
+      const lora::Linear bad_lin{"diffusion_model.blocks.0.mlp.fc1", 2, 256, 0, lora::BranchKind::kernel, false};
+      const std::string bad_err = error_of([&] { (void)model::detail::check_linear(l, bad_lin); });
+      require(bad_err.find("not supported INT8 format") != std::string::npos,
+              "unsupported comfy_quant must throw, got: " + bad_err);
     }
   });
 }

@@ -125,6 +125,13 @@ const T* upload(const Load& l, const std::string& name, const std::vector<std::i
   return static_cast<const T*>(to);
 }
 
+enum class Int8QuantKind : std::uint8_t {
+  invalid = 0,
+  convrot_256,
+  plain_per_row,
+};
+
+Int8QuantKind parse_comfy_quant_int8(std::string_view text) noexcept;
 const float* upload_adaln_bias(const Load& l, const std::string& name, std::int64_t count, std::string_view lora_key = {});
 linear::Weight wrap_weight(void* memory, linear::Format format, int rows, int cols);
 linear::Format check_linear(const Load& l, const lora::Linear& linear);
